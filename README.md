@@ -6,6 +6,7 @@ A portable **Pi package** (no Pi fork required) that brings a lean, model-agnost
 
 - **Extensions (`extensions/`)**
   - `global-rules.ts` — Auto-loads `templates/AGENTS.md` via `systemPromptOptions.sections` when no `~/.pi/agent/AGENTS.md` (or `CLAUDE.md`) exists, so a bare `pi install git:...` works on any new host with zero symlinks and zero double-injection. Set `PI_WORKFLOW_DISABLE_RULES=1` to opt out.
+  - `host-sync.ts` — Declarative, idempotent host reconciler driven by `host-config.json` + `scripts/sync-host.py`. On Pi startup/reload, hashes `host-config.json` and `scripts/models.kiro.template.json` against `~/.pi/agent/pi-workflow-sync-state.json`; when updated (after `git pull` or `pi update --extensions`), automatically reconciles `~/.pi/agent/models.json`, `~/.pi/agent/workflow-env.sh` + a single fenced source line in `~/.zshrc`/`~/.bashrc`, and installed CLI Langfuse sync hooks (`claude`, `codex`, `agy`). Also exposes `/workflow-sync [status|check|apply|pull]`. Set `PI_WORKFLOW_DISABLE_AUTO_SYNC=1` to opt out.
   - `polish-input.ts` — Rewrites single-line prompts into natural English and renders `[polish] ...` durably in the transcript without entering LLM context. Supports `/polish [status|on|off|replace|display|model|test]`.
   - `work-context.ts` — Source-agnostic work item & phase tracker (`/work [status|<ref>|phase <p>|clear]`) supporting Slack, Jira, GitHub, Linear, git branches, or `PI_WORK_ID` / `PI_WORK_SOURCE` env vars. Auto-updates phase on `/intake`, `/plan`, `/tdd`, `/review`.
   - `subagent/` — Multi-model subagents (`single`, `parallel`, `chain`) with bundled roles, user/project overrides, comma-separated model fallback lists, and `/agents` inspection.
@@ -40,10 +41,18 @@ Or without `kiro-gateway` models:
 pi install git:github.com/<user>/pi-workflow
 ```
 
-Update on any host anytime:
+Update on any host anytime (just sync + restart Pi or `/reload` — no manual re-config):
 ```bash
+# If installed via `pi install git:...`:
 pi update --extensions
+
+# If installed from a local git clone:
+git pull && python3 scripts/sync-host.py --apply
+
+# Or from inside Pi:
+/workflow-sync pull
 ```
+Whenever `host-config.json` or `scripts/models.kiro.template.json` changes, `extensions/host-sync.ts` also auto-applies updates on the next Pi startup.
 
 ## Local Langfuse Container & Switching to Remote
 
@@ -61,6 +70,6 @@ To also export outside CLI sessions (Claude Code, Codex CLI, and `agy`) into Lan
 
 ## Notes
 
-- **Zero hardcoded secrets:** `scripts/setup-host.sh` writes `~/.pi/agent/models.json` using macOS Keychain (`!security ...`), Linux `secret-tool`, or `$KIRO_PROXY_KEY`.
-- **Safe alongside `agent-skills-setup`:** Nothing in `~/Project/agent-skills-setup`, `~/.claude`, `~/.codex`, or `~/.gemini` is modified.
+- **Zero hardcoded secrets:** `scripts/sync-host.py` (called by `setup-host.sh` and `host-sync.ts`) writes `~/.pi/agent/models.json` using macOS Keychain (`!security ...`), Linux `secret-tool`, or `$KIRO_PROXY_KEY`, and never touches `~/.pi/agent/langfuse.env` or `~/.pi/agent/auth.json`.
+- **Safe alongside `agent-skills-setup`:** Nothing in `~/Project/agent-skills-setup` is modified. CLI hook sync only upserts the `sync-cli-sessions.py` entry for CLIs already present on the host, preserving all other hooks; shell rc sync writes one `# >>> pi-workflow env >>>` fence sourcing `~/.pi/agent/workflow-env.sh` with `${VAR:-default}` so explicit user overrides win.
 - **Subagents skip `polish-input`:** Child `pi` processes spawned by `subagent` automatically set `POLISH_DISABLE=1`.

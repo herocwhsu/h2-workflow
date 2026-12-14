@@ -1,0 +1,309 @@
+/**
+ * Automatic Host Setup Sync Extension for Pi (`/workflow-sync`)
+ *
+ * Keeps every host automatically aligned with `pi-workflow/host-config.json` and
+ * `scripts/models.kiro.template.json` whenever `pi-workflow` updates (via
+ * `git pull` or `pi update --extensions`) — no manual re-configuration needed.
+ *
+ * Behavior:
+ *   1. On load (factory): hydrates unset `env` defaults from `host-config.json`
+ *      into `process.env` so Pi providers (e.g. `pi-agy-provider`) and child CLIs
+ *      pick them up immediately without overwriting explicit user env vars.
+ *   2. On `session_start` (`startup` | `reload`): compares a fast SHA-256
+ *      fingerprint against `~/.pi/agent/pi-workflow-sync-state.json`.
+ *      - Unchanged: <1ms no-op.
+ *      - Changed: runs `scripts/sync-host.py --apply --no-install-packages --json`
+ *        in the background and notifies if anything changed.
+ *   3. Commands:
+ *      /workflow-sync [status | check | apply | pull]
+ *
+ * Opt out of automatic reconciliation with `PI_WORKFLOW_DISABLE_AUTO_SYNC=1`.
+ */
+
+import { execFile } from "node:child_process";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+
+const STATE_FILENAME = "pi-workflow-sync-state.json";
+const SYNC_TIMEOUT_MS = 30_000;
+const PULL_TIMEOUT_MS = 120_000;
+
+interface HostConfig {
+	schemaVersion?: number;
+	packages?: string[];
+	env?: Record<string, string>;
+	modelsTemplate?: string;
+	cliHooks?: Record<string, { enabled?: boolean }>;
+}
+
+interface SyncState {
+	schemaVersion?: number;
+	fingerprint?: string;
+	repoDir?: string;
+	syncedAt?: string;
+	lastChanged?: string[];
+}
+
+interface SyncResult {
+	fingerprint: string;
+	mode: "apply" | "check";
+	repoDir: string;
+	changed: string[];
+	unchanged: string[];
+	skipped: string[];
+	warnings: string[];
+	needsReload: boolean;
+	needsNewShell: boolean;
+	pull?: { ok: boolean; message: string };
+}
+
+function getPackageRoot(): string {
+	const raw = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+	try {
+		return fs.realpathSync(raw);
+	} catch {
+		return raw;
+	}
+}
+
+function readTextOrEmpty(filePath: string): string {
+	try {
+		return fs.readFileSync(filePath, "utf-8");
+	} catch {
+		return "";
+	}
+}
+
+export function loadHostConfig(pkgRoot: string): HostConfig {
+	const raw = readTextOrEmpty(path.join(pkgRoot, "host-config.json"));
+	if (!raw) return {};
+	try {
+		const parsed = JSON.parse(raw);
+		return parsed && typeof parsed === "object" ? (parsed as HostConfig) : {};
+	} catch {
+		return {};
+	}
+}
+
+/** Deterministic SHA-256 matching scripts/sync-host.py:compute_fingerprint. */
+export function computeFingerprint(pkgRoot: string): string {
+	let resolved = pkgRoot;
+	try {
+		resolved = fs.realpathSync(pkgRoot);
+	} catch {
+		// keep pkgRoot
+	}
+	const cfgRaw = readTextOrEmpty(path.join(resolved, "host-config.json"));
+	let tplRel = "scripts/models.kiro.template.json";
+	if (cfgRaw) {
+		try {
+			const parsed = JSON.parse(cfgRaw) as HostConfig;
+			if (typeof parsed?.modelsTemplate === "string" && parsed.modelsTemplate) {
+				tplRel = parsed.modelsTemplate;
+			}
+		} catch {
+			// keep default
+		}
+	}
+	const tplRaw = readTextOrEmpty(path.join(resolved, tplRel));
+	const payload = `v1\n${resolved}\n---host-config---\n${cfgRaw}\n---models-template---\n${tplRaw}`;
+	return crypto.createHash("sha256").update(payload, "utf-8").digest("hex");
+}
+
+function readSyncState(agentDir: string): SyncState | null {
+	const raw = readTextOrEmpty(path.join(agentDir, STATE_FILENAME));
+	if (!raw) return null;
+	try {
+		const parsed = JSON.parse(raw);
+		return parsed && typeof parsed === "object" ? (parsed as SyncState) : null;
+	} catch {
+		return null;
+	}
+}
+
+function hydrateEnvDefaults(cfg: HostConfig): string[] {
+	const applied: string[] = [];
+	const envMap = cfg.env;
+	if (!envMap || typeof envMap !== "object") return applied;
+	for (const [key, val] of Object.entries(envMap)) {
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+		if (typeof val !== "string" || !val || val.includes("\n") || val.includes("\r")) continue;
+		if (!process.env[key]) {
+			process.env[key] = val;
+			applied.push(`${key}=${val}`);
+		}
+	}
+	return applied;
+}
+
+function runSyncScript(
+	pkgRoot: string,
+	extraArgs: string[],
+	timeoutMs: number,
+): Promise<{ ok: boolean; result?: SyncResult; error?: string }> {
+	const scriptPath = path.join(pkgRoot, "scripts", "sync-host.py");
+	if (!fs.existsSync(scriptPath)) {
+		return Promise.resolve({ ok: false, error: `sync-host.py not found at ${scriptPath}` });
+	}
+	return new Promise((resolve) => {
+		execFile(
+			"python3",
+			[scriptPath, "--repo-dir", pkgRoot, "--json", ...extraArgs],
+			{ timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 },
+			(err, stdout, stderr) => {
+				if (err) {
+					const detail = (stderr || stdout || err.message).trim();
+					resolve({ ok: false, error: detail.slice(0, 300) });
+					return;
+				}
+				try {
+					const parsed = JSON.parse(stdout) as SyncResult;
+					resolve({ ok: true, result: parsed });
+				} catch (parseErr) {
+					resolve({
+						ok: false,
+						error: `invalid JSON from sync-host.py: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+					});
+				}
+			},
+		);
+	});
+}
+
+function formatSyncSummary(res: SyncResult, prefix: string): string {
+	const parts: string[] = [];
+	if (res.pull) {
+		parts.push(`pull: ${res.pull.ok ? res.pull.message.split("\n")[0] : `WARN (${res.pull.message})`}`);
+	}
+	if (res.changed.length > 0) {
+		const verb = res.mode === "check" ? "pending" : "updated";
+		parts.push(`${verb}: ${res.changed.join(", ")}`);
+	} else {
+		parts.push("already in sync");
+	}
+	if (res.warnings.length > 0) {
+		parts.push(`warnings: ${res.warnings.join("; ")}`);
+	}
+	if (res.mode === "apply" && res.needsReload) {
+		parts.push("run /reload or restart Pi");
+	}
+	return `${prefix} ${parts.join(" | ")}`;
+}
+
+export default function (pi: ExtensionAPI) {
+	const pkgRoot = getPackageRoot();
+	const disabled = process.env.PI_WORKFLOW_DISABLE_AUTO_SYNC === "1";
+
+	// Hydrate unset env defaults synchronously before providers/subprocesses read process.env
+	let hydratedEnv: string[] = [];
+	if (!disabled) {
+		hydratedEnv = hydrateEnvDefaults(loadHostConfig(pkgRoot));
+	}
+
+	let autoSyncRunning = false;
+
+	async function maybeAutoSync(ctx: ExtensionContext): Promise<void> {
+		if (disabled || autoSyncRunning) return;
+		// Skip inside child subagent processes so parallel subagents don't race on startup
+		if (process.env.PI_LANGFUSE_AGENT_NAME) return;
+
+		const agentDir = path.resolve(getAgentDir());
+		const currentFp = computeFingerprint(pkgRoot);
+		const prev = readSyncState(agentDir);
+		if (prev?.fingerprint === currentFp) return;
+
+		autoSyncRunning = true;
+		try {
+			const out = await runSyncScript(
+				pkgRoot,
+				["--apply", "--no-install-packages"],
+				SYNC_TIMEOUT_MS,
+			);
+			if (!out.ok || !out.result) {
+				ctx.ui.notify(`[pi-workflow] Auto-sync failed: ${out.error ?? "unknown error"}`, "warning");
+				return;
+			}
+			const res = out.result;
+			if (res.changed.length > 0 || res.warnings.length > 0) {
+				ctx.ui.notify(
+					formatSyncSummary(res, "[pi-workflow] Auto-synced host setup:"),
+					res.warnings.length > 0 ? "warning" : "info",
+				);
+			}
+		} finally {
+			autoSyncRunning = false;
+		}
+	}
+
+	pi.on("session_start", async (event, ctx) => {
+		if (event.reason === "startup" || event.reason === "reload") {
+			void maybeAutoSync(ctx);
+		}
+	});
+
+	pi.registerCommand("workflow-sync", {
+		description: "Sync pi-workflow host setup (/workflow-sync [status|check|apply|pull])",
+		handler: async (args, ctx) => {
+			const sub = (args.trim().split(/\s+/)[0] || "status").toLowerCase();
+
+			switch (sub) {
+				case "check": {
+					const out = await runSyncScript(pkgRoot, ["--check"], SYNC_TIMEOUT_MS);
+					if (!out.ok || !out.result) {
+						ctx.ui.notify(`[pi-workflow] Check failed: ${out.error ?? "unknown error"}`, "error");
+						return;
+					}
+					ctx.ui.notify(
+						formatSyncSummary(out.result, "[pi-workflow] Check:"),
+						out.result.changed.length > 0 ? "warning" : "info",
+					);
+					return;
+				}
+				case "apply": {
+					const out = await runSyncScript(pkgRoot, ["--apply"], PULL_TIMEOUT_MS);
+					if (!out.ok || !out.result) {
+						ctx.ui.notify(`[pi-workflow] Apply failed: ${out.error ?? "unknown error"}`, "error");
+						return;
+					}
+					hydrateEnvDefaults(loadHostConfig(pkgRoot));
+					ctx.ui.notify(
+						formatSyncSummary(out.result, "[pi-workflow] Apply:"),
+						out.result.warnings.length > 0 ? "warning" : "info",
+					);
+					return;
+				}
+				case "pull": {
+					const out = await runSyncScript(pkgRoot, ["--pull", "--apply"], PULL_TIMEOUT_MS);
+					if (!out.ok || !out.result) {
+						ctx.ui.notify(`[pi-workflow] Pull+sync failed: ${out.error ?? "unknown error"}`, "error");
+						return;
+					}
+					hydrateEnvDefaults(loadHostConfig(pkgRoot));
+					const res = out.result;
+					const msg = formatSyncSummary(res, "[pi-workflow] Pull+sync:");
+					ctx.ui.notify(
+						res.pull?.ok && !res.needsReload ? `${msg} | run /reload if code changed` : msg,
+						res.warnings.length > 0 || res.pull?.ok === false ? "warning" : "info",
+					);
+					return;
+				}
+				default: {
+					const agentDir = path.resolve(getAgentDir());
+					const currentFp = computeFingerprint(pkgRoot);
+					const prev = readSyncState(agentDir);
+					const inSync = prev?.fingerprint === currentFp;
+					const parts = [
+						`host-sync: ${disabled ? "DISABLED" : inSync ? "IN_SYNC" : "DRIFT"}`,
+						`fp: ${currentFp.slice(0, 10)}`,
+						`lastSync: ${prev?.syncedAt ?? "never"}`,
+					];
+					if (hydratedEnv.length > 0) parts.push(`envApplied: ${hydratedEnv.join(",")}`);
+					ctx.ui.notify(parts.join(" | "), inSync ? "info" : "warning");
+				}
+			}
+		},
+	});
+}

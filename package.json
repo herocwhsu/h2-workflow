@@ -10,6 +10,7 @@
   "pi": {
     "extensions": [
       "./extensions/global-rules.ts",
+      "./extensions/host-sync.ts",
       "./extensions/polish-input.ts",
       "./extensions/work-context.ts",
       "./extensions/goal-loop.ts",

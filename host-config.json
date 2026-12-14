@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "packages": [
+    "npm:pi-agy-provider"
+  ],
+  "env": {
+    "AGY_CLI_AUTO_COMPACT_OVERRIDE": "40%"
+  },
+  "modelsTemplate": "scripts/models.kiro.template.json",
+  "cliHooks": {
+    "claude": {
+      "enabled": true
+    },
+    "codex": {
+      "enabled": true
+    },
+    "agy": {
+      "enabled": true
+    }
+  }
+}

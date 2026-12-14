@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/sync-host.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT_PATH = pathlib.Path(__file__).resolve().parent / "sync-host.py"
+REPO_DIR = SCRIPT_PATH.parent.parent
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("sync_host", SCRIPT_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestSyncHost(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def _make_fake_home(self, tmp: str) -> pathlib.Path:
+        home = pathlib.Path(tmp) / "home"
+        home.mkdir()
+        (home / ".zshrc").write_text("# existing zshrc\nexport FOO=bar\n", encoding="utf-8")
+        (home / ".claude").mkdir()
+        (home / ".claude" / "settings.json").write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "Stop": [
+                            {"hooks": [{"type": "command", "command": "/usr/local/bin/cc-status"}]}
+                        ],
+                        "SessionEnd": [
+                            {"hooks": [{"type": "command", "command": "/usr/local/bin/cc-status"}]}
+                        ],
+                    }
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (home / ".codex").mkdir()
+        (home / ".codex" / "hooks.json").write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "Stop": [
+                            {"hooks": [{"type": "command", "command": "bash global-hook.sh codex stop"}]}
+                        ]
+                    }
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (home / ".gemini" / "config").mkdir(parents=True)
+        (home / ".gemini" / "config" / "hooks.json").write_text(
+            json.dumps(
+                {
+                    "polish-input": {
+                        "PreInvocation": [{"type": "command", "command": "python3 polish.py"}]
+                    }
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        pi_dir = home / ".pi" / "agent"
+        pi_dir.mkdir(parents=True)
+        (pi_dir / "settings.json").write_text(
+            json.dumps({"packages": ["npm:pi-agy-provider"]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return home
+
+    def test_fresh_apply_reconciles_all_targets_and_second_apply_is_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            zshrc = home / ".zshrc"
+
+            res1 = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=zshrc,
+                key_mode="env",
+                apply=True,
+                install_packages=False,
+            )
+
+            self.assertIn("models", res1["changed"])
+            self.assertIn("workflow-env", res1["changed"])
+            self.assertTrue(any(c.startswith("shell-rc:") for c in res1["changed"]))
+            self.assertIn("claude-hooks", res1["changed"])
+            self.assertIn("codex-hooks", res1["changed"])
+            self.assertIn("agy-hooks", res1["changed"])
+            self.assertEqual(res1["warnings"], [])
+
+            # Verify models.json
+            models = json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))
+            self.assertEqual(models["providers"]["kiro-claude"]["apiKey"], "$KIRO_PROXY_KEY")
+            self.assertEqual(models["providers"]["kiro-claude"]["models"][0]["contextWindow"], 1000000)
+
+            # Verify workflow-env.sh respects default and user override in real sh
+            env_sh = pi_dir / "workflow-env.sh"
+            self.assertTrue(env_sh.is_file())
+            out_default = subprocess.check_output(
+                ["sh", "-c", f'. "{env_sh}" && printf "%s" "$AGY_CLI_AUTO_COMPACT_OVERRIDE"'],
+                env={"PATH": os.environ.get("PATH", "")},
+                text=True,
+            )
+            self.assertEqual(out_default, "40%")
+            out_override = subprocess.check_output(
+                ["sh", "-c", f'. "{env_sh}" && printf "%s" "$AGY_CLI_AUTO_COMPACT_OVERRIDE"'],
+                env={"PATH": os.environ.get("PATH", ""), "AGY_CLI_AUTO_COMPACT_OVERRIDE": "70%"},
+                text=True,
+            )
+            self.assertEqual(out_override, "70%")
+
+            # Verify shell rc preserves original lines and has exactly one fence
+            rc_text = zshrc.read_text(encoding="utf-8")
+            self.assertIn("export FOO=bar", rc_text)
+            self.assertEqual(rc_text.count("# >>> pi-workflow env >>>"), 1)
+            self.assertEqual(rc_text.count("# <<< pi-workflow env <<<"), 1)
+
+            # Verify all 3 CLI hooks preserved existing hooks and added sync-cli-sessions
+            expected_script = str((REPO_DIR / "scripts" / "sync-cli-sessions.py").resolve())
+            claude_cfg = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            for ev in ("Stop", "SessionEnd"):
+                cmds = [h["command"] for g in claude_cfg["hooks"][ev] for h in g.get("hooks", [])]
+                self.assertIn("/usr/local/bin/cc-status", cmds)
+                self.assertIn(f"python3 {expected_script} --hook-bg claude", cmds)
+
+            codex_cfg = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+            codex_cmds = [h["command"] for g in codex_cfg["hooks"]["Stop"] for h in g.get("hooks", [])]
+            self.assertIn("bash global-hook.sh codex stop", codex_cmds)
+            self.assertIn(f"python3 {expected_script} --hook-bg codex", codex_cmds)
+
+            agy_cfg = json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertIn("polish-input", agy_cfg)
+            self.assertEqual(
+                agy_cfg["langfuse-sync"]["Stop"][0]["command"],
+                f"python3 {expected_script} --hook-bg agy",
+            )
+
+            # Verify state file written
+            state = json.loads((pi_dir / "pi-workflow-sync-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["fingerprint"], res1["fingerprint"])
+
+            # Snapshot mtimes and run second apply: MUST be strict no-op (no writes!)
+            tracked = [
+                zshrc,
+                pi_dir / "models.json",
+                env_sh,
+                home / ".claude" / "settings.json",
+                home / ".codex" / "hooks.json",
+                home / ".gemini" / "config" / "hooks.json",
+            ]
+            mtimes_before = {p: p.stat().st_mtime_ns for p in tracked}
+
+            res2 = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=zshrc,
+                key_mode="env",
+                apply=True,
+                install_packages=False,
+            )
+            self.assertEqual(res2["changed"], [])
+            self.assertEqual({p: p.stat().st_mtime_ns for p in tracked}, mtimes_before)
+
+    def test_shell_rc_collapses_duplicate_and_stale_fences_without_losing_user_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            zshrc = home / ".zshrc"
+            zshrc.write_text(
+                "# top\n"
+                "# >>> pi-workflow env >>>\n"
+                "source /old/path/env.sh\n"
+                "# <<< pi-workflow env <<<\n"
+                "export KEEP_MIDDLE=1\n"
+                "# >>> pi-workflow env >>>\n"
+                "source /duplicate/env.sh\n"
+                "# <<< pi-workflow env <<<\n"
+                "# bottom\n",
+                encoding="utf-8",
+            )
+            os.chmod(zshrc, 0o600)
+
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=zshrc,
+                key_mode="env",
+                apply=True,
+                skip_models=True,
+                skip_hooks=True,
+                install_packages=False,
+            )
+            self.assertTrue(any(c.startswith("shell-rc:") for c in res["changed"]))
+            text = zshrc.read_text(encoding="utf-8")
+            self.assertEqual(text.count("# >>> pi-workflow env >>>"), 1)
+            self.assertEqual(text.count("# <<< pi-workflow env <<<"), 1)
+            self.assertIn("# top", text)
+            self.assertIn("export KEEP_MIDDLE=1", text)
+            self.assertIn("# bottom", text)
+            self.assertNotIn("/old/path/env.sh", text)
+            self.assertNotIn("/duplicate/env.sh", text)
+            self.assertEqual(zshrc.stat().st_mode & 0o777, 0o600)
+
+    def test_env_value_change_updates_workflow_env_without_touching_zshrc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = pathlib.Path(tmp) / "repo"
+            (fake_repo / "scripts").mkdir(parents=True)
+            (fake_repo / "scripts" / "sync-cli-sessions.py").write_text("#!/usr/bin/env python3\n")
+            (fake_repo / "scripts" / "models.kiro.template.json").write_text(
+                (REPO_DIR / "scripts" / "models.kiro.template.json").read_text(encoding="utf-8")
+            )
+            cfg_path = fake_repo / "host-config.json"
+            cfg_path.write_text(
+                json.dumps({"schemaVersion": 1, "env": {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "40%"}})
+            )
+
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            zshrc = home / ".zshrc"
+
+            self.mod.sync_host(
+                repo_dir=fake_repo,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=zshrc,
+                key_mode="env",
+                apply=True,
+                skip_models=True,
+                skip_hooks=True,
+                install_packages=False,
+            )
+            rc_mtime = zshrc.stat().st_mtime_ns
+
+            # Now change env value in host-config.json
+            cfg_path.write_text(
+                json.dumps({"schemaVersion": 1, "env": {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "55%"}})
+            )
+            res = self.mod.sync_host(
+                repo_dir=fake_repo,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=zshrc,
+                key_mode="env",
+                apply=True,
+                skip_models=True,
+                skip_hooks=True,
+                install_packages=False,
+            )
+            self.assertIn("workflow-env", res["changed"])
+            self.assertFalse(any(c.startswith("shell-rc:") for c in res["changed"]))
+            self.assertEqual(zshrc.stat().st_mtime_ns, rc_mtime)
+            self.assertIn("55%", (pi_dir / "workflow-env.sh").read_text(encoding="utf-8"))
+
+    def test_hooks_migrate_old_paths_deduplicate_and_skip_uninstalled_clis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp) / "home"
+            home.mkdir()
+            pi_dir = home / ".pi" / "agent"
+            pi_dir.mkdir(parents=True)
+            (home / ".claude").mkdir()
+            # Old path + duplicate hook entry
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "hooks": {
+                            "Stop": [
+                                {"hooks": [{"type": "command", "command": "keep-me"}]},
+                                {"hooks": [{"type": "command", "command": "python3 /old/pi-workflow/scripts/sync-cli-sessions.py --hook-bg claude"}]},
+                                {"hooks": [{"type": "command", "command": "python3 /other/sync-cli-sessions.py --hook-bg claude"}]},
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Notice ~/.codex and ~/.gemini/config do NOT exist!
+
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                key_mode="env",
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                install_packages=False,
+            )
+            self.assertIn("claude-hooks", res["changed"])
+            self.assertIn("codex-hooks (not installed)", res["skipped"])
+            self.assertIn("agy-hooks (not installed)", res["skipped"])
+            self.assertFalse((home / ".codex").exists())
+            self.assertFalse((home / ".gemini").exists())
+
+            claude_cfg = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            stop_cmds = [h["command"] for g in claude_cfg["hooks"]["Stop"] for h in g.get("hooks", [])]
+            expected = f"python3 {(REPO_DIR / 'scripts' / 'sync-cli-sessions.py').resolve()} --hook-bg claude"
+            self.assertEqual(stop_cmds, ["keep-me", expected])
+
+    def test_models_preserve_other_providers_and_check_mode_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            (pi_dir / "models.json").write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "custom-local": {"baseUrl": "http://127.0.0.1:11434", "models": []},
+                            "kiro-claude": {"baseUrl": "http://old", "models": []},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Check mode must report changes without modifying files
+            chk = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=home / ".zshrc",
+                key_mode="secret-tool",
+                apply=False,
+                install_packages=False,
+            )
+            self.assertIn("models", chk["changed"])
+            self.assertFalse((pi_dir / "workflow-env.sh").exists())
+            self.assertFalse((pi_dir / "pi-workflow-sync-state.json").exists())
+
+            # Apply preserves custom-local and updates kiro-claude
+            self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=home / ".zshrc",
+                key_mode="secret-tool",
+                apply=True,
+                install_packages=False,
+            )
+            models = json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))
+            self.assertIn("custom-local", models["providers"])
+            self.assertEqual(models["providers"]["kiro-claude"]["baseUrl"], "http://localhost:7788")
+            self.assertIn("secret-tool", models["providers"]["kiro-claude"]["apiKey"])
+
+    def test_malformed_hook_json_warns_and_does_not_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp) / "home"
+            home.mkdir()
+            pi_dir = home / ".pi" / "agent"
+            pi_dir.mkdir(parents=True)
+            (home / ".codex").mkdir()
+            broken = "{not valid json"
+            (home / ".codex" / "hooks.json").write_text(broken, encoding="utf-8")
+
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                key_mode="env",
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                install_packages=False,
+            )
+            self.assertTrue(any("codex" in w.lower() for w in res["warnings"]))
+            self.assertEqual((home / ".codex" / "hooks.json").read_text(encoding="utf-8"), broken)
+
+    def test_packages_detection_handles_string_and_object_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            (pi_dir / "settings.json").write_text(
+                json.dumps({"packages": [{"source": "npm:pi-agy-provider@1.1.24"}]}),
+                encoding="utf-8",
+            )
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                key_mode="env",
+                apply=False,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                skip_hooks=True,
+                install_packages=False,
+            )
+            self.assertIn("packages", res["unchanged"])
+            self.assertEqual(res["changed"], [])
+
+            # Missing package reported in check mode
+            (pi_dir / "settings.json").write_text(json.dumps({"packages": []}), encoding="utf-8")
+            res2 = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                key_mode="env",
+                apply=False,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                skip_hooks=True,
+                install_packages=False,
+            )
+            self.assertIn("package:npm:pi-agy-provider", res2["changed"])
+
+    def test_unclosed_shell_rc_fence_warns_and_preserves_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            zshrc = home / ".zshrc"
+            broken = "# before\n# >>> pi-workflow env >>>\nexport X=1\n"
+            zshrc.write_text(broken, encoding="utf-8")
+
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=zshrc,
+                key_mode="env",
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_hooks=True,
+                install_packages=False,
+            )
+            self.assertTrue(any("unclosed" in w.lower() for w in res["warnings"]))
+            self.assertEqual(zshrc.read_text(encoding="utf-8"), broken)
+
+
+if __name__ == "__main__":
+    unittest.main()
