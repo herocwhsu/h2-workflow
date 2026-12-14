@@ -19,6 +19,8 @@ Never touches secrets (~/.pi/agent/langfuse.env, auth.json, Keychain).
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -31,7 +33,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 FENCE_START = "# >>> pi-workflow env >>>"
 FENCE_END = "# <<< pi-workflow env <<<"
@@ -46,14 +48,15 @@ def _iso_now() -> str:
 
 
 def _atomic_write(path: pathlib.Path, content: str, default_mode: Optional[int] = None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
     mode = None
-    if path.exists():
-        mode = path.stat().st_mode & 0o777
+    if target.exists():
+        mode = target.stat().st_mode & 0o777
     elif default_mode is not None:
         mode = default_mode
 
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
     tmp_path = pathlib.Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -62,13 +65,25 @@ def _atomic_write(path: pathlib.Path, content: str, default_mode: Optional[int] 
             os.fsync(fh.fileno())
         if mode is not None:
             os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
+        os.replace(tmp_path, target)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
         raise
+
+
+@contextlib.contextmanager
+def _sync_lock(agent_dir: pathlib.Path) -> Iterator[None]:
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = agent_dir / f"{STATE_FILENAME}.lock"
+    with open(lock_path, "w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def _read_text_or_empty(path: pathlib.Path) -> str:
@@ -211,6 +226,13 @@ def reconcile_shell_rc(
         b_start, b_end = blocks[0]
         if lines[b_start : b_end + 1] == desired:
             return "unchanged"
+
+    if rc_path.is_symlink():
+        warnings.append(
+            f"shell-rc ({rc_path}): symlink to {rc_path.resolve()}; "
+            "skipping automatic edit — add the pi-workflow source line manually"
+        )
+        return "skipped"
 
     if blocks:
         new_lines: list[str] = []
@@ -437,11 +459,37 @@ def _reconcile_agy_hooks(
             }
         ]
     }
-    if cfg_path.is_file() and data.get("langfuse-sync") == desired_block:
-        return "unchanged"
-
     updated = json.loads(json.dumps(data))
+
+    # Deduplicate legacy --hook-bg agy entries stored under any other top-level key
+    for block_key in list(updated.keys()):
+        if block_key == "langfuse-sync":
+            continue
+        block = updated.get(block_key)
+        if not isinstance(block, dict):
+            continue
+        block_changed = False
+        for ev_name in list(block.keys()):
+            ev_list = block.get(ev_name)
+            if not isinstance(ev_list, list):
+                continue
+            filtered = [
+                h
+                for h in ev_list
+                if not (isinstance(h, dict) and _is_sync_hook_cmd(h.get("command"), "agy"))
+            ]
+            if len(filtered) != len(ev_list):
+                block_changed = True
+                if filtered:
+                    block[ev_name] = filtered
+                else:
+                    del block[ev_name]
+        if block_changed and not block:
+            del updated[block_key]
+
     updated["langfuse-sync"] = desired_block
+    if cfg_path.is_file() and updated == data:
+        return "unchanged"
     if apply:
         _atomic_write(cfg_path, json.dumps(updated, indent=2) + "\n", default_mode=0o644)
     return "changed"
@@ -470,13 +518,13 @@ def reconcile_packages(
     apply: bool,
     install_packages: bool,
     warnings: list[str],
-) -> tuple[list[str], bool]:
+) -> tuple[list[str], list[str], bool]:
     """Check declared Pi packages; optionally install missing ones via `pi install`.
 
-    Returns (missing_or_installed_labels, any_changed).
+    Returns (changed_labels, missing_remaining, any_changed).
     """
     if not desired_packages:
-        return ([], False)
+        return ([], [], False)
 
     settings_path = pi_agent_dir / "settings.json"
     installed_ids: set[str] = set()
@@ -493,21 +541,21 @@ def reconcile_packages(
 
     missing = [pkg for pkg in desired_packages if _normalize_pkg_id(pkg) not in installed_ids]
     if not missing:
-        return ([], False)
+        return ([], [], False)
 
     if not apply:
-        return ([f"package:{p}" for p in missing], True)
+        return ([f"package:{p}" for p in missing], missing, True)
 
     if not install_packages:
-        warnings.append(f"packages: missing {', '.join(missing)} (auto-install disabled)")
-        return ([], False)
+        return ([], missing, False)
 
     pi_bin = shutil.which("pi")
     if not pi_bin:
         warnings.append(f"packages: 'pi' not on PATH; install manually: pi install {' '.join(missing)}")
-        return ([], False)
+        return ([], missing, False)
 
     installed_now: list[str] = []
+    still_missing: list[str] = []
     for pkg in missing:
         try:
             proc = subprocess.run(
@@ -519,11 +567,13 @@ def reconcile_packages(
             if proc.returncode == 0:
                 installed_now.append(f"package:{pkg}")
             else:
+                still_missing.append(pkg)
                 err = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or ["unknown error"]
                 warnings.append(f"packages: `pi install {pkg}` failed: {err[0]}")
         except (OSError, subprocess.SubprocessError) as exc:
+            still_missing.append(pkg)
             warnings.append(f"packages: `pi install {pkg}` failed: {exc}")
-    return (installed_now, bool(installed_now))
+    return (installed_now, still_missing, bool(installed_now))
 
 
 def pull_latest(repo_dir: pathlib.Path) -> tuple[bool, str]:
@@ -591,6 +641,40 @@ def sync_host(
         or pathlib.Path(os.environ.get("PI_CODING_AGENT_DIR", str(home / ".pi" / "agent")))
     ).resolve()
 
+    lock_cm = _sync_lock(agent_dir) if apply else contextlib.nullcontext()
+    with lock_cm:
+        return _sync_host_locked(
+            resolved_repo=resolved_repo,
+            home=home,
+            agent_dir=agent_dir,
+            shell_rc=shell_rc,
+            key_mode=key_mode,
+            apply=apply,
+            skip_models=skip_models,
+            skip_env=skip_env,
+            skip_shell_rc=skip_shell_rc,
+            skip_hooks=skip_hooks,
+            skip_packages=skip_packages,
+            install_packages=install_packages,
+            with_rules=with_rules,
+        )
+
+
+def _sync_host_locked(
+    resolved_repo: pathlib.Path,
+    home: pathlib.Path,
+    agent_dir: pathlib.Path,
+    shell_rc: Optional[pathlib.Path],
+    key_mode: str,
+    apply: bool,
+    skip_models: bool,
+    skip_env: bool,
+    skip_shell_rc: bool,
+    skip_hooks: bool,
+    skip_packages: bool,
+    install_packages: bool,
+    with_rules: bool,
+) -> dict[str, Any]:
     cfg_path = resolved_repo / "host-config.json"
     host_cfg: dict[str, Any] = {}
     warnings: list[str] = []
@@ -703,14 +787,17 @@ def sync_host(
 
     # 5. Pi packages
     desired_pkgs = [p for p in (host_cfg.get("packages") or []) if isinstance(p, str)]
+    missing_packages: list[str] = []
     if skip_packages:
         skipped.append("packages")
     else:
-        pkg_items, pkg_changed = reconcile_packages(
+        pkg_items, missing_packages, pkg_changed = reconcile_packages(
             agent_dir, desired_pkgs, apply, install_packages, warnings
         )
         if pkg_changed:
             changed.extend(pkg_items)
+        elif missing_packages:
+            skipped.append("packages (missing; run apply to install)")
         else:
             unchanged.append("packages")
 
@@ -733,7 +820,7 @@ def sync_host(
     )
     needs_new_shell = any(c == "workflow-env" or c.startswith("shell-rc:") for c in changed)
 
-    if apply and not warnings:
+    if apply:
         state_path = agent_dir / STATE_FILENAME
         state = {
             "schemaVersion": 1,
@@ -741,6 +828,8 @@ def sync_host(
             "repoDir": str(resolved_repo),
             "syncedAt": _iso_now(),
             "lastChanged": changed,
+            "missingPackages": missing_packages,
+            "warnings": warnings,
         }
         _atomic_write(state_path, json.dumps(state, indent=2) + "\n", default_mode=0o644)
 
@@ -751,6 +840,7 @@ def sync_host(
         "changed": changed,
         "unchanged": unchanged,
         "skipped": skipped,
+        "missingPackages": missing_packages,
         "warnings": warnings,
         "needsReload": needs_reload,
         "needsNewShell": needs_new_shell,

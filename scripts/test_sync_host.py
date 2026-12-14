@@ -451,6 +451,158 @@ class TestSyncHost(unittest.TestCase):
             self.assertTrue(any("unclosed" in w.lower() for w in res["warnings"]))
             self.assertEqual(zshrc.read_text(encoding="utf-8"), broken)
 
+    def test_symlinked_shell_rc_is_never_replaced_with_regular_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            target = pathlib.Path(tmp) / "dotfiles-zshrc"
+            target.write_text("# managed by dotfiles\n", encoding="utf-8")
+            zshrc = home / ".zshrc"
+            zshrc.unlink()
+            zshrc.symlink_to(target)
+
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=zshrc,
+                key_mode="env",
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_hooks=True,
+                install_packages=False,
+            )
+            self.assertTrue(zshrc.is_symlink())
+            self.assertEqual(zshrc.resolve(), target.resolve())
+            self.assertEqual(target.read_text(encoding="utf-8"), "# managed by dotfiles\n")
+            self.assertTrue(any("symlink" in w.lower() for w in res["warnings"]))
+
+            # When the symlink target already contains the desired fence, report unchanged without warning
+            fence = "\n".join(self.mod._desired_fence_lines(home, pi_dir)) + "\n"
+            target.write_text("# managed by dotfiles\n" + fence, encoding="utf-8")
+            res2 = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=zshrc,
+                key_mode="env",
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_hooks=True,
+                install_packages=False,
+            )
+            self.assertTrue(zshrc.is_symlink())
+            self.assertEqual(res2["warnings"], [])
+            self.assertTrue(any(u.startswith("shell-rc:") for u in res2["unchanged"]))
+
+    def test_apply_writes_state_even_with_missing_packages_or_warnings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            (pi_dir / "settings.json").write_text(json.dumps({"packages": []}), encoding="utf-8")
+
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=home / ".zshrc",
+                key_mode="env",
+                apply=True,
+                install_packages=False,
+            )
+            self.assertEqual(res["missingPackages"], ["npm:pi-agy-provider"])
+            state_path = pi_dir / "pi-workflow-sync-state.json"
+            self.assertTrue(state_path.is_file())
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["fingerprint"], res["fingerprint"])
+            self.assertEqual(state["missingPackages"], ["npm:pi-agy-provider"])
+            # Lock file exists from cross-process coordination
+            self.assertTrue((pi_dir / "pi-workflow-sync-state.json.lock").exists())
+
+    def test_agy_hooks_deduplicates_legacy_key_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            agy_hooks = home / ".gemini" / "config" / "hooks.json"
+            agy_hooks.write_text(
+                json.dumps(
+                    {
+                        "polish-input": {
+                            "PreInvocation": [{"type": "command", "command": "python3 polish.py"}]
+                        },
+                        "legacy-custom": {
+                            "Stop": [
+                                {"type": "command", "command": "echo keep-me"},
+                                {
+                                    "type": "command",
+                                    "command": "python3 /old/pi-workflow/scripts/sync-cli-sessions.py --hook-bg agy",
+                                },
+                            ]
+                        },
+                        "old-sync-only": {
+                            "Stop": [
+                                {
+                                    "type": "command",
+                                    "command": "python3 /another/sync-cli-sessions.py --hook-bg agy",
+                                }
+                            ]
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                key_mode="env",
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                install_packages=False,
+            )
+            self.assertIn("agy-hooks", res["changed"])
+            data = json.loads(agy_hooks.read_text(encoding="utf-8"))
+            self.assertIn("polish-input", data)
+            self.assertNotIn("old-sync-only", data)
+            self.assertEqual(
+                data["legacy-custom"]["Stop"],
+                [{"type": "command", "command": "echo keep-me"}],
+            )
+            expected = f"python3 {(REPO_DIR / 'scripts' / 'sync-cli-sessions.py').resolve()} --hook-bg agy"
+            self.assertEqual(data["langfuse-sync"]["Stop"][0]["command"], expected)
+
+    def test_setup_host_sh_runs_with_no_args_under_system_bash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            fake_bin = pathlib.Path(tmp) / "bin"
+            fake_bin.mkdir()
+            pi_stub = fake_bin / "pi"
+            pi_stub.write_text("#!/bin/sh\necho \"stub-pi $*\"\n", encoding="utf-8")
+            os.chmod(pi_stub, 0o755)
+
+            env = {
+                "HOME": str(home),
+                "SHELL": "/bin/zsh",
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "PI_CODING_AGENT_DIR": str(home / ".pi" / "agent"),
+            }
+            proc = subprocess.run(
+                ["/bin/bash", str(REPO_DIR / "scripts" / "setup-host.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertIn("stub-pi install", proc.stdout)
+            self.assertTrue((home / ".pi" / "agent" / "workflow-env.sh").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

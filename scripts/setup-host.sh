@@ -38,10 +38,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$CHECK_ONLY" -eq 0 ]]; then
-  SYNC_ARGS=("--apply" "${SYNC_ARGS[@]}")
+  SYNC_ARGS=("--apply" ${SYNC_ARGS[@]+"${SYNC_ARGS[@]}"})
 fi
 
-python3 "$REPO_DIR/scripts/sync-host.py" "${SYNC_ARGS[@]}"
+python3 "$REPO_DIR/scripts/sync-host.py" ${SYNC_ARGS[@]+"${SYNC_ARGS[@]}"}
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   exit 0

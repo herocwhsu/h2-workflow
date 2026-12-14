@@ -45,6 +45,8 @@ interface SyncState {
 	repoDir?: string;
 	syncedAt?: string;
 	lastChanged?: string[];
+	missingPackages?: string[];
+	warnings?: string[];
 }
 
 interface SyncResult {
@@ -54,6 +56,7 @@ interface SyncResult {
 	changed: string[];
 	unchanged: string[];
 	skipped: string[];
+	missingPackages?: string[];
 	warnings: string[];
 	needsReload: boolean;
 	needsNewShell: boolean;
@@ -184,6 +187,9 @@ function formatSyncSummary(res: SyncResult, prefix: string): string {
 	} else {
 		parts.push("already in sync");
 	}
+	if (res.missingPackages && res.missingPackages.length > 0) {
+		parts.push(`missing packages: ${res.missingPackages.join(", ")} (run /workflow-sync apply)`);
+	}
 	if (res.warnings.length > 0) {
 		parts.push(`warnings: ${res.warnings.join("; ")}`);
 	}
@@ -227,10 +233,11 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const res = out.result;
-			if (res.changed.length > 0 || res.warnings.length > 0) {
+			const hasMissing = (res.missingPackages?.length ?? 0) > 0;
+			if (res.changed.length > 0 || res.warnings.length > 0 || hasMissing) {
 				ctx.ui.notify(
 					formatSyncSummary(res, "[pi-workflow] Auto-synced host setup:"),
-					res.warnings.length > 0 ? "warning" : "info",
+					res.warnings.length > 0 || hasMissing ? "warning" : "info",
 				);
 			}
 		} finally {
@@ -301,7 +308,16 @@ export default function (pi: ExtensionAPI) {
 						`lastSync: ${prev?.syncedAt ?? "never"}`,
 					];
 					if (hydratedEnv.length > 0) parts.push(`envApplied: ${hydratedEnv.join(",")}`);
-					ctx.ui.notify(parts.join(" | "), inSync ? "info" : "warning");
+					if (prev?.missingPackages && prev.missingPackages.length > 0) {
+						parts.push(`missingPackages: ${prev.missingPackages.join(",")}`);
+					}
+					if (prev?.warnings && prev.warnings.length > 0) {
+						parts.push(`warnings: ${prev.warnings.length}`);
+					}
+					ctx.ui.notify(
+						parts.join(" | "),
+						inSync && !(prev?.missingPackages?.length) && !(prev?.warnings?.length) ? "info" : "warning",
+					);
 				}
 			}
 		},
