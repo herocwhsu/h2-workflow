@@ -28,14 +28,29 @@ import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 
 const STATE_FILENAME = "pi-workflow-sync-state.json";
+const HOST_LOCAL_FILENAME = "host-local.json";
+const EXTERNAL_SKILLS_DIRNAME = "external-skills";
 const SYNC_TIMEOUT_MS = 30_000;
 const PULL_TIMEOUT_MS = 120_000;
+
+interface ExternalSkillSpec {
+	name?: string;
+	repo?: string;
+	ref?: string;
+	subpath?: string;
+}
+
+interface ProfileSpec {
+	skillDir?: string;
+	externalSkills?: ExternalSkillSpec[];
+}
 
 interface HostConfig {
 	schemaVersion?: number;
 	catalog?: string;
 	packages?: string[];
 	env?: Record<string, string>;
+	profiles?: Record<string, ProfileSpec>;
 	cliHooks?: Record<string, { enabled?: boolean }>;
 }
 
@@ -45,6 +60,7 @@ interface SyncState {
 	repoDir?: string;
 	syncedAt?: string;
 	lastChanged?: string[];
+	activeProfiles?: string[];
 	missingPackages?: string[];
 	warnings?: string[];
 }
@@ -56,6 +72,8 @@ interface SyncResult {
 	changed: string[];
 	unchanged: string[];
 	skipped: string[];
+	activeProfiles?: string[];
+	activeSkillPaths?: string[];
 	missingPackages?: string[];
 	warnings: string[];
 	needsReload: boolean;
@@ -125,6 +143,49 @@ function readSyncState(agentDir: string): SyncState | null {
 	} catch {
 		return null;
 	}
+}
+
+export function readHostProfiles(agentDir: string): string[] {
+	const raw = readTextOrEmpty(path.join(agentDir, HOST_LOCAL_FILENAME));
+	if (!raw) return [];
+	try {
+		const parsed = JSON.parse(raw) as { profiles?: unknown };
+		if (!Array.isArray(parsed?.profiles)) return [];
+		const out: string[] = [];
+		for (const item of parsed.profiles) {
+			if (typeof item !== "string") continue;
+			const name = item.trim().toLowerCase();
+			if (name && name !== "common" && !out.includes(name)) out.push(name);
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+export function resolveProfileSkillPaths(pkgRoot: string, agentDir: string): string[] {
+	const cfg = loadHostConfig(pkgRoot);
+	const profilesCfg = cfg.profiles;
+	if (!profilesCfg || typeof profilesCfg !== "object") return [];
+	const active = readHostProfiles(agentDir);
+	const paths: string[] = [];
+	for (const prof of active) {
+		const spec = profilesCfg[prof];
+		if (!spec || typeof spec !== "object") continue;
+		if (typeof spec.skillDir === "string" && spec.skillDir) {
+			const candidate = path.resolve(pkgRoot, spec.skillDir);
+			if (fs.existsSync(candidate)) paths.push(candidate);
+		}
+		if (Array.isArray(spec.externalSkills)) {
+			for (const ext of spec.externalSkills) {
+				if (!ext || typeof ext.name !== "string" || !ext.name) continue;
+				const sub = typeof ext.subpath === "string" && ext.subpath ? ext.subpath : ".";
+				const candidate = path.resolve(agentDir, EXTERNAL_SKILLS_DIRNAME, ext.name, sub);
+				if (fs.existsSync(candidate)) paths.push(candidate);
+			}
+		}
+	}
+	return paths;
 }
 
 function hydrateEnvDefaults(cfg: HostConfig): string[] {
@@ -245,6 +306,12 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	pi.on("resources_discover", async () => {
+		const agentDir = path.resolve(getAgentDir());
+		const skillPaths = resolveProfileSkillPaths(pkgRoot, agentDir);
+		return skillPaths.length > 0 ? { skillPaths } : {};
+	});
+
 	pi.on("session_start", async (event, ctx) => {
 		if (event.reason === "startup" || event.reason === "reload") {
 			void maybeAutoSync(ctx);
@@ -252,11 +319,38 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("workflow-sync", {
-		description: "Sync pi-workflow host setup (/workflow-sync [status|check|apply|pull])",
+		description: "Sync pi-workflow host setup (/workflow-sync [status|check|apply|pull|profile <spec>])",
 		handler: async (args, ctx) => {
-			const sub = (args.trim().split(/\s+/)[0] || "status").toLowerCase();
+			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			const sub = (tokens[0] || "status").toLowerCase();
 
 			switch (sub) {
+				case "profile": {
+					const spec = tokens.slice(1).join(",").trim();
+					const agentDir = path.resolve(getAgentDir());
+					if (!spec || spec === "status") {
+						const active = readHostProfiles(agentDir);
+						const label = active.length > 0 ? `common, ${active.join(", ")}` : "common";
+						ctx.ui.notify(
+							`[pi-workflow] Active skill profiles: ${label} (set with /workflow-sync profile work | private | work,private | off)`,
+							"info",
+						);
+						return;
+					}
+					const out = await runSyncScript(pkgRoot, ["--apply", "--profile", spec], PULL_TIMEOUT_MS);
+					if (!out.ok || !out.result) {
+						ctx.ui.notify(`[pi-workflow] Profile update failed: ${out.error ?? "unknown error"}`, "error");
+						return;
+					}
+					const res = out.result;
+					const active = res.activeProfiles ?? [];
+					const label = active.length > 0 ? `common, ${active.join(", ")}` : "common";
+					ctx.ui.notify(
+						`${formatSyncSummary(res, `[pi-workflow] Profiles (${label}):`)}`,
+						res.warnings.length > 0 ? "warning" : "info",
+					);
+					return;
+				}
 				case "check": {
 					const out = await runSyncScript(pkgRoot, ["--check"], SYNC_TIMEOUT_MS);
 					if (!out.ok || !out.result) {
@@ -302,8 +396,11 @@ export default function (pi: ExtensionAPI) {
 					const currentFp = computeFingerprint(pkgRoot);
 					const prev = readSyncState(agentDir);
 					const inSync = prev?.fingerprint === currentFp;
+					const activeProfiles = readHostProfiles(agentDir);
+					const profileLabel = activeProfiles.length > 0 ? `common,${activeProfiles.join(",")}` : "common";
 					const parts = [
 						`host-sync: ${disabled ? "DISABLED" : inSync ? "IN_SYNC" : "DRIFT"}`,
+						`profiles: ${profileLabel}`,
 						`fp: ${currentFp.slice(0, 10)}`,
 						`lastSync: ${prev?.syncedAt ?? "never"}`,
 					];

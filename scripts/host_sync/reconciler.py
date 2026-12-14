@@ -22,6 +22,13 @@ from .io_utils import (
     sync_lock,
 )
 from .packages import reconcile_packages
+from .profiles import (
+    read_host_profiles,
+    reconcile_external_profile_skills,
+    reconcile_runtime_lib,
+    resolve_active_skill_paths,
+    write_host_profiles,
+)
 from .shell_env import (
     WORKFLOW_ENV_FILENAME,
     detect_shell_rc,
@@ -220,6 +227,7 @@ def sync_host(
     install_packages: bool = True,
     with_rules: bool = False,
     write_static_models: bool = False,
+    profiles: Optional[list[str]] = None,
     lock_timeout_s: float = 15.0,
 ) -> dict[str, Any]:
     resolved_repo = repo_dir.resolve()
@@ -248,6 +256,7 @@ def sync_host(
                     install_packages=install_packages,
                     with_rules=with_rules,
                     write_static_models=write_static_models,
+                    profiles=profiles,
                 )
         except SyncLockTimeout as exc:
             return {
@@ -258,6 +267,8 @@ def sync_host(
                 "unchanged": [],
                 "skipped": ["all (lock held by another sync)"],
                 "missingPackages": [],
+                "activeProfiles": read_host_profiles(agent_dir),
+                "activeSkillPaths": [],
                 "warnings": [str(exc)],
                 "needsReload": False,
                 "needsNewShell": False,
@@ -278,6 +289,7 @@ def sync_host(
         install_packages=install_packages,
         with_rules=with_rules,
         write_static_models=write_static_models,
+        profiles=profiles,
     )
 
 
@@ -296,6 +308,7 @@ def _sync_host_locked(
     install_packages: bool,
     with_rules: bool,
     write_static_models: bool,
+    profiles: Optional[list[str]],
 ) -> dict[str, Any]:
     cfg_path = resolved_repo / "host-config.json"
     host_cfg: dict[str, Any] = {}
@@ -441,7 +454,41 @@ def _sync_host_locked(
         else:
             unchanged.append("packages")
 
-    # 6. Optional AGENTS.md rules symlink (--with-rules)
+    # 6. Runtime helper symlink (~/.pi/agent/lib.sh) & host skill profiles
+    lib_st = reconcile_runtime_lib(resolved_repo, agent_dir, apply, warnings)
+    if lib_st == "changed":
+        changed.append("runtime-lib")
+    elif lib_st == "unchanged":
+        unchanged.append("runtime-lib")
+
+    profiles_cfg = host_cfg.get("profiles") if isinstance(host_cfg.get("profiles"), dict) else {}
+    valid_profiles = {k for k in profiles_cfg.keys() if isinstance(k, str) and k != "common"}
+    if profiles is not None:
+        prof_st, active_profiles = write_host_profiles(
+            agent_dir, profiles, valid_profiles, apply, warnings
+        )
+        if prof_st == "changed":
+            changed.append("profiles")
+        elif prof_st == "unchanged":
+            unchanged.append("profiles")
+    else:
+        active_profiles = read_host_profiles(agent_dir)
+
+    ext_changed, ext_missing = reconcile_external_profile_skills(
+        agent_dir,
+        host_cfg,
+        active_profiles,
+        apply=apply,
+        allow_network=install_packages,
+        warnings=warnings,
+    )
+    changed.extend(ext_changed)
+    if ext_missing:
+        skipped.append(f"external-skills (missing: {', '.join(ext_missing)}; run /workflow-sync apply)")
+
+    active_skill_paths = resolve_active_skill_paths(resolved_repo, agent_dir, host_cfg, active_profiles)
+
+    # 7. Optional AGENTS.md rules symlink (--with-rules)
     if with_rules:
         rules_src = pathlib.Path(
             os.environ.get("PI_WORKFLOW_RULES", str(resolved_repo / "templates" / "AGENTS.md"))
@@ -458,7 +505,10 @@ def _sync_host_locked(
             warnings.append(f"rules: source not found at {rules_src}")
 
     needs_reload = any(
-        c == "models" or c == "workflow-env" or c.startswith("package:") for c in changed
+        c in ("models", "workflow-env", "profiles")
+        or c.startswith("package:")
+        or c.startswith("external-skill:")
+        for c in changed
     )
     needs_new_shell = any(c == "workflow-env" or c.startswith("shell-rc:") for c in changed)
 
@@ -470,6 +520,7 @@ def _sync_host_locked(
             "repoDir": str(resolved_repo),
             "syncedAt": iso_now(),
             "lastChanged": changed,
+            "activeProfiles": active_profiles,
             "missingPackages": missing_packages,
             "warnings": warnings,
         }
@@ -485,6 +536,8 @@ def _sync_host_locked(
         "changed": changed,
         "unchanged": unchanged,
         "skipped": skipped,
+        "activeProfiles": active_profiles,
+        "activeSkillPaths": active_skill_paths,
         "missingPackages": missing_packages,
         "warnings": warnings,
         "needsReload": needs_reload,

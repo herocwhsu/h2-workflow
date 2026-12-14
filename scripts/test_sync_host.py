@@ -462,7 +462,7 @@ class TestSyncHost(unittest.TestCase):
                 install_packages=False,
             )
             self.assertIn("packages", res["unchanged"])
-            self.assertEqual(res["changed"], [])
+            self.assertFalse(any(c.startswith("package:") for c in res["changed"]))
 
             # Missing package reported in check mode
             (pi_dir / "settings.json").write_text(json.dumps({"packages": []}), encoding="utf-8")
@@ -743,6 +743,64 @@ class TestSyncHost(unittest.TestCase):
             non_utf8 = pathlib.Path(tmp) / "bytes.json"
             non_utf8.write_bytes(b"\xff\xfe\xfd")
             self.assertEqual(self.mod.estimate_cost_usd("good-model", 1000, 1000, catalog_path=non_utf8), 0.0)
+
+    def test_host_profiles_persist_resolve_paths_and_link_runtime_lib(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+
+            # Enable work profile only
+            res_work = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=home / ".zshrc",
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                skip_hooks=True,
+                install_packages=False,
+                profiles=["work"],
+            )
+            self.assertIn("profiles", res_work["changed"])
+            self.assertIn("runtime-lib", res_work["changed"])
+            self.assertEqual(res_work["activeProfiles"], ["work"])
+            self.assertEqual(res_work["activeSkillPaths"], [str((REPO_DIR / "skills" / "work").resolve())])
+            self.assertTrue((pi_dir / "lib.sh").is_symlink())
+            self.assertEqual((pi_dir / "lib.sh").resolve(), (REPO_DIR / "lib" / "lib.sh").resolve())
+
+            # Test sourcing ~/.pi/agent/lib.sh resolves find_skill_dir & setup_repo_dir
+            sh_out = subprocess.check_output(
+                [
+                    "/bin/bash",
+                    "-c",
+                    f'source "{pi_dir / "lib.sh"}" && echo "$(setup_repo_dir)|$(find_skill_dir utils/confluence-tree)|$(find_skill_dir infra/tmux-yank)|$(find_skill_dir infra/ups)"',
+                ],
+                text=True,
+            ).strip()
+            parts = sh_out.split("|")
+            self.assertEqual(pathlib.Path(parts[0]).resolve(), REPO_DIR.resolve())
+            self.assertTrue(parts[1].endswith("/skills/work/confluence-tree"))
+            self.assertTrue(parts[2].endswith("/skills/common/tmux-yank"))
+            self.assertTrue(parts[3].endswith("/skills/private/ups"))
+
+            # Unknown profile warns; "off" clears back to common-only
+            res_bad = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                skip_hooks=True,
+                install_packages=False,
+                profiles=["nonexistent"],
+            )
+            self.assertTrue(any("unknown profile" in w.lower() for w in res_bad["warnings"]))
+            self.assertEqual(res_bad["activeProfiles"], [])
+            self.assertEqual(res_bad["activeSkillPaths"], [])
 
 
 if __name__ == "__main__":

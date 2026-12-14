@@ -27,7 +27,7 @@ while [[ $# -gt 0 ]]; do
       CHECK_ONLY=1; SYNC_ARGS+=("--check"); shift ;;
     --git)
       PACKAGE_SPEC="$2"; shift 2 ;;
-    --key-mode|--shell-rc)
+    --key-mode|--shell-rc|--profile)
       SYNC_ARGS+=("$1" "$2"); shift 2 ;;
     -h|--help)
       sed -n '2,16p' "$0" | sed 's/^# \?//'

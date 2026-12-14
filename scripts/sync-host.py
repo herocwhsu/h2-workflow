@@ -45,6 +45,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--pi-agent-dir", type=pathlib.Path, default=None)
     parser.add_argument("--shell-rc", type=pathlib.Path, default=None)
     parser.add_argument("--key-mode", choices=["auto", "keychain", "secret-tool", "env"], default="auto")
+    parser.add_argument("--profile", default=None, help="Comma-separated host skill profiles (e.g. work, private, work,private, none)")
     parser.add_argument("--write-static-models", action="store_true", help="Write managed providers into models.json instead of relying on kiro-provider.ts")
     parser.add_argument("--skip-models", action="store_true")
     parser.add_argument("--skip-env", action="store_true")
@@ -61,6 +62,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         ok, msg = pull_latest(args.repo_dir)
         pull_info = {"ok": ok, "message": msg}
 
+    profiles_list: Optional[list[str]] = None
+    if args.profile is not None:
+        profiles_list = [p.strip() for p in args.profile.split(",") if p.strip()]
+
     res = sync_host(
         repo_dir=args.repo_dir,
         home_dir=args.home,
@@ -76,6 +81,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         install_packages=not args.no_install_packages,
         with_rules=args.with_rules,
         write_static_models=args.write_static_models,
+        profiles=profiles_list,
     )
     if pull_info is not None:
         res["pull"] = pull_info
@@ -95,6 +101,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"[sync-host] Unchanged: {', '.join(res['unchanged'])}")
         if res["skipped"]:
             print(f"[sync-host] Skipped: {', '.join(res['skipped'])}")
+        if res.get("activeProfiles"):
+            print(f"[sync-host] Active profiles: common, {', '.join(res['activeProfiles'])}")
+        else:
+            print("[sync-host] Active profiles: common")
         for w in res["warnings"]:
             print(f"[sync-host] WARN: {w}", file=sys.stderr)
         if not args.check and res["needsReload"]:

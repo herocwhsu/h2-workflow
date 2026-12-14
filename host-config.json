@@ -7,6 +7,25 @@
   "env": {
     "AGY_CLI_AUTO_COMPACT_OVERRIDE": "40%"
   },
+  "profiles": {
+    "common": {
+      "skillDir": "skills/common"
+    },
+    "work": {
+      "skillDir": "skills/work"
+    },
+    "private": {
+      "skillDir": "skills/private",
+      "externalSkills": [
+        {
+          "name": "obsidian",
+          "repo": "obsidianmd/obsidian-skills",
+          "ref": "9c9560a870fd490b0e1a847f2c8401a50e2d931d",
+          "subpath": "plugins/obsidian/skills"
+        }
+      ]
+    }
+  },
   "cliHooks": {
     "claude": {
       "enabled": true
