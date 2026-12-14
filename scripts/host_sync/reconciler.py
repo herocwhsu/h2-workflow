@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
@@ -36,12 +35,12 @@ def compute_fingerprint(repo_dir: pathlib.Path, host_config: Optional[dict[str, 
     resolved = repo_dir.resolve()
     cfg_raw = read_text_or_empty(resolved / "host-config.json")
     catalog_rel = "catalog.json"
-    if isinstance(host_config, dict) and isinstance(host_config.get("catalog"), str):
+    if isinstance(host_config, dict) and isinstance(host_config.get("catalog"), str) and host_config["catalog"]:
         catalog_rel = host_config["catalog"]
     elif cfg_raw:
         try:
             parsed = json.loads(cfg_raw)
-            if isinstance(parsed, dict) and isinstance(parsed.get("catalog"), str):
+            if isinstance(parsed, dict) and isinstance(parsed.get("catalog"), str) and parsed["catalog"]:
                 catalog_rel = parsed["catalog"]
         except json.JSONDecodeError:
             pass
@@ -95,14 +94,20 @@ def reconcile_models(
             return "unchanged"
 
         updated = json.loads(json.dumps(existing))
+        auto_key_expr = detect_key_expr("auto")
         removed_any = False
         for name, cfg in catalog_providers.items():
             if name not in updated["providers"]:
                 continue
             cur = updated["providers"][name]
             default_url = cfg.get("baseUrl") if isinstance(cfg, dict) else None
-            # Only prune entries matching the default managed baseUrl (keep custom user overrides)
-            if isinstance(cur, dict) and cur.get("baseUrl") == default_url:
+            # Only prune entries matching both default baseUrl and auto-detected apiKey
+            # (preserving custom endpoints or non-default --key-mode choices such as $KIRO_PROXY_KEY)
+            if (
+                isinstance(cur, dict)
+                and cur.get("baseUrl") == default_url
+                and cur.get("apiKey") == auto_key_expr
+            ):
                 del updated["providers"][name]
                 removed_any = True
 
@@ -258,23 +263,22 @@ def sync_host(
                 "needsNewShell": False,
             }
 
-    with contextlib.nullcontext():
-        return _sync_host_locked(
-            resolved_repo=resolved_repo,
-            home=home,
-            agent_dir=agent_dir,
-            shell_rc=shell_rc,
-            key_mode=key_mode,
-            apply=False,
-            skip_models=skip_models,
-            skip_env=skip_env,
-            skip_shell_rc=skip_shell_rc,
-            skip_hooks=skip_hooks,
-            skip_packages=skip_packages,
-            install_packages=install_packages,
-            with_rules=with_rules,
-            write_static_models=write_static_models,
-        )
+    return _sync_host_locked(
+        resolved_repo=resolved_repo,
+        home=home,
+        agent_dir=agent_dir,
+        shell_rc=shell_rc,
+        key_mode=key_mode,
+        apply=False,
+        skip_models=skip_models,
+        skip_env=skip_env,
+        skip_shell_rc=skip_shell_rc,
+        skip_hooks=skip_hooks,
+        skip_packages=skip_packages,
+        install_packages=install_packages,
+        with_rules=with_rules,
+        write_static_models=write_static_models,
+    )
 
 
 def _sync_host_locked(
@@ -343,14 +347,24 @@ def _sync_host_locked(
         skipped.append("workflow-env")
     else:
         env_path = agent_dir / WORKFLOW_ENV_FILENAME
-        desired_env = render_workflow_env(env_map, warnings)
-        existing_env = env_path.read_text(encoding="utf-8") if env_path.is_file() else None
-        if existing_env == desired_env:
-            unchanged.append("workflow-env")
+        if env_path.is_symlink() and not env_path.exists():
+            warnings.append(f"workflow-env: {env_path} is a dangling symlink; skipping")
+            skipped.append("workflow-env")
         else:
-            if apply:
-                atomic_write(env_path, desired_env, default_mode=0o644)
-            changed.append("workflow-env")
+            desired_env = render_workflow_env(env_map, warnings)
+            existing_env = env_path.read_text(encoding="utf-8") if env_path.is_file() else None
+            if existing_env == desired_env:
+                unchanged.append("workflow-env")
+            else:
+                if apply:
+                    try:
+                        atomic_write(env_path, desired_env, default_mode=0o644)
+                        changed.append("workflow-env")
+                    except DanglingSymlinkError as exc:
+                        warnings.append(f"workflow-env: {exc}")
+                        skipped.append("workflow-env")
+                else:
+                    changed.append("workflow-env")
 
     # 3. Shell rc source fence
     if skip_shell_rc:
@@ -459,7 +473,10 @@ def _sync_host_locked(
             "missingPackages": missing_packages,
             "warnings": warnings,
         }
-        atomic_write(state_path, json.dumps(state, indent=2) + "\n", default_mode=0o644)
+        try:
+            atomic_write(state_path, json.dumps(state, indent=2) + "\n", default_mode=0o644)
+        except DanglingSymlinkError as exc:
+            warnings.append(f"state: {exc}")
 
     return {
         "fingerprint": fingerprint,

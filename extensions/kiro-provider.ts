@@ -62,7 +62,18 @@ export function detectKiroKeyExpr(mode = process.env.PI_KIRO_KEY_MODE || "auto")
 }
 
 export function loadCatalogProviders(pkgRoot: string): Record<string, ProviderConfig> {
-	const catalogPath = path.join(pkgRoot, "catalog.json");
+	let catalogRel = "catalog.json";
+	try {
+		const hostCfg = JSON.parse(fs.readFileSync(path.join(pkgRoot, "host-config.json"), "utf-8")) as {
+			catalog?: unknown;
+		};
+		if (typeof hostCfg?.catalog === "string" && hostCfg.catalog) {
+			catalogRel = hostCfg.catalog;
+		}
+	} catch {
+		// fall back to default catalog.json
+	}
+	const catalogPath = path.join(pkgRoot, catalogRel);
 	try {
 		const parsed = JSON.parse(fs.readFileSync(catalogPath, "utf-8")) as CatalogFile;
 		return parsed?.providers && typeof parsed.providers === "object" ? parsed.providers : {};

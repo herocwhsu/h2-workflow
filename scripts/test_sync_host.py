@@ -353,7 +353,7 @@ class TestSyncHost(unittest.TestCase):
             self.assertFalse((pi_dir / "workflow-env.sh").exists())
             self.assertFalse((pi_dir / "pi-workflow-sync-state.json").exists())
 
-            # Apply in static mode preserves custom-local and updates kiro-claude
+            # Apply in static mode with non-default key-mode ("secret-tool" on macOS)
             self.mod.sync_host(
                 repo_dir=REPO_DIR,
                 home_dir=home,
@@ -369,13 +369,28 @@ class TestSyncHost(unittest.TestCase):
             self.assertEqual(models["providers"]["kiro-claude"]["baseUrl"], "http://localhost:7788")
             self.assertIn("secret-tool", models["providers"]["kiro-claude"]["apiKey"])
 
-            # Default mode (kiro-provider.ts active) prunes default kiro-claude while keeping custom-local
+            # Non-default apiKey ($KIRO_PROXY_KEY vs auto key) must NOT be pruned
+            models["providers"]["kiro-claude"]["apiKey"] = "$CUSTOM_NON_AUTO_KEY"
+            (pi_dir / "models.json").write_text(json.dumps(models), encoding="utf-8")
+            res_keep_key = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=home / ".zshrc",
+                apply=True,
+                install_packages=False,
+            )
+            self.assertIn("models", res_keep_key["unchanged"])
+            self.assertIn("kiro-claude", json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))["providers"])
+
+            # Default auto-mode kiro-claude IS cleanly pruned while keeping custom-local
+            models["providers"]["kiro-claude"]["apiKey"] = self.mod.detect_key_expr("auto")
+            (pi_dir / "models.json").write_text(json.dumps(models), encoding="utf-8")
             res_prune = self.mod.sync_host(
                 repo_dir=REPO_DIR,
                 home_dir=home,
                 pi_agent_dir=pi_dir,
                 shell_rc=home / ".zshrc",
-                key_mode="secret-tool",
                 apply=True,
                 install_packages=False,
             )
@@ -385,7 +400,11 @@ class TestSyncHost(unittest.TestCase):
             self.assertNotIn("kiro-claude", models_after["providers"])
 
             # Custom user kiro-claude baseUrl is NOT pruned
-            models_after["providers"]["kiro-claude"] = {"baseUrl": "http://my-custom-host:9999", "models": []}
+            models_after["providers"]["kiro-claude"] = {
+                "baseUrl": "http://my-custom-host:9999",
+                "apiKey": self.mod.detect_key_expr("auto"),
+                "models": [],
+            }
             (pi_dir / "models.json").write_text(json.dumps(models_after), encoding="utf-8")
             res_keep = self.mod.sync_host(
                 repo_dir=REPO_DIR,
@@ -702,6 +721,28 @@ class TestSyncHost(unittest.TestCase):
         kg = REPO_DIR / "scripts" / "kiro-gateway" / "kiro-gateway.sh"
         proc_n = subprocess.run(["/bin/bash", "-n", str(kg)], capture_output=True, text=True)
         self.assertEqual(proc_n.returncode, 0, proc_n.stderr)
+
+    def test_malformed_catalog_pricing_entries_fail_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = pathlib.Path(tmp) / "bad.json"
+            bad.write_text(
+                json.dumps(
+                    {
+                        "pricing": [
+                            {"match": "[unclosed", "matchType": "baseRegex", "input": 1.0, "output": 2.0},
+                            {"match": "broken-num", "matchType": "substring", "input": "nan-str", "output": 2.0},
+                            {"match": "good-model", "matchType": "substring", "input": 1.0, "output": 2.0},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(self.mod.estimate_cost_usd("broken-num", 1000, 1000, catalog_path=bad), 0.0)
+            self.assertAlmostEqual(self.mod.estimate_cost_usd("good-model", 1_000_000, 0, catalog_path=bad), 1.0)
+
+            non_utf8 = pathlib.Path(tmp) / "bytes.json"
+            non_utf8.write_bytes(b"\xff\xfe\xfd")
+            self.assertEqual(self.mod.estimate_cost_usd("good-model", 1000, 1000, catalog_path=non_utf8), 0.0)
 
 
 if __name__ == "__main__":
