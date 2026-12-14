@@ -1,0 +1,89 @@
+/**
+ * Dynamic Kiro Gateway Provider Extension for Pi
+ *
+ * Registers providers declared in `pi-workflow/catalog.json` (e.g. `kiro-claude`)
+ * directly via `pi.registerProvider()` so every host gets updated model IDs,
+ * context windows, headers, and pricing on `/reload` or Pi restart without
+ * maintaining static copies in `~/.pi/agent/models.json`.
+ *
+ * Authentication syntax (`!security ...`, `!secret-tool ...`, `$KIRO_PROXY_KEY`)
+ * is resolved dynamically per OS (override with `PI_KIRO_KEY_MODE=keychain|secret-tool|env`).
+ * Opt out with `PI_WORKFLOW_DISABLE_KIRO_PROVIDER=1`.
+ */
+
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
+
+interface CatalogFile {
+	providers?: Record<string, ProviderConfig>;
+}
+
+function getPackageRoot(): string {
+	const raw = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+	try {
+		return fs.realpathSync(raw);
+	} catch {
+		return raw;
+	}
+}
+
+function commandExists(cmd: string): boolean {
+	try {
+		execFileSync("which", [cmd], { stdio: "ignore", timeout: 1000 });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export function detectKiroKeyExpr(mode = process.env.PI_KIRO_KEY_MODE || "auto"): string {
+	let resolved = mode.trim().toLowerCase();
+	if (!resolved || resolved === "auto") {
+		if (process.platform === "darwin" && commandExists("security")) {
+			resolved = "keychain";
+		} else if (commandExists("secret-tool")) {
+			resolved = "secret-tool";
+		} else {
+			resolved = "env";
+		}
+	}
+	switch (resolved) {
+		case "keychain":
+			return '!security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w';
+		case "secret-tool":
+			return "!secret-tool lookup service agent-skills-setup:kiro-gateway account proxy-key";
+		case "env":
+		default:
+			return "$KIRO_PROXY_KEY";
+	}
+}
+
+export function loadCatalogProviders(pkgRoot: string): Record<string, ProviderConfig> {
+	const catalogPath = path.join(pkgRoot, "catalog.json");
+	try {
+		const parsed = JSON.parse(fs.readFileSync(catalogPath, "utf-8")) as CatalogFile;
+		return parsed?.providers && typeof parsed.providers === "object" ? parsed.providers : {};
+	} catch {
+		return {};
+	}
+}
+
+export default function (pi: ExtensionAPI) {
+	if (process.env.PI_WORKFLOW_DISABLE_KIRO_PROVIDER === "1") return;
+
+	const pkgRoot = getPackageRoot();
+	const providers = loadCatalogProviders(pkgRoot);
+	const keyExpr = detectKiroKeyExpr();
+
+	for (const [providerName, rawConfig] of Object.entries(providers)) {
+		if (!rawConfig || typeof rawConfig !== "object") continue;
+		const config: ProviderConfig = {
+			...rawConfig,
+			apiKey: rawConfig.apiKey === "__KIRO_API_KEY_EXPR__" ? keyExpr : rawConfig.apiKey,
+		};
+		pi.registerProvider(providerName, config);
+	}
+}

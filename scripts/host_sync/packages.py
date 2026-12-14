@@ -1,0 +1,93 @@
+"""Pi package check and installation for pi-workflow host sync."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+
+
+def normalize_pkg_id(spec: str) -> str:
+    s = spec.strip()
+    if s.startswith("npm:"):
+        rest = s[4:]
+        if rest.startswith("@"):
+            parts = rest.split("/", 1)
+            if len(parts) == 2 and "@" in parts[1]:
+                rest = f"{parts[0]}/{parts[1].split('@', 1)[0]}"
+        elif "@" in rest:
+            rest = rest.split("@", 1)[0]
+        return f"npm:{rest}"
+    if s.startswith("git:") or s.startswith("https://") or s.startswith("http://"):
+        return s.split("@", 1)[0].rstrip("/")
+    return s
+
+
+def reconcile_packages(
+    pi_agent_dir: pathlib.Path,
+    desired_packages: list[str],
+    apply: bool,
+    install_packages: bool,
+    warnings: list[str],
+) -> tuple[list[str], list[str], bool]:
+    """Check declared Pi packages; optionally install missing ones via `pi install`.
+
+    Passes PI_WORKFLOW_DISABLE_AUTO_SYNC=1 to child `pi install` processes so a
+    nested Pi invocation cannot re-enter the host-sync lock.
+    """
+    if not desired_packages:
+        return ([], [], False)
+
+    settings_path = pi_agent_dir / "settings.json"
+    installed_ids: set[str] = set()
+    if settings_path.is_file():
+        try:
+            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            for item in settings.get("packages", []) or []:
+                if isinstance(item, str):
+                    installed_ids.add(normalize_pkg_id(item))
+                elif isinstance(item, dict) and isinstance(item.get("source"), str):
+                    installed_ids.add(normalize_pkg_id(item["source"]))
+        except (json.JSONDecodeError, OSError) as exc:
+            warnings.append(f"packages: could not read {settings_path} ({exc})")
+
+    missing = [pkg for pkg in desired_packages if normalize_pkg_id(pkg) not in installed_ids]
+    if not missing:
+        return ([], [], False)
+
+    if not apply:
+        return ([f"package:{p}" for p in missing], missing, True)
+
+    if not install_packages:
+        return ([], missing, False)
+
+    pi_bin = shutil.which("pi")
+    if not pi_bin:
+        warnings.append(f"packages: 'pi' not on PATH; install manually: pi install {' '.join(missing)}")
+        return ([], missing, False)
+
+    child_env = dict(os.environ)
+    child_env["PI_WORKFLOW_DISABLE_AUTO_SYNC"] = "1"
+    installed_now: list[str] = []
+    still_missing: list[str] = []
+    for pkg in missing:
+        try:
+            proc = subprocess.run(
+                [pi_bin, "install", pkg],
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode == 0:
+                installed_now.append(f"package:{pkg}")
+            else:
+                still_missing.append(pkg)
+                err = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or ["unknown error"]
+                warnings.append(f"packages: `pi install {pkg}` failed: {err[0]}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            still_missing.append(pkg)
+            warnings.append(f"packages: `pi install {pkg}` failed: {exc}")
+    return (installed_now, still_missing, bool(installed_now))

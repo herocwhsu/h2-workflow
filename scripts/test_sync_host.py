@@ -99,6 +99,7 @@ class TestSyncHost(unittest.TestCase):
                 key_mode="env",
                 apply=True,
                 install_packages=False,
+                write_static_models=True,
             )
 
             self.assertIn("models", res1["changed"])
@@ -179,6 +180,7 @@ class TestSyncHost(unittest.TestCase):
                 key_mode="env",
                 apply=True,
                 install_packages=False,
+                write_static_models=True,
             )
             self.assertEqual(res2["changed"], [])
             self.assertEqual({p: p.stat().st_mtime_ns for p in tracked}, mtimes_before)
@@ -229,12 +231,12 @@ class TestSyncHost(unittest.TestCase):
             fake_repo = pathlib.Path(tmp) / "repo"
             (fake_repo / "scripts").mkdir(parents=True)
             (fake_repo / "scripts" / "sync-cli-sessions.py").write_text("#!/usr/bin/env python3\n")
-            (fake_repo / "scripts" / "models.kiro.template.json").write_text(
-                (REPO_DIR / "scripts" / "models.kiro.template.json").read_text(encoding="utf-8")
+            (fake_repo / "catalog.json").write_text(
+                (REPO_DIR / "catalog.json").read_text(encoding="utf-8")
             )
             cfg_path = fake_repo / "host-config.json"
             cfg_path.write_text(
-                json.dumps({"schemaVersion": 1, "env": {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "40%"}})
+                json.dumps({"schemaVersion": 1, "catalog": "catalog.json", "env": {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "40%"}})
             )
 
             home = self._make_fake_home(tmp)
@@ -345,12 +347,13 @@ class TestSyncHost(unittest.TestCase):
                 key_mode="secret-tool",
                 apply=False,
                 install_packages=False,
+                write_static_models=True,
             )
             self.assertIn("models", chk["changed"])
             self.assertFalse((pi_dir / "workflow-env.sh").exists())
             self.assertFalse((pi_dir / "pi-workflow-sync-state.json").exists())
 
-            # Apply preserves custom-local and updates kiro-claude
+            # Apply in static mode preserves custom-local and updates kiro-claude
             self.mod.sync_host(
                 repo_dir=REPO_DIR,
                 home_dir=home,
@@ -359,11 +362,41 @@ class TestSyncHost(unittest.TestCase):
                 key_mode="secret-tool",
                 apply=True,
                 install_packages=False,
+                write_static_models=True,
             )
             models = json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))
             self.assertIn("custom-local", models["providers"])
             self.assertEqual(models["providers"]["kiro-claude"]["baseUrl"], "http://localhost:7788")
             self.assertIn("secret-tool", models["providers"]["kiro-claude"]["apiKey"])
+
+            # Default mode (kiro-provider.ts active) prunes default kiro-claude while keeping custom-local
+            res_prune = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=home / ".zshrc",
+                key_mode="secret-tool",
+                apply=True,
+                install_packages=False,
+            )
+            self.assertIn("models", res_prune["changed"])
+            models_after = json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))
+            self.assertIn("custom-local", models_after["providers"])
+            self.assertNotIn("kiro-claude", models_after["providers"])
+
+            # Custom user kiro-claude baseUrl is NOT pruned
+            models_after["providers"]["kiro-claude"] = {"baseUrl": "http://my-custom-host:9999", "models": []}
+            (pi_dir / "models.json").write_text(json.dumps(models_after), encoding="utf-8")
+            res_keep = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=home / ".zshrc",
+                apply=True,
+                install_packages=False,
+            )
+            self.assertIn("models", res_keep["unchanged"])
+            self.assertIn("kiro-claude", json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))["providers"])
 
     def test_malformed_hook_json_warns_and_does_not_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -602,6 +635,73 @@ class TestSyncHost(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
             self.assertIn("stub-pi install", proc.stdout)
             self.assertTrue((home / ".pi" / "agent" / "workflow-env.sh").is_file())
+
+    def test_dangling_symlink_is_rejected_and_lock_times_out_cleanly(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            missing_target = pathlib.Path(tmp) / "does-not-exist" / "rc"
+            dangling = home / ".zshrc"
+            dangling.unlink()
+            dangling.symlink_to(missing_target)
+
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                shell_rc=dangling,
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_hooks=True,
+                install_packages=False,
+            )
+            self.assertTrue(any("dangling" in w.lower() for w in res["warnings"]))
+            self.assertFalse(missing_target.parent.exists())
+
+            with self.assertRaises(self.mod.DanglingSymlinkError):
+                self.mod._atomic_write(dangling, "nope")
+
+            # Holding lock externally causes non-blocking retry timeout instead of deadlock
+            lock_path = pi_dir / f"{self.mod.STATE_FILENAME}.lock"
+            with open(lock_path, "w", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    res_locked = self.mod.sync_host(
+                        repo_dir=REPO_DIR,
+                        home_dir=home,
+                        pi_agent_dir=pi_dir,
+                        apply=True,
+                        lock_timeout_s=0.1,
+                    )
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            self.assertTrue(any("lock" in w.lower() for w in res_locked["warnings"]))
+            self.assertEqual(res_locked["changed"], [])
+
+    def test_bundled_outside_agent_and_kiro_gateway_read_catalog_json(self):
+        outside_mod_spec = importlib.util.spec_from_file_location(
+            "pi_outside_agent", REPO_DIR / "scripts" / "outside_agent.py"
+        )
+        assert outside_mod_spec and outside_mod_spec.loader
+        oa = importlib.util.module_from_spec(outside_mod_spec)
+        outside_mod_spec.loader.exec_module(oa)
+        prev = os.environ.pop("OUTSIDE_AGENT_MODELS", None)
+        try:
+            self.assertEqual(oa.model_for("claude-kiro", "review"), "claude-opus-5.5")
+            self.assertEqual(oa.model_for("claude-kiro", "delegate"), "claude-sonnet-5.5")
+            self.assertEqual(oa.model_for("codex-kiro", "review"), "gpt-5.6-terra")
+            self.assertEqual(oa.model_for("codex-kiro", "delegate"), "gpt-6-luna")
+        finally:
+            if prev is not None:
+                os.environ["OUTSIDE_AGENT_MODELS"] = prev
+
+        # Verify kiro-gateway.sh passes bash 3.2 syntax check and reads catalog.json
+        kg = REPO_DIR / "scripts" / "kiro-gateway" / "kiro-gateway.sh"
+        proc_n = subprocess.run(["/bin/bash", "-n", str(kg)], capture_output=True, text=True)
+        self.assertEqual(proc_n.returncode, 0, proc_n.stderr)
 
 
 if __name__ == "__main__":

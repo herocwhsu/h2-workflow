@@ -1,0 +1,475 @@
+"""Core host reconciliation orchestrator for pi-workflow."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+from typing import Any, Optional
+
+from .catalog import detect_key_expr, load_catalog
+from .cli_hooks import reconcile_agy_hooks, reconcile_grouped_cli_hooks
+from .io_utils import (
+    DanglingSymlinkError,
+    STATE_FILENAME,
+    SyncLockTimeout,
+    atomic_write,
+    iso_now,
+    read_text_or_empty,
+    sync_lock,
+)
+from .packages import reconcile_packages
+from .shell_env import (
+    WORKFLOW_ENV_FILENAME,
+    detect_shell_rc,
+    reconcile_shell_rc,
+    render_workflow_env,
+)
+
+
+def compute_fingerprint(repo_dir: pathlib.Path, host_config: Optional[dict[str, Any]] = None) -> str:
+    """Compute a deterministic SHA-256 fingerprint shared with extensions/host-sync.ts."""
+    resolved = repo_dir.resolve()
+    cfg_raw = read_text_or_empty(resolved / "host-config.json")
+    catalog_rel = "catalog.json"
+    if isinstance(host_config, dict) and isinstance(host_config.get("catalog"), str):
+        catalog_rel = host_config["catalog"]
+    elif cfg_raw:
+        try:
+            parsed = json.loads(cfg_raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("catalog"), str):
+                catalog_rel = parsed["catalog"]
+        except json.JSONDecodeError:
+            pass
+    catalog_raw = read_text_or_empty(resolved / catalog_rel)
+    payload = f"v2\n{resolved}\n---host-config---\n{cfg_raw}\n---catalog---\n{catalog_raw}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def reconcile_models(
+    repo_dir: pathlib.Path,
+    pi_agent_dir: pathlib.Path,
+    catalog_rel: str,
+    key_mode: str,
+    apply: bool,
+    warnings: list[str],
+    write_static_models: bool = False,
+) -> str:
+    """Reconcile ~/.pi/agent/models.json against catalog.json.
+
+    By default (`write_static_models=False`), `extensions/kiro-provider.ts`
+    registers managed providers dynamically via `pi.registerProvider()`.
+    In that mode, any legacy managed provider entry with the default baseUrl is
+    pruned from `models.json` so stale static definitions cannot shadow the
+    extension, while user-customized providers are preserved untouched.
+    """
+    catalog = load_catalog(repo_dir / catalog_rel)
+    catalog_providers = catalog.get("providers") if isinstance(catalog.get("providers"), dict) else {}
+    if not catalog_providers:
+        warnings.append(f"models: no providers found in {repo_dir / catalog_rel}")
+        return "skipped"
+
+    models_path = pi_agent_dir / "models.json"
+    if models_path.is_symlink() and not models_path.exists():
+        warnings.append(f"models: {models_path} is a dangling symlink; skipping")
+        return "skipped"
+
+    if not write_static_models:
+        if not models_path.is_file():
+            return "unchanged"
+        try:
+            existing = json.loads(models_path.read_text(encoding="utf-8"))
+            if not isinstance(existing, dict):
+                warnings.append(f"models: {models_path} is not a JSON object; skipping")
+                return "skipped"
+        except json.JSONDecodeError as exc:
+            warnings.append(f"models: invalid JSON in {models_path} ({exc}); skipping")
+            return "skipped"
+
+        providers = existing.get("providers")
+        if not isinstance(providers, dict):
+            return "unchanged"
+
+        updated = json.loads(json.dumps(existing))
+        removed_any = False
+        for name, cfg in catalog_providers.items():
+            if name not in updated["providers"]:
+                continue
+            cur = updated["providers"][name]
+            default_url = cfg.get("baseUrl") if isinstance(cfg, dict) else None
+            # Only prune entries matching the default managed baseUrl (keep custom user overrides)
+            if isinstance(cur, dict) and cur.get("baseUrl") == default_url:
+                del updated["providers"][name]
+                removed_any = True
+
+        if not removed_any:
+            return "unchanged"
+        if apply:
+            try:
+                atomic_write(models_path, json.dumps(updated, indent=2) + "\n", default_mode=0o644)
+            except DanglingSymlinkError as exc:
+                warnings.append(f"models: {exc}")
+                return "skipped"
+        return "changed"
+
+    # Legacy/explicit static models.json mode
+    key_expr = detect_key_expr(key_mode)
+    if models_path.is_file():
+        try:
+            existing = json.loads(models_path.read_text(encoding="utf-8"))
+            if not isinstance(existing, dict):
+                warnings.append(f"models: {models_path} is not a JSON object; skipping")
+                return "skipped"
+        except json.JSONDecodeError as exc:
+            warnings.append(f"models: invalid JSON in {models_path} ({exc}); skipping")
+            return "skipped"
+    else:
+        existing = {}
+
+    updated = json.loads(json.dumps(existing))
+    updated.setdefault("$schema", "https://pi.dev/schemas/models.schema.json")
+    providers = updated.setdefault("providers", {})
+    if not isinstance(providers, dict):
+        warnings.append(f"models: 'providers' in {models_path} is not an object; skipping")
+        return "skipped"
+
+    for name, raw_cfg in catalog_providers.items():
+        cfg = json.loads(json.dumps(raw_cfg))
+        if isinstance(cfg, dict) and cfg.get("apiKey") == "__KIRO_API_KEY_EXPR__":
+            cfg["apiKey"] = key_expr
+        providers[name] = cfg
+
+    if models_path.is_file() and updated == existing:
+        return "unchanged"
+    if apply:
+        try:
+            atomic_write(models_path, json.dumps(updated, indent=2) + "\n", default_mode=0o644)
+        except DanglingSymlinkError as exc:
+            warnings.append(f"models: {exc}")
+            return "skipped"
+    return "changed"
+
+
+def pull_latest(repo_dir: pathlib.Path) -> tuple[bool, str]:
+    resolved = repo_dir.resolve()
+    if (resolved / ".git").exists():
+        remotes = subprocess.run(
+            ["git", "-C", str(resolved), "remote"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if remotes.returncode == 0 and remotes.stdout.strip():
+            status = subprocess.run(
+                ["git", "-C", str(resolved), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if status.stdout.strip():
+                return (False, f"git working tree is dirty in {resolved}; skipped git pull")
+            pull = subprocess.run(
+                ["git", "-C", str(resolved), "pull", "--ff-only"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if pull.returncode != 0:
+                return (False, f"git pull failed: {(pull.stderr or pull.stdout).strip()}")
+            return (True, (pull.stdout or "up to date").strip())
+
+    pi_bin = shutil.which("pi")
+    if pi_bin:
+        child_env = dict(os.environ)
+        child_env["PI_WORKFLOW_DISABLE_AUTO_SYNC"] = "1"
+        upd = subprocess.run(
+            [pi_bin, "update", "--extensions"],
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if upd.returncode != 0:
+            return (False, f"pi update --extensions failed: {(upd.stderr or upd.stdout).strip()}")
+        return (True, (upd.stdout or "updated").strip())
+
+    return (False, "no git remote and 'pi' binary not found")
+
+
+def sync_host(
+    repo_dir: pathlib.Path,
+    home_dir: Optional[pathlib.Path] = None,
+    pi_agent_dir: Optional[pathlib.Path] = None,
+    shell_rc: Optional[pathlib.Path] = None,
+    key_mode: str = "auto",
+    apply: bool = True,
+    skip_models: bool = False,
+    skip_env: bool = False,
+    skip_shell_rc: bool = False,
+    skip_hooks: bool = False,
+    skip_packages: bool = False,
+    install_packages: bool = True,
+    with_rules: bool = False,
+    write_static_models: bool = False,
+    lock_timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    resolved_repo = repo_dir.resolve()
+    home = (home_dir or pathlib.Path.home()).resolve()
+    agent_dir = (
+        pi_agent_dir
+        or pathlib.Path(os.environ.get("PI_CODING_AGENT_DIR", str(home / ".pi" / "agent")))
+    ).resolve()
+
+    if apply:
+        try:
+            lock_cm = sync_lock(agent_dir, timeout_s=lock_timeout_s)
+            with lock_cm:
+                return _sync_host_locked(
+                    resolved_repo=resolved_repo,
+                    home=home,
+                    agent_dir=agent_dir,
+                    shell_rc=shell_rc,
+                    key_mode=key_mode,
+                    apply=True,
+                    skip_models=skip_models,
+                    skip_env=skip_env,
+                    skip_shell_rc=skip_shell_rc,
+                    skip_hooks=skip_hooks,
+                    skip_packages=skip_packages,
+                    install_packages=install_packages,
+                    with_rules=with_rules,
+                    write_static_models=write_static_models,
+                )
+        except SyncLockTimeout as exc:
+            return {
+                "fingerprint": compute_fingerprint(resolved_repo),
+                "mode": "apply",
+                "repoDir": str(resolved_repo),
+                "changed": [],
+                "unchanged": [],
+                "skipped": ["all (lock held by another sync)"],
+                "missingPackages": [],
+                "warnings": [str(exc)],
+                "needsReload": False,
+                "needsNewShell": False,
+            }
+
+    with contextlib.nullcontext():
+        return _sync_host_locked(
+            resolved_repo=resolved_repo,
+            home=home,
+            agent_dir=agent_dir,
+            shell_rc=shell_rc,
+            key_mode=key_mode,
+            apply=False,
+            skip_models=skip_models,
+            skip_env=skip_env,
+            skip_shell_rc=skip_shell_rc,
+            skip_hooks=skip_hooks,
+            skip_packages=skip_packages,
+            install_packages=install_packages,
+            with_rules=with_rules,
+            write_static_models=write_static_models,
+        )
+
+
+def _sync_host_locked(
+    resolved_repo: pathlib.Path,
+    home: pathlib.Path,
+    agent_dir: pathlib.Path,
+    shell_rc: Optional[pathlib.Path],
+    key_mode: str,
+    apply: bool,
+    skip_models: bool,
+    skip_env: bool,
+    skip_shell_rc: bool,
+    skip_hooks: bool,
+    skip_packages: bool,
+    install_packages: bool,
+    with_rules: bool,
+    write_static_models: bool,
+) -> dict[str, Any]:
+    cfg_path = resolved_repo / "host-config.json"
+    host_cfg: dict[str, Any] = {}
+    warnings: list[str] = []
+    if cfg_path.is_file():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                host_cfg = parsed
+            else:
+                warnings.append(f"host-config.json is not a JSON object: {cfg_path}")
+        except json.JSONDecodeError as exc:
+            warnings.append(f"invalid host-config.json ({exc})")
+    else:
+        warnings.append(f"host-config.json not found at {cfg_path}")
+
+    fingerprint = compute_fingerprint(resolved_repo, host_cfg)
+    changed: list[str] = []
+    unchanged: list[str] = []
+    skipped: list[str] = []
+
+    if apply:
+        agent_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Models (~/.pi/agent/models.json cleanup or static write)
+    if skip_models:
+        skipped.append("models")
+    else:
+        catalog_rel = host_cfg.get("catalog") or "catalog.json"
+        st = reconcile_models(
+            resolved_repo,
+            agent_dir,
+            catalog_rel,
+            key_mode,
+            apply,
+            warnings,
+            write_static_models=write_static_models,
+        )
+        if st == "changed":
+            changed.append("models")
+        elif st == "unchanged":
+            unchanged.append("models")
+        else:
+            skipped.append("models")
+
+    # 2. Managed env file (~/.pi/agent/workflow-env.sh)
+    env_map = host_cfg.get("env") if isinstance(host_cfg.get("env"), dict) else {}
+    if skip_env:
+        skipped.append("workflow-env")
+    else:
+        env_path = agent_dir / WORKFLOW_ENV_FILENAME
+        desired_env = render_workflow_env(env_map, warnings)
+        existing_env = env_path.read_text(encoding="utf-8") if env_path.is_file() else None
+        if existing_env == desired_env:
+            unchanged.append("workflow-env")
+        else:
+            if apply:
+                atomic_write(env_path, desired_env, default_mode=0o644)
+            changed.append("workflow-env")
+
+    # 3. Shell rc source fence
+    if skip_shell_rc:
+        skipped.append("shell-rc")
+    else:
+        rc_target = detect_shell_rc(home, shell_rc)
+        st = reconcile_shell_rc(rc_target, home, agent_dir, apply, warnings)
+        label = f"shell-rc:{rc_target}"
+        if st == "changed":
+            changed.append(label)
+        elif st == "unchanged":
+            unchanged.append(label)
+        else:
+            skipped.append(label)
+
+    # 4. CLI Langfuse sync hooks
+    cli_hooks = host_cfg.get("cliHooks") if isinstance(host_cfg.get("cliHooks"), dict) else {}
+    sync_script = resolved_repo / "scripts" / "sync-cli-sessions.py"
+    if skip_hooks:
+        skipped.append("cli-hooks")
+    elif not sync_script.is_file():
+        warnings.append(f"cli-hooks: sync script not found at {sync_script}")
+        skipped.append("cli-hooks")
+    else:
+        hook_specs = [
+            ("claude", home / ".claude" / "settings.json", ("Stop", "SessionEnd")),
+            ("codex", home / ".codex" / "hooks.json", ("Stop",)),
+        ]
+        for agent, cfg_file, events in hook_specs:
+            if not (cli_hooks.get(agent) or {}).get("enabled", False):
+                skipped.append(f"{agent}-hooks (disabled)")
+                continue
+            st = reconcile_grouped_cli_hooks(cfg_file, events, agent, sync_script, apply, warnings)
+            if st == "changed":
+                changed.append(f"{agent}-hooks")
+            elif st == "unchanged":
+                unchanged.append(f"{agent}-hooks")
+            elif st == "not-installed":
+                skipped.append(f"{agent}-hooks (not installed)")
+            else:
+                skipped.append(f"{agent}-hooks")
+
+        if not (cli_hooks.get("agy") or {}).get("enabled", False):
+            skipped.append("agy-hooks (disabled)")
+        else:
+            st = reconcile_agy_hooks(
+                home / ".gemini" / "config" / "hooks.json",
+                sync_script,
+                apply,
+                warnings,
+            )
+            if st == "changed":
+                changed.append("agy-hooks")
+            elif st == "unchanged":
+                unchanged.append("agy-hooks")
+            elif st == "not-installed":
+                skipped.append("agy-hooks (not installed)")
+            else:
+                skipped.append("agy-hooks")
+
+    # 5. Pi packages
+    desired_pkgs = [p for p in (host_cfg.get("packages") or []) if isinstance(p, str)]
+    missing_packages: list[str] = []
+    if skip_packages:
+        skipped.append("packages")
+    else:
+        pkg_items, missing_packages, pkg_changed = reconcile_packages(
+            agent_dir, desired_pkgs, apply, install_packages, warnings
+        )
+        if pkg_changed:
+            changed.extend(pkg_items)
+        elif missing_packages:
+            skipped.append(f"packages (missing: {', '.join(missing_packages)}; run `pi install`)")
+        else:
+            unchanged.append("packages")
+
+    # 6. Optional AGENTS.md rules symlink (--with-rules)
+    if with_rules:
+        rules_src = pathlib.Path(
+            os.environ.get("PI_WORKFLOW_RULES", str(resolved_repo / "templates" / "AGENTS.md"))
+        )
+        rules_dst = agent_dir / "AGENTS.md"
+        if rules_src.is_file():
+            if not rules_dst.exists() and not rules_dst.is_symlink():
+                if apply:
+                    rules_dst.symlink_to(rules_src)
+                changed.append("rules-symlink")
+            else:
+                unchanged.append("rules-symlink")
+        else:
+            warnings.append(f"rules: source not found at {rules_src}")
+
+    needs_reload = any(
+        c == "models" or c == "workflow-env" or c.startswith("package:") for c in changed
+    )
+    needs_new_shell = any(c == "workflow-env" or c.startswith("shell-rc:") for c in changed)
+
+    if apply:
+        state_path = agent_dir / STATE_FILENAME
+        state = {
+            "schemaVersion": 1,
+            "fingerprint": fingerprint,
+            "repoDir": str(resolved_repo),
+            "syncedAt": iso_now(),
+            "lastChanged": changed,
+            "missingPackages": missing_packages,
+            "warnings": warnings,
+        }
+        atomic_write(state_path, json.dumps(state, indent=2) + "\n", default_mode=0o644)
+
+    return {
+        "fingerprint": fingerprint,
+        "mode": "apply" if apply else "check",
+        "repoDir": str(resolved_repo),
+        "changed": changed,
+        "unchanged": unchanged,
+        "skipped": skipped,
+        "missingPackages": missing_packages,
+        "warnings": warnings,
+        "needsReload": needs_reload,
+        "needsNewShell": needs_new_shell,
+    }

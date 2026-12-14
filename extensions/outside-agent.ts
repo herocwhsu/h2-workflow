@@ -19,6 +19,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -33,7 +34,11 @@ const KILL_GRACE_MS = 15_000;
 const MAX_OUTPUT_BYTES = 50 * 1024;
 
 function scriptPath(): string {
-	return process.env.OUTSIDE_AGENT_SH?.trim() || path.join(os.homedir(), ".agent-skills-setup", "outside-agent.sh");
+	const override = process.env.OUTSIDE_AGENT_SH?.trim();
+	if (override) return override;
+	const bundled = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "scripts", "outside-agent.sh");
+	if (fs.existsSync(bundled)) return bundled;
+	return path.join(os.homedir(), ".agent-skills-setup", "outside-agent.sh");
 }
 
 /** Map the current pi model to agent-skills-setup's `--from` family (so it picks a different agent). */

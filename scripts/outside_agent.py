@@ -1,0 +1,1166 @@
+#!/usr/bin/env python3
+"""Pick a working outside CLI agent per call. See docs/superpowers/specs/2026-10-05-outside-agent-design.md."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, NamedTuple, NoReturn
+
+# macOS system Python 3.9 compatibility (datetime.UTC was added in 3.11)
+UTC = getattr(_dt, "UTC", _dt.timezone.utc)  # noqa: UP017
+
+
+class Kind(NamedTuple):
+    name: str
+    group: str
+    family: str
+
+
+KINDS: dict[str, Kind] = {
+    k.name: k
+    for k in (
+        Kind("claude-kiro", "kiro", "claude"),
+        Kind("codex-kiro", "kiro", "openai"),
+        Kind("agy", "agy", "gemini"),
+        Kind("claude", "claude", "claude"),
+        Kind("codex", "codex", "openai"),
+    )
+}
+DEFAULT_ORDER = ["claude-kiro", "codex-kiro", "agy", "claude", "codex"]
+FAMILIES = ("claude", "openai", "gemini")
+
+AUTH_RE = re.compile(r"not logged in|\b401\b|unauthorized|/login", re.I)
+RATE_RE = re.compile(r"usage limit|quota|limit reached", re.I)
+RESET_RE = re.compile(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?)")
+TOOL_DENIAL_RE = re.compile(
+    r"tool required.*permission|auto-denied|cannot prompt for|requires approval|approval required|tool refused",
+    re.I,
+)
+# On rc 0 a real answer can mention "quota" or "401", so only a short output that
+# is itself a known status message counts; keywords elsewhere in it never do.
+RC0_AUTH_RE = re.compile(r"^(not logged in(\W+please run /login)?|please run /login)\W*$", re.I)
+RC0_RATE_RE = re.compile(
+    r"^(you've hit your usage limit|usage limit reached|monthly quota exceeded|quota exceeded)"
+    r"(\W*$|\W+(resets|try again|retry)\b)",
+    re.I,
+)
+SHORT = 80
+AUTH_DEMOTE = timedelta(days=7)
+SUB_COOLDOWN = timedelta(hours=5)
+REASON_MAX = 200
+REVIEW_TIMEOUT = 1200
+DELEGATE_TIMEOUT = 110
+
+
+def default_timeout(purpose: str) -> int:
+    """agy reviews of real diffs took 590 to 1048 s (2026-10-18); delegated work stays short."""
+    return REVIEW_TIMEOUT if purpose in ("review", "investigate") else DELEGATE_TIMEOUT
+
+
+# A status number only counts right after a status word, and only for codes a client really sees; a bare
+# 3-digit number is as likely to be a port, a line number or part of a key.
+_REASON_STATUS = re.compile(
+    r"\b(?:http|status(?: code)?|error|code|returned|response)\b[^0-9A-Za-z]{0,12}"
+    r"(400|401|403|404|408|409|413|422|429|500|502|503|504)(?![0-9A-Za-z])",
+    re.I,
+)
+# Only failures that reach error_reason: classify() already turns quota, usage-limit and login messages
+# into rate_limit or auth, and those results carry no reason.
+_REASON_PHRASES = (
+    ("tool refused", re.compile(r"auto-denied|cannot prompt for|tool required.*permission", re.I)),
+    ("too many requests", re.compile(r"too ?many ?requests", re.I)),
+    ("rate limit", re.compile(r"rate[-_ ]?limit", re.I)),
+    ("request too large", re.compile(r"request (?:is )?too large|payload too large", re.I)),
+    ("context too long", re.compile(r"context[-_ ](?:length|limit|window)|maximum context", re.I)),
+    ("payment required", re.compile(r"payment required|billing", re.I)),
+    ("insufficient credits", re.compile(r"insufficient (?:credit|fund|balance)", re.I)),
+    ("invalid api key", re.compile(r"invalid (?:api[- ]?)?(?:key|token)|incorrect api key", re.I)),
+    ("forbidden", re.compile(r"\bforbidden\b", re.I)),
+    ("server error", re.compile(r"internal server error|bad gateway|gateway time-?out", re.I)),
+    ("overloaded", re.compile(r"\boverloaded\b|service unavailable", re.I)),
+    ("connection reset", re.compile(r"connection reset|econnreset|socket hang up", re.I)),
+    ("connection refused", re.compile(r"connection refused|econnrefused", re.I)),
+    (
+        "host not found",
+        re.compile(r"\benotfound\b|name or service not known|could not resolve host", re.I),
+    ),
+    ("certificate", re.compile(r"certificate verify|self[- ]signed certificate|cert_", re.I)),
+    ("timed out", re.compile(r"\btimed[ -]out\b|\betimedout\b|\bdeadline exceeded\b", re.I)),
+)
+_REASON_SCAN = 40_000
+
+
+def error_reason(out: str) -> str:
+    """What kind of failure an agent reported, for the attempt log. Never any of its text.
+
+    The result is built only from a fixed vocabulary (known phrases), status numbers matched by a strict
+    pattern, and the output size, so nothing the agent printed (paths, keys, headers, user text) can reach
+    the log. Anything outside the vocabulary shows up as "unrecognized" plus a length. The start and the
+    end of the output are scanned: a traceback or the final error line is usually at the end.
+    """
+    stripped = out.strip()
+    if not stripped:
+        return ""
+    text = (
+        stripped
+        if len(stripped) <= 2 * _REASON_SCAN
+        else stripped[:_REASON_SCAN] + "\n" + stripped[-_REASON_SCAN:]
+    )
+    found: list[str] = []
+    codes: list[str] = []
+    for m in _REASON_STATUS.finditer(text):
+        if m.group(1) not in codes:
+            codes.append(m.group(1))
+        if len(codes) >= 3:
+            break
+    found.extend(f"http {c}" for c in codes)
+    for label, pat in _REASON_PHRASES:
+        if pat.search(text):
+            found.append(label)
+    if not found:
+        return f"unrecognized, {len(out)} chars"
+    return "; ".join(found)[:REASON_MAX]
+
+
+EVALUATOR_RUBRIC = """## Evaluator Rubric (Score each dimension 1-5):
+1. Rule Conformance (1-5): Adherence to Karpathy's 12 rules, repo invariants, and subagent concurrency caps (<= 3).
+2. Surgical Precision (1-5): Minimal necessary diff without refactoring adjacent code.
+3. Test Verifiability (1-5): Automated tests verify business intent, not just trivial mocks.
+4. Evidence Grounding (1-5): Verifiable proof in state layer (feature_list.json, PROGRESS.md) citing exact file:line anchors and command outputs.
+
+Required Evaluation Output:
+- Dimension Scores (1-5 for each dimension with concise rationale)
+- Identified Risks / Blind Spots / Regressions (cite specific file:line paths)
+- Concrete Failure Scenarios (inputs or conditions where the solution fails; required for REJECT or CONDITIONAL)
+- Final Verdict: PASS, CONDITIONAL, or REJECT"""
+
+
+def apply_rubric(prompt: str) -> str:
+    """Append multidimensional evaluator rubric instructions to a review prompt."""
+    return f"{prompt.rstrip()}\n\n{EVALUATOR_RUBRIC}"
+
+
+def classify(rc: int, output: str) -> str:
+    text = output.strip()
+    if rc == 0 and text:
+        if len(text) <= SHORT:
+            if RC0_RATE_RE.match(text):
+                return "rate_limit"
+            if RC0_AUTH_RE.match(text):
+                return "auth"
+        return "ok"
+    if RATE_RE.search(text):
+        return "rate_limit"
+    if AUTH_RE.search(text):
+        return "auth"
+    return "error"
+
+
+def _first_of_next_month(now: datetime) -> datetime:
+    y, m = (now.year + 1, 1) if now.month == 12 else (now.year, now.month + 1)
+    return now.replace(year=y, month=m, day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def rate_limit_reset(group: str, now: datetime, output: str) -> datetime:
+    m = RESET_RE.search(output)
+    if m:
+        try:
+            t = datetime.fromisoformat(m.group(1).replace(" ", "T"))
+            t = t if t.tzinfo else t.replace(tzinfo=now.tzinfo)
+            if t > now:
+                return t
+        except ValueError:
+            pass
+    if group == "kiro":
+        return _first_of_next_month(now)
+    return now + SUB_COOLDOWN
+
+
+def _active(entry: dict | None, now: datetime) -> datetime | None:
+    if not entry:
+        return None
+    try:
+        until = datetime.fromisoformat(entry["until"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=now.tzinfo)
+    return until if until > now else None
+
+
+def order_candidates(
+    conf: list[str], records: dict, now: datetime, purpose: str, caller: str
+) -> tuple[list[str], list[tuple[str, str]]]:
+    groups = records.get("groups", {})
+    auth = records.get("auth", {})
+    live: list[str] = []
+    skipped: list[tuple[str, str]] = []
+    for name in conf:
+        until = _active(groups.get(KINDS[name].group), now)
+        if until:
+            skipped.append((name, f"rate_limit until {until:%Y-%m-%d %H:%M}"))
+        else:
+            live.append(name)
+    # Stable sorts: demoted after fresh, then (for review) the caller's family last.
+    live.sort(key=lambda n: _active(auth.get(n), now) is not None)
+    if purpose == "review":
+        live.sort(key=lambda n: KINDS[n].family == caller)
+    return live, skipped
+
+
+STRIP_ENV = (
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_KEY",
+)
+ESC_RE = re.compile(r"\x1b\][^\x07]*\x07|\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _shell() -> str:
+    return os.environ.get("OUTSIDE_AGENT_SHELL", "zsh")
+
+
+def _gateway_up() -> bool:
+    import urllib.request
+
+    url = os.environ.get("OUTSIDE_AGENT_GATEWAY", "http://localhost:7788") + "/openapi.json"
+    try:
+        with urllib.request.urlopen(url, timeout=1) as r:
+            return bool(r.status == 200)
+    except OSError:
+        return False
+
+
+def precheck(name: str, env: dict[str, str]) -> str | None:
+    if KINDS[name].group == "kiro":
+        # The HTTP probe takes milliseconds; check it before paying for an interactive shell.
+        if not _gateway_up():
+            return "kiro-gateway not answering"
+        # stdin closed: an interactive zsh with no ~/.zshrc otherwise opens zsh-newuser-install.
+        # Own session: zsh -i opens /dev/tty and calls tcsetpgrp(), which steals the foreground
+        # pgrp from a parent TUI (e.g. agy) running Stop hooks and triggers SIGTTIN on its next read.
+        try:
+            rc = subprocess.run(
+                [_shell(), "-i", "-c", f"alias {name}"],
+                capture_output=True,
+                env=env,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            return "alias check timed out"
+        except OSError:
+            return f"{_shell()} not available"
+        return None if rc == 0 else f"alias {name} not defined"
+    if not shutil.which(name, path=env.get("PATH")):
+        return f"{name} not on PATH"
+    if (
+        name == "claude"
+        and not env.get("OUTSIDE_AGENT_SKIP_KEYCHAIN")
+        and shutil.which("security", path=env.get("PATH"))
+    ):
+        try:
+            r = subprocess.run(
+                ["security", "find-generic-password", "-s", "Claude Code-credentials"],
+                capture_output=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return "keychain check failed"
+        return None if r.returncode == 0 else "no Claude Code login"
+    if name == "codex" and not (Path(env.get("HOME", "")) / ".codex" / "auth.json").exists():
+        return "no ~/.codex/auth.json"
+    return None
+
+
+AGY_REVIEW_NOTE = (
+    "The test and gate output is in this prompt: do not run tests, gates, or install, update "
+    "or sync scripts. Read code with your file viewing and search tools, on files inside this "
+    "repository only. Shell commands allowed: git status, git log, git diff, git show, "
+    "git ls-files, git blame, git rev-parse, git merge-base, grep, cat, head, tail, ls, wc, "
+    "find, which, stat, file. "
+    "They take plain or quoted arguments, short flags and `--`; git also takes --stat, "
+    "--name-only, --format=..., --unified=... style options; any of them may pipe into grep, "
+    "head, tail or wc. grep, cat, head, tail, ls, wc, find, which, stat, file take no long options (no --include). "
+    "find takes only -name -iname -path -ipath -type -maxdepth -mindepth -mtime -mmin -newer "
+    "-size -empty -print -print0 -prune -not -o -a -depth -L -H -P (no -exec or -delete); "
+    "file takes only -b -h -i -L -z. "
+    "To search for several patterns use grep -e a -e b, not \\| or | inside quotes. "
+    "No argument may start with /, ~ or =, or use .. as a path part; a quoted argument may "
+    "not start with - or contain .. anywhere; no globs. Any other command, $ or backtick, "
+    "or path outside the repository is refused and "
+    "ends this review with no answer."
+)
+# agy limits its own file tools to the workspace but not shell arguments, so a path
+# argument may not start with / or ~ or have a `..` part (`cat /etc/hosts` and `cat ../x`
+# ran, 2026-10-20). RE2 has no lookahead, so a part between slashes is spelled out as any
+# run of these characters except "..": three or more, or two that are not both dots, or one.
+_CH = "A-Za-z0-9_.~^:@+,%=-"
+_CH_NO_DOT = "A-Za-z0-9_~^:@+,%=-"
+_PART = rf"[{_CH}]{{3,}}|[{_CH}][{_CH_NO_DOT}]|[{_CH_NO_DOT}][{_CH}]|[{_CH}]"
+# The first part cannot start with ~ (home), = (zsh expands =ls to /bin/ls) or - (a flag);
+# a leading / has no part before it.
+_FIRST = "A-Za-z0-9_.^:@+,%"
+_FIRST_NO_DOT = "A-Za-z0-9_^:@+,%"
+_FIRST_PART = (
+    rf"[{_FIRST}][{_CH}]{{2,}}|[{_FIRST}][{_CH_NO_DOT}]|[{_FIRST_NO_DOT}][{_CH}]|[{_FIRST}]"
+)
+_WORD = rf"({_FIRST_PART})(/({_PART}))*/?"
+
+
+def _no_dotdot(q: str) -> str:
+    return rf"([^{q}.]|\.[^{q}.])*\.?"
+
+
+# Quoting that expands nothing (single quotes, or double quotes without $ ` or \), not
+# starting with / ~ or -, and with no "..": the shell strips quotes, so '--output=x' would
+# reach git as the flag and '/etc/hosts' as the path.
+_SAFE_QUOTED = (
+    rf"'([^'/~.-]{_no_dotdot(chr(39))}|\.([^'.]{_no_dotdot(chr(39))})?)?'"
+    + "|"
+    + r'"([^"$`\\/~.-]'
+    + _no_dotdot(r'"$`\\')
+    + r'|\.([^"$`\\.]'
+    + _no_dotdot(r'"$`\\')
+    + r')?)?"'
+)
+# Quoting for values that name no file (--format='%h %s').
+_QUOTED = r"'[^']*'" + "|" + r'"[^"$`\\]*"'
+_ARG = rf"{_WORD}|{_SAFE_QUOTED}|-[A-Za-z0-9]+"
+_PIPE = rf"( *\| *(grep|head|tail|wc)( +({_ARG}))*)*"
+_GIT_LONG = (
+    "stat|oneline|name-only|name-status|numstat|shortstat|cached|staged|no-color|patch"
+    "|short|porcelain|branch|show-toplevel|abbrev-ref|git-dir|is-ancestor|fork-point|verify"
+)
+_GIT_VALUED = "format|pretty|unified|since|until|author|max-count|diff-filter"
+# find and file take only listed flags: `find . -exec touch x ';'` wrote in a review (live,
+# 2026-11-05), as do -delete, -ok, -fprint; `file -C -m x` writes x.mgc.
+_FIND_FLAGS = (
+    "name|iname|path|ipath|type|maxdepth|mindepth|mtime|mmin|newer|size|empty"
+    "|print|print0|prune|not|o|a|and|or|depth|L|H|P"
+)
+# Prefix rules took any argument and any pipe (`git status | cat /etc/hosts` ran), and a
+# prefix rule would let `git diff --output=<file>` write while a deny rule did not stop it
+# (agy 1.4.3, 2026-10-20), so every command is allowed only with listed flags.
+_REVIEW_GIT = ("status", "log", "diff", "show", "ls-files", "blame", "rev-parse", "merge-base")
+AGY_REVIEW_ALLOW = (
+    rf"command(regex:^git ({'|'.join(_REVIEW_GIT)})( +({_ARG}|--"
+    rf"|--({_GIT_LONG})|--({_GIT_VALUED})=([A-Za-z0-9_./~^:@+,%=-]*|{_QUOTED})))*{_PIPE}( +2>&1)?$)",
+    rf"command(regex:^(grep|cat|head|tail|ls|wc|which|stat)( +({_ARG}|--))*{_PIPE}( +2>&1)?$)",
+    rf"command(regex:^(find)( +({_WORD}|{_SAFE_QUOTED}|-[0-9]+|-({_FIND_FLAGS})))*{_PIPE}( +2>&1)?$)",
+    rf"command(regex:^(file)( +({_WORD}|{_SAFE_QUOTED}|-[bhiLz]+|--))*{_PIPE}( +2>&1)?$)",
+)
+# Rules earlier versions of allow-agy wrote; allow-agy removes them.
+AGY_REVIEW_RETIRED = tuple(
+    f"command({c})"
+    for c in (
+        "git status",
+        "git rev-parse",
+        "git merge-base",
+        "grep",
+        "cat",
+        "head",
+        "tail",
+        "ls",
+        "wc",
+    )
+)
+_AGY_REVIEW_OLD_REGEX = (
+    "command(regex:^git (log|diff|show|ls-files|blame)(",
+    "command(regex:^git (status|log|diff|show|ls-files|blame|rev-parse|merge-base)(",
+    "command(regex:^(grep|cat|head|tail|ls|wc)(",
+    "command(regex:^(grep|cat|head|tail|ls|wc|find|which|stat|file)(",
+)
+
+
+# agy serves other families too (agy models, 1.4.11): the family follows the model name.
+MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,63}$")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_MODEL_FAMILIES = (("claude-", "claude"), ("gpt-", "openai"), ("gemini-", "gemini"))
+
+
+def model_family(model: str) -> str:
+    return next((f for p, f in _MODEL_FAMILIES if model.startswith(p)), "unknown")
+
+
+TIER_BY_PURPOSE = {"investigate": "better", "review": "better", "delegate": "normal"}
+
+
+class ModelsError(Exception):
+    pass
+
+
+def models_path() -> Path:
+    override = os.environ.get("OUTSIDE_AGENT_MODELS")
+    return Path(override) if override else Path(__file__).resolve().parent.parent / "catalog.json"
+
+
+def load_models() -> dict[str, dict[str, str]]:
+    path = models_path()
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        raise ModelsError(f"{path}: cannot read model table: {e}") from e
+    if not isinstance(data, dict):
+        raise ModelsError(f"{path}: model table must be a JSON object")
+    if isinstance(data.get("outsideAgents"), dict):
+        data = data["outsideAgents"]
+    for agent, tiers in data.items():
+        if not isinstance(tiers, dict):
+            raise ModelsError(f"{path}: {agent}: expected an object of tier to model")
+        for tier, model in tiers.items():
+            if not isinstance(model, str) or not MODEL_RE.match(model):
+                raise ModelsError(f"{path}: {agent}.{tier}: invalid model {model!r}")
+    return data
+
+
+def model_for(name: str, purpose: str) -> str | None:
+    return load_models().get(name, {}).get(TIER_BY_PURPOSE[purpose])
+
+
+def build_argv(
+    name: str,
+    prompt: str,
+    purpose: str,
+    allow_edits: bool,
+    model: str | None = None,
+    effort: str | None = None,
+) -> list[str]:
+    effective = model or model_for(name, purpose)
+    if effective is None:
+        raise ValueError(f"no model in table for {name} {purpose}")
+    # agy rejects an --effort that differs from the level a model name ends in, so a
+    # model gets --effort only when one was asked for.
+    chosen = ["--model", effective, *(["--effort", effort] if effort else [])]
+    if name == "claude-kiro":
+        if purpose == "review":
+            argv = [
+                name,
+                "--model",
+                effective,
+                "--allowedTools",
+                ",".join(f"Bash(git {c} *)" for c in _REVIEW_GIT)
+                + ",Bash(cat *),Bash(grep *),Read,Glob,Grep",
+                "--disallowedTools",
+                "Bash(git *--out*)",
+                "-p",
+                prompt,
+            ]
+        elif purpose == "investigate":
+            argv = [
+                name,
+                "--model",
+                effective,
+                "--allowedTools",
+                "Bash,Read,Glob,Grep",
+                "-p",
+                prompt,
+            ]
+        elif allow_edits:
+            argv = [name, "--model", effective, "-p", "--dangerously-skip-permissions", prompt]
+        else:
+            argv = [
+                name,
+                "--model",
+                effective,
+                "--allowedTools",
+                "Bash,Read,Glob,Grep",
+                "-p",
+                prompt,
+            ]
+    elif name == "claude":
+        mode = "acceptEdits" if (purpose == "delegate" and allow_edits) else "plan"
+        argv = [name, "--model", effective, "-p", "--permission-mode", mode, prompt]
+    elif name == "codex-kiro":
+        codex_head = ["exec", "--skip-git-repo-check", "-m", effective]
+        if purpose == "investigate":
+            argv = [name, *codex_head, "-s", "danger-full-access", prompt]
+        elif purpose == "delegate" and allow_edits:
+            argv = [name, *codex_head, "-s", "workspace-write", prompt]
+        else:
+            argv = [name, *codex_head, "-s", "read-only", prompt]
+    elif name == "codex":
+        codex_head = ["exec", "--skip-git-repo-check", "-m", effective]
+        if purpose == "investigate":
+            argv = [name, *codex_head, "-s", "danger-full-access", prompt]
+        elif purpose == "delegate" and allow_edits:
+            argv = [name, *codex_head, "-s", "workspace-write", prompt]
+        else:
+            argv = [name, *codex_head, "-s", "read-only", prompt]
+    elif purpose == "review":
+        # Headless agy refuses any tool outside the allowlist in its settings.json
+        # (written by `outside-agent.sh allow-agy`) and then ends the run with no output, so the prompt steers it
+        # off tests and scripts.
+        argv = ["agy", *chosen, "-p", f"{AGY_REVIEW_NOTE}\n\n{prompt}"]
+    elif purpose == "investigate":
+        argv = ["agy", "--dangerously-skip-permissions", *chosen, "-p", prompt]
+    else:
+        perm = ["--mode", "accept-edits" if allow_edits else "plan"]
+        argv = ["agy", "--dangerously-skip-permissions", *perm, *chosen, "-p", prompt]
+    if KINDS[name].group == "kiro":
+        return [_shell(), "-i", "-c", shlex.join(argv)]
+    return argv
+
+
+def run_one(
+    name: str,
+    prompt: str,
+    purpose: str,
+    allow_edits: bool,
+    timeout: int,
+    cwd: str | None,
+    model: str | None = None,
+    effort: str | None = None,
+) -> tuple[str, str]:
+    env = dict(os.environ)
+    env["OUTSIDE_AGENT_PURPOSE"] = purpose
+    if KINDS[name].group != "kiro":
+        for k in STRIP_ENV:
+            env.pop(k, None)
+    # Own session so a timeout can kill grandchildren that would otherwise hold the pipes open.
+    try:
+        proc = subprocess.Popen(
+            build_argv(name, prompt, purpose, allow_edits, model, effort),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            env=env,
+            cwd=cwd,
+            start_new_session=True,
+        )
+    except OSError as e:
+        return "error", f"failed to start {name}: {e}"
+
+    def kill_group() -> None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        # macOS returns EPERM, not ESRCH, when the group holds only unreaped zombies.
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def on_signal(signum: int, frame: object) -> None:
+        kill_group()
+        sys.exit(128 + signum)
+
+    # signal.signal raises off the main thread; init probes run in a thread pool.
+    prev: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            prev[sig] = signal.signal(sig, on_signal)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_group()
+        proc.communicate()
+        return "transient", f"timed out after {timeout}s"
+    except BaseException:
+        if proc.poll() is None:
+            kill_group()
+        raise
+    finally:
+        for signum, h in prev.items():
+            signal.signal(signum, h)
+    if proc.returncode == 0 and not (stdout or "").strip() and (stderr or "").strip():
+        # A headless agy that hit a refused tool exits 0 and names the permission on stderr.
+        return "error", ESC_RE.sub("", stderr).strip()
+    out = ESC_RE.sub("", (stdout or "") + (stderr if proc.returncode else "")).strip()
+    return classify(proc.returncode, out), out
+
+
+class ConfError(Exception):
+    pass
+
+
+CONF_HEADER = (
+    "# outside-agent candidates for this machine, tried top to bottom.\n"
+    "# Generated by `outside-agent.sh init`; edit freely, install/update never rewrites it.\n"
+    "# Known: " + " ".join(DEFAULT_ORDER) + "\n"
+)
+
+
+def runtime_dir() -> Path:
+    override = os.environ.get("OUTSIDE_AGENT_DIR")
+    if override:
+        return Path(override)
+    return Path(os.environ.get("PI_CODING_AGENT_DIR", os.path.expanduser("~/.pi/agent")))
+
+
+def conf_path() -> Path:
+    return runtime_dir() / "outside-agents.conf"
+
+
+def state_path() -> Path:
+    return runtime_dir() / "state" / "outside-agents.json"
+
+
+def read_conf() -> list[str]:
+    p = conf_path()
+    if not p.exists() and not os.environ.get("OUTSIDE_AGENT_DIR"):
+        legacy = Path(os.path.expanduser("~/.agent-skills-setup/outside-agents.conf"))
+        if legacy.exists():
+            p = legacy
+    if not p.exists():
+        raise ConfError(f"no {p}; run: outside-agent.sh init")
+    names = []
+    for raw in p.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line not in KINDS:
+            raise ConfError(
+                f"unknown outside agent '{line}' in {p}; known: {' '.join(DEFAULT_ORDER)}"
+            )
+        names.append(line)
+    return names
+
+
+def write_conf(live: list[str], failed: list[tuple[str, str]], today: str) -> None:
+    p = conf_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    body = [CONF_HEADER]
+    body += [f"{n}\n" for n in live]
+    body += [f"# {n:<9} {why} ({today})\n" for n, why in failed]
+    if not live:
+        body.append("# no outside agent answered; `outside-agent.sh run` will exit 2\n")
+    p.write_text("".join(body))
+
+
+def load_state() -> dict:
+    try:
+        d = json.loads(state_path().read_text())
+    except (OSError, ValueError):
+        d = None
+    if not isinstance(d, dict):
+        d = {}
+    for key in ("groups", "auth"):
+        if not isinstance(d.get(key), dict):
+            d[key] = {}
+    return d
+
+
+def save_state(d: dict) -> None:
+    p = state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(d, indent=2))
+    os.replace(tmp, p)
+
+
+def record(state: dict, name: str, cls: str, until: datetime) -> None:
+    if cls == "rate_limit":
+        state["groups"][KINDS[name].group] = {"until": until.isoformat(), "by": name}
+    elif cls == "auth":
+        state["auth"][name] = {"until": until.isoformat()}
+
+
+def _now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def _say(msg: str, out: Any = None) -> None:
+    print(f"[outside-agent] {msg}", file=out or sys.stderr)
+
+
+def _earliest_reset(state: dict, now: datetime) -> str | None:
+    return min((v["until"] for v in state["groups"].values() if _active(v, now)), default=None)
+
+
+def _repo_root(cwd: str | None) -> str | None:
+    try:
+        target_dir = Path(cwd).resolve() if cwd else Path.cwd().resolve()
+        r = subprocess.run(
+            ["git", "-C", str(target_dir), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return None
+
+
+def _session_id() -> str | None:
+    """Claude Code's session, so run records can tell this session's rows from a parallel one's."""
+    return os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+
+
+def _log_outside_run(
+    name: str,
+    family: str,
+    purpose: str,
+    caller_family: str,
+    exit_code: int,
+    independent: bool,
+    cwd: str | None = None,
+    model: str | None = None,
+) -> None:
+    """Log outside agent run to runtime state and repo telemetry."""
+    ts = datetime.now(UTC).isoformat()
+    repo_root = _repo_root(cwd)
+
+    entry: dict[str, Any] = {
+        "timestamp": ts,
+        "agent": name,
+        "family": family,
+        "purpose": purpose,
+        "caller_family": caller_family,
+        "exit_code": exit_code,
+        "independent": independent,
+        "repo": repo_root,
+        "session_id": _session_id(),
+    }
+    if model:
+        entry["model"] = model
+    line = json.dumps(entry) + "\n"
+
+    # 1. Runtime state directory (~/.agent-skills-setup/state/outside-agent-runs.jsonl)
+    try:
+        rt_log = runtime_dir() / "state" / "outside-agent-runs.jsonl"
+        rt_log.parent.mkdir(parents=True, exist_ok=True)
+        with open(rt_log, "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+    # 2. Local repository telemetry if present
+    try:
+        active_repo = Path(repo_root or cwd or Path.cwd()).resolve()
+        repo_telemetry = active_repo / "docs" / "telemetry"
+        if repo_telemetry.is_dir():
+            with open(repo_telemetry / "outside-agent-runs.jsonl", "a", encoding="utf-8") as f:
+                f.write(line)
+    except OSError:
+        pass
+
+
+def _log_attempt(
+    name: str,
+    purpose: str,
+    caller_family: str,
+    result: str,
+    duration_ms: int,
+    reason: str | None = None,
+    cwd: str | None = None,
+    model: str | None = None,
+) -> None:
+    """Record one attempt (any result) in the runtime state log. Never raises."""
+    entry: dict[str, Any] = {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "attempt": True,
+        "agent": name,
+        "family": model_family(model) if model else KINDS[name].family,
+        "purpose": purpose,
+        "caller_family": caller_family,
+        "result": result,
+        "duration_ms": duration_ms,
+        "repo": _repo_root(cwd),
+        "session_id": _session_id(),
+    }
+    if reason:
+        entry["reason"] = reason
+    if model:
+        entry["model"] = model
+    try:
+        log = runtime_dir() / "state" / "outside-agent-runs.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
+def cmd_run(a: argparse.Namespace) -> int:
+    if getattr(a, "rubric", False) and a.purpose != "review":
+        _say("--rubric is only supported when --purpose is review")
+        return 2
+    if a.cwd and not os.path.isdir(a.cwd):
+        _say(f"--cwd {a.cwd} is not a directory")
+        return 2
+    if a.effort and not a.model:
+        _say("--effort needs --model")
+        return 2
+    if a.model is not None and not MODEL_RE.match(a.model):
+        _say(f"--model {a.model!r}: use a name from `agy models` (a-z, 0-9, '.', '-')")
+        return 2
+    if a.timeout is None:
+        a.timeout = default_timeout(a.purpose)
+    try:
+        conf = read_conf()
+    except ConfError as e:
+        _say(str(e))
+        return 2
+    if a.model:
+        # Only agy takes a model name; another agent would silently run its own default.
+        if "agy" not in conf:
+            _say(f"--model needs agy in {conf_path()}")
+            return 2
+        conf = ["agy"]
+    model = a.model
+    if not model:
+        try:
+            load_models()
+        except ModelsError as e:
+            _say(str(e))
+            return 2
+    state = load_state()
+    now = _now()
+    order, skipped = order_candidates(conf, state, now, a.purpose, a.from_)
+    notes = [f"{n}({why})" for n, why in skipped]
+    if not order:
+        reset = _earliest_reset(state, now) or "n/a"
+        _say(f"no candidate available; skipped={','.join(notes)}; earliest reset {reset}")
+        return 2
+    prompt = apply_rubric(a.prompt) if getattr(a, "rubric", False) else a.prompt
+    env = dict(os.environ)
+    limited: set[str] = set()
+    for name in order:
+        if KINDS[name].group in limited:
+            notes.append(f"{name}(rate_limit, shared quota)")
+            _log_attempt(
+                name,
+                a.purpose,
+                a.from_,
+                "skipped",
+                0,
+                "shared quota rate limited",
+                cwd=a.cwd,
+                model=model,
+            )
+            continue
+        if not model and model_for(name, a.purpose) is None:
+            no_model = f"no model in table for {a.purpose}"
+            notes.append(f"{name}({no_model})")
+            _log_attempt(name, a.purpose, a.from_, "skipped", 0, no_model, cwd=a.cwd)
+            continue
+        why = precheck(name, env)
+        if why:
+            notes.append(f"{name}(precheck: {why})")
+            _log_attempt(name, a.purpose, a.from_, "skipped", 0, why, cwd=a.cwd, model=model)
+            continue
+        started = time.monotonic()
+        try:
+            cls, out = run_one(
+                name, prompt, a.purpose, a.allow_edits, a.timeout, a.cwd, model, a.effort
+            )
+        except BaseException:
+            _log_attempt(
+                name,
+                a.purpose,
+                a.from_,
+                "interrupted",
+                int((time.monotonic() - started) * 1000),
+                cwd=a.cwd,
+                model=model,
+            )
+            raise
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        result = {
+            "ok": "ok",
+            "transient": "timeout",
+            "error": "empty" if not out.strip() else "error",
+        }.get(cls, cls)
+        _log_attempt(
+            name,
+            a.purpose,
+            a.from_,
+            result,
+            elapsed_ms,
+            error_reason(out) if result == "error" else None,
+            cwd=a.cwd,
+            model=model,
+        )
+        if cls == "ok":
+            print(out)
+            if state["auth"].pop(name, None) is not None:
+                save_state(state)
+            used = (
+                f"used={name}{f' model={model}' if model else ''} skipped={','.join(notes) or '-'}"
+            )
+            # Owner decision 2026-10-20: a fresh context makes a reviewer independent,
+            # whatever its model family.
+            _log_outside_run(
+                name=name,
+                family=model_family(model) if model else KINDS[name].family,
+                purpose=a.purpose,
+                caller_family=a.from_,
+                exit_code=0,
+                independent=True,
+                cwd=a.cwd,
+                model=model,
+            )
+            _say(used)
+            return 0
+        notes.append(
+            f"{name}(timeout after {a.timeout}s)" if cls == "transient" else f"{name}({cls})"
+        )
+        if cls == "rate_limit":
+            record(state, name, cls, rate_limit_reset(KINDS[name].group, now, out))
+            limited.add(KINDS[name].group)
+            save_state(state)
+        elif cls == "auth":
+            record(state, name, cls, now + AUTH_DEMOTE)
+            save_state(state)
+        elif cls == "error":
+            if TOOL_DENIAL_RE.search(out):
+                _say(f"{name} tool permission denied, trying next candidate:\n{out.strip()}")
+                continue
+            if not out.strip():
+                _say(f"{name} returned no output, stopping")
+            else:
+                _say(f"{name} failed with an unclassified error, stopping:\n{out}")
+            return 2
+    earliest = _earliest_reset(state, now)
+    tail = f"; earliest reset {earliest}" if earliest else ""
+    _say(f"no candidate succeeded; tried={','.join(notes)}{tail}")
+    return 2
+
+
+def _probe_cwd() -> str:
+    d = runtime_dir()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return tempfile.gettempdir()
+    return str(d)
+
+
+def _probe(name: str, cwd: str) -> tuple[str, str]:
+    why = precheck(name, dict(os.environ))
+    if why:
+        return name, why
+    try:
+        if model_for(name, "review") is None:
+            return name, "no model in table"
+    except ModelsError as e:
+        return name, str(e).splitlines()[0][:200]
+    cls, out = run_one(name, "Reply with exactly: OK", "review", False, 60, cwd)
+    return name, ("ok" if cls == "ok" else (out.splitlines() or [cls])[-1][:60])
+
+
+def cmd_init(a: argparse.Namespace) -> int:
+    from concurrent.futures import ThreadPoolExecutor
+
+    # A repo's agent Stop hooks (e.g. a harness gate) would run after every probe answer.
+    cwd = _probe_cwd()
+    try:
+        with ThreadPoolExecutor(max_workers=len(DEFAULT_ORDER)) as ex:
+            results = dict(ex.map(lambda n: _probe(n, cwd), DEFAULT_ORDER))
+    except Exception as e:  # install must not fail on detection
+        _say(f"WARNING: detection failed: {e}", sys.stdout)
+        results = {}
+    live = [n for n in DEFAULT_ORDER if results.get(n) == "ok"]
+    failed = [(n, results.get(n, "not probed")) for n in DEFAULT_ORDER if n not in live]
+    if conf_path().exists() and not a.force:
+        try:
+            listed = read_conf()
+        except ConfError as e:
+            _say(f"WARNING: {e}", sys.stdout)
+            return 0
+        add = [n for n in live if n not in listed]
+        gone = [n for n in listed if n not in live]
+        if add or gone:
+            _say(
+                f"detected but not listed: {' '.join(add) or '-'}; "
+                f"listed but not found: {' '.join(gone) or '-'}",
+                sys.stdout,
+            )
+        else:
+            _say("conf matches detection", sys.stdout)
+        return 0
+    try:
+        write_conf(live, failed, _now().strftime("%Y-%m-%d"))
+    except OSError as e:
+        _say(f"WARNING: could not write {conf_path()}: {e}", sys.stdout)
+        return 0
+    _say(f"wrote {conf_path()}: {' '.join(live) or '(none)'}", sys.stdout)
+    return 0
+
+
+_KIRO_MODEL_LINE = re.compile(r"^(?:\* | {2})?([A-Za-z0-9][\w.:-]*)\s+\d+(?:\.\d+)?x credits")
+
+
+def parse_kiro_models(text: str) -> set[str]:
+    return {m.group(1) for m in map(_KIRO_MODEL_LINE.match, text.splitlines()) if m}
+
+
+def kiro_table_problems(table: dict[str, dict[str, str]], listed: set[str]) -> list[str]:
+    return [
+        f"{agent}.{tier} = {model} is not listed by kiro-cli"
+        for agent in ("claude-kiro", "codex-kiro")
+        for tier, model in table.get(agent, {}).items()
+        if model not in listed
+    ]
+
+
+def _kiro_models_status(table: dict[str, dict[str, str]]) -> list[str]:
+    if not shutil.which("kiro-cli"):
+        return ["models: SKIP (kiro-cli not on PATH)"]
+    try:
+        r = subprocess.run(
+            ["kiro-cli", "chat", "--list-models"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ["models: SKIP (kiro-cli list failed)"]
+    listed = parse_kiro_models(r.stdout) if r.returncode == 0 else set()
+    if not listed:
+        return ["models: SKIP (kiro-cli list failed)"]
+    return [f"models: {p}" for p in kiro_table_problems(table, listed)] or ["models: ok"]
+
+
+def cmd_status(a: argparse.Namespace) -> int:
+    now = _now()
+    try:
+        print("conf: " + " ".join(read_conf()))
+    except ConfError as e:
+        print(f"conf: {e}")
+    st = load_state()
+    for g, v in st["groups"].items():
+        u = _active(v, now)
+        if u:
+            print(f"{g}: rate_limit until {u:%Y-%m-%d %H:%M}")
+    for n, v in st["auth"].items():
+        u = _active(v, now)
+        if u:
+            print(f"{n}: auth failure, demoted until {u:%Y-%m-%d %H:%M}")
+    try:
+        lines = _kiro_models_status(load_models())
+    except ModelsError as e:
+        lines = [f"models: {str(e).splitlines()[0]}"]
+    print("\n".join(lines))
+    return 0
+
+
+def cmd_reset(a: argparse.Namespace) -> int:
+    if a.target and a.target not in KINDS and a.target not in {k.group for k in KINDS.values()}:
+        _say(f"unknown target '{a.target}'; known: {' '.join(DEFAULT_ORDER)} or a group")
+        return 2
+    st = load_state()
+    if a.target:
+        st["groups"].pop(a.target, None)
+        st["auth"].pop(a.target, None)
+        if a.target in KINDS:
+            st["groups"].pop(KINDS[a.target].group, None)
+    else:
+        st = {"groups": {}, "auth": {}}
+    save_state(st)
+    return 0
+
+
+def cmd_allow_agy(a: argparse.Namespace) -> int:
+    f = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+    if not f.parent.is_dir():
+        _say("agy settings dir not found, skipped", sys.stdout)
+        return 0
+    try:
+        d = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+        allow = d.setdefault("permissions", {}).setdefault("allow", [])
+        if not isinstance(allow, list):
+            raise TypeError("permissions.allow is not a list")
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        _say(f"{f} left unchanged, cannot read it: {e}")
+        return 2
+    removed = [
+        r
+        for r in allow
+        if isinstance(r, str)
+        and r not in AGY_REVIEW_ALLOW
+        and (r in AGY_REVIEW_RETIRED or r.startswith(_AGY_REVIEW_OLD_REGEX))
+    ]
+    added = [r for r in AGY_REVIEW_ALLOW if r not in allow]
+    if added or removed:
+        allow[:] = [r for r in allow if r not in removed] + added
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+        if f.exists():
+            tmp.chmod(f.stat().st_mode & 0o777)
+        os.replace(tmp, f)
+    _say(
+        f"agy review allowlist: {len(added)} rule(s) added, {len(removed)} rule(s) removed",
+        sys.stdout,
+    )
+    return 0
+
+
+def _positive_int(s: str) -> int:
+    try:
+        n = int(s)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be an integer >= 1, got {s!r}")
+    return n
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        _say(message)
+        sys.exit(2)
+
+
+def main(argv: list[str]) -> int:
+    p = _Parser(prog="outside-agent.sh")
+    sub = p.add_subparsers(dest="cmd", required=True, parser_class=_Parser)
+    r = sub.add_parser("run")
+    r.add_argument("--purpose", choices=("delegate", "review", "investigate"), required=True)
+    r.add_argument("--from", dest="from_", choices=FAMILIES, required=True)
+    r.add_argument(
+        "--timeout",
+        type=_positive_int,
+        default=None,
+        help=f"seconds per agent (default {REVIEW_TIMEOUT} for review/investigate, {DELEGATE_TIMEOUT} for delegate)",
+    )
+    r.add_argument("--cwd")
+    r.add_argument("--allow-edits", action="store_true")
+    r.add_argument("--model", help="agy model from `agy models`; runs agy only")
+    r.add_argument("--effort", choices=EFFORTS, help="agy effort; needs --model")
+    r.add_argument(
+        "--rubric",
+        action="store_true",
+        help="Append multidimensional evaluator rubric to review prompt",
+    )
+    r.add_argument("prompt")
+    i = sub.add_parser("init")
+    i.add_argument("--force", action="store_true")
+    sub.add_parser("status")
+    s = sub.add_parser("reset")
+    s.add_argument("target", nargs="?")
+    sub.add_parser("allow-agy")
+    a = p.parse_args(argv)
+    return {
+        "run": cmd_run,
+        "init": cmd_init,
+        "status": cmd_status,
+        "reset": cmd_reset,
+        "allow-agy": cmd_allow_agy,
+    }[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

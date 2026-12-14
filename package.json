@@ -10,6 +10,7 @@
   "pi": {
     "extensions": [
       "./extensions/global-rules.ts",
+      "./extensions/kiro-provider.ts",
       "./extensions/host-sync.ts",
       "./extensions/polish-input.ts",
       "./extensions/work-context.ts",

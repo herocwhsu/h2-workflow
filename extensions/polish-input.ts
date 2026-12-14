@@ -27,6 +27,7 @@ import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { type Model, uuidv7 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -207,8 +208,16 @@ function resolvePolishModel(ctx: ExtensionContext, pinnedModel: string | null): 
 }
 
 function findLegacyPolishScript(): string | undefined {
+	const bundled = path.resolve(
+		path.dirname(fileURLToPath(import.meta.url)),
+		"..",
+		"scripts",
+		"polish",
+		"polish.py",
+	);
 	const candidates = [
 		process.env.POLISH_PY_PATH,
+		bundled,
 		path.join(os.homedir(), ".claude", "skills", "utils", "polish-input", "lib", "polish.py"),
 		path.join(os.homedir(), ".codex", "skills", "utils", "polish-input", "lib", "polish.py"),
 		path.join(os.homedir(), "Project", "agent-skills-setup", "skills", "utils", "polish-input", "lib", "polish.py"),

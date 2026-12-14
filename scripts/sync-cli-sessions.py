@@ -35,6 +35,12 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from host_sync.catalog import estimate_cost_usd  # noqa: E402
+
 NAMESPACE = uuid.UUID("c1a0de00-7a9f-4e4e-9b2a-111122223333")
 MAX_CHARS = 8000
 BATCH_SIZE = 50
@@ -93,53 +99,6 @@ def format_payload(value: Any, capture: str) -> Any:
     if capture == "sanitized":
         text = redact_text(text)
     return clip_text(text)
-
-
-_EFFORT_SUFFIX_RE = re.compile(r"(?:-(?:l|m|h|xh|low|medium|high|xhigh)|:(?:low|medium|high|xhigh))$")
-
-
-def estimate_cost_usd(
-    model: str,
-    input_tokens: int,
-    output_tokens: int,
-    cache_read: int = 0,
-    cache_write: int = 0,
-) -> float:
-    m = (model or "").lower()
-    base = _EFFORT_SUFFIX_RE.sub("", m.rsplit("/", 1)[-1])
-    if "opus-5.5" in m or "opus-5-5" in m:
-        rates = (4.0, 20.0, 0.2, 5.0)
-    elif "opus" in m:
-        rates = (5.0, 25.0, 0.5, 6.25)
-    elif "sonnet-5.5" in m or "sonnet-5-5" in m:
-        rates = (2.0, 10.0, 0.1, 2.5)
-    elif "sonnet-5" in m:
-        rates = (2.0, 10.0, 0.2, 2.5)
-    elif "sonnet" in m:
-        rates = (3.0, 15.0, 0.3, 3.75)
-    elif "haiku" in m:
-        rates = (0.8, 4.0, 0.08, 1.0)
-    elif "gpt-5" in m or "gpt-6" in m:
-        rates = (2.0, 10.0, 0.2, 0.0)
-    elif base == "gemini-4-hydrogen":
-        rates = (1.5, 7.5, 0.075, 0.0)
-    elif re.match(r"^gemini-4-(?:argon|carbon|neon)$|^gemini-pro-orchestrator(?:$|[-@])", base):
-        rates = (2.0, 10.0, 0.1, 0.0)
-    elif re.match(r"^gemini-3\.(?:8|7|6)-flash$", base):
-        rates = (0.75, 3.75, 0.075, 0.75)
-    elif base == "gemini-3.5-flash":
-        rates = (1.5, 9.0, 0.15, 1.5)
-    elif re.match(r"^gemini-3\.1-pro", base):
-        rates = (2.0, 12.0, 0.2, 2.0)
-    else:
-        return 0.0
-    cost = (
-        input_tokens * rates[0]
-        + output_tokens * rates[1]
-        + cache_read * rates[2]
-        + cache_write * rates[3]
-    ) / 1_000_000.0
-    return round(cost, 8)
 
 
 def _iso_now() -> str:

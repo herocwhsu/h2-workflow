@@ -2,7 +2,7 @@
  * Automatic Host Setup Sync Extension for Pi (`/workflow-sync`)
  *
  * Keeps every host automatically aligned with `pi-workflow/host-config.json` and
- * `scripts/models.kiro.template.json` whenever `pi-workflow` updates (via
+ * `pi-workflow/catalog.json` whenever `pi-workflow` updates (via
  * `git pull` or `pi update --extensions`) — no manual re-configuration needed.
  *
  * Behavior:
@@ -33,9 +33,9 @@ const PULL_TIMEOUT_MS = 120_000;
 
 interface HostConfig {
 	schemaVersion?: number;
+	catalog?: string;
 	packages?: string[];
 	env?: Record<string, string>;
-	modelsTemplate?: string;
 	cliHooks?: Record<string, { enabled?: boolean }>;
 }
 
@@ -91,7 +91,7 @@ export function loadHostConfig(pkgRoot: string): HostConfig {
 	}
 }
 
-/** Deterministic SHA-256 matching scripts/sync-host.py:compute_fingerprint. */
+/** Deterministic SHA-256 matching scripts/host_sync/reconciler.py:compute_fingerprint. */
 export function computeFingerprint(pkgRoot: string): string {
 	let resolved = pkgRoot;
 	try {
@@ -100,19 +100,19 @@ export function computeFingerprint(pkgRoot: string): string {
 		// keep pkgRoot
 	}
 	const cfgRaw = readTextOrEmpty(path.join(resolved, "host-config.json"));
-	let tplRel = "scripts/models.kiro.template.json";
+	let catalogRel = "catalog.json";
 	if (cfgRaw) {
 		try {
 			const parsed = JSON.parse(cfgRaw) as HostConfig;
-			if (typeof parsed?.modelsTemplate === "string" && parsed.modelsTemplate) {
-				tplRel = parsed.modelsTemplate;
+			if (typeof parsed?.catalog === "string" && parsed.catalog) {
+				catalogRel = parsed.catalog;
 			}
 		} catch {
 			// keep default
 		}
 	}
-	const tplRaw = readTextOrEmpty(path.join(resolved, tplRel));
-	const payload = `v1\n${resolved}\n---host-config---\n${cfgRaw}\n---models-template---\n${tplRaw}`;
+	const catalogRaw = readTextOrEmpty(path.join(resolved, catalogRel));
+	const payload = `v2\n${resolved}\n---host-config---\n${cfgRaw}\n---catalog---\n${catalogRaw}`;
 	return crypto.createHash("sha256").update(payload, "utf-8").digest("hex");
 }
 
@@ -188,7 +188,7 @@ function formatSyncSummary(res: SyncResult, prefix: string): string {
 		parts.push("already in sync");
 	}
 	if (res.missingPackages && res.missingPackages.length > 0) {
-		parts.push(`missing packages: ${res.missingPackages.join(", ")} (run /workflow-sync apply)`);
+		parts.push(`missing packages: ${res.missingPackages.join(", ")} (run /workflow-sync apply or pi install)`);
 	}
 	if (res.warnings.length > 0) {
 		parts.push(`warnings: ${res.warnings.join("; ")}`);

@@ -6,13 +6,14 @@ A portable **Pi package** (no Pi fork required) that brings a lean, model-agnost
 
 - **Extensions (`extensions/`)**
   - `global-rules.ts` — Auto-loads `templates/AGENTS.md` via `systemPromptOptions.sections` when no `~/.pi/agent/AGENTS.md` (or `CLAUDE.md`) exists, so a bare `pi install git:...` works on any new host with zero symlinks and zero double-injection. Set `PI_WORKFLOW_DISABLE_RULES=1` to opt out.
-  - `host-sync.ts` — Declarative, idempotent host reconciler driven by `host-config.json` + `scripts/sync-host.py`. On Pi startup/reload, hashes `host-config.json` and `scripts/models.kiro.template.json` against `~/.pi/agent/pi-workflow-sync-state.json`; when updated (after `git pull` or `pi update --extensions`), automatically reconciles `~/.pi/agent/models.json`, `~/.pi/agent/workflow-env.sh` + a single fenced source line in `~/.zshrc`/`~/.bashrc`, and installed CLI Langfuse sync hooks (`claude`, `codex`, `agy`). Also exposes `/workflow-sync [status|check|apply|pull]`. Set `PI_WORKFLOW_DISABLE_AUTO_SYNC=1` to opt out.
+  - `kiro-provider.ts` — Dynamically registers `kiro-claude` from `catalog.json` via `pi.registerProvider()` (auto-detecting macOS Keychain, Linux `secret-tool`, or `$KIRO_PROXY_KEY`), so `/reload` picks up model, context-window, and pricing updates with zero `models.json` drift. Set `PI_WORKFLOW_DISABLE_KIRO_PROVIDER=1` to opt out.
+  - `host-sync.ts` — Declarative, idempotent host reconciler driven by `host-config.json` + `catalog.json` + `scripts/host_sync/`. On Pi startup/reload, hashes `host-config.json` and `catalog.json` against `~/.pi/agent/pi-workflow-sync-state.json`; when updated (after `git pull` or `pi update --extensions`), automatically prunes stale managed `models.json` overrides, updates `~/.pi/agent/workflow-env.sh` + a single fenced source line in `~/.zshrc`/`~/.bashrc`, and reconciles installed CLI Langfuse sync hooks (`claude`, `codex`, `agy`). Also exposes `/workflow-sync [status|check|apply|pull]`. Set `PI_WORKFLOW_DISABLE_AUTO_SYNC=1` to opt out.
   - `polish-input.ts` — Rewrites single-line prompts into natural English and renders `[polish] ...` durably in the transcript without entering LLM context. Supports `/polish [status|on|off|replace|display|model|test]`.
   - `work-context.ts` — Source-agnostic work item & phase tracker (`/work [status|<ref>|phase <p>|clear]`) supporting Slack, Jira, GitHub, Linear, git branches, or `PI_WORK_ID` / `PI_WORK_SOURCE` env vars. Auto-updates phase on `/intake`, `/plan`, `/tdd`, `/review`.
   - `subagent/` — Multi-model subagents (`single`, `parallel`, `chain`) with bundled roles, user/project overrides, comma-separated model fallback lists, and `/agents` inspection.
   - `goal-loop.ts` — Provider-agnostic autonomous loop (`/loop [--max N] [--verify "cmd"] <task>`) that works across `kiro-claude`, `kiro-codex`, `antigravity`, and any other Pi provider, auto-scoring `--verify` pass/fail into Langfuse.
   - `harness-gates.ts` — Mechanically runs `agent-harness.json` `verify` commands and shell syntax checks on `agent_before_settle` (`/gates [status|on|off|run]`), auto-scoring gate pass/fail into Langfuse.
-  - `outside-agent.ts` — `outside_agent` tool + `/outside [status|delegate|review|investigate <prompt>]`. Runs outside agents (official `agy` CLI, claude, codex, kiro) via agent-skills-setup's `~/.agent-skills-setup/outside-agent.sh` (override with `OUTSIDE_AGENT_SH`). No OAuth reuse, so no Antigravity ToS risk. `--from` is set from the current Pi model so a different family is chosen; pass `model` to force agy. Disable with `PI_WORKFLOW_DISABLE_OUTSIDE=1`.
+  - `outside-agent.ts` — `outside_agent` tool + `/outside [status|delegate|review|investigate <prompt>]`. Runs outside agents (official `agy` CLI, claude, codex, kiro) via bundled `scripts/outside-agent.sh` reading `catalog.json` (override with `OUTSIDE_AGENT_SH`). No OAuth reuse, so no Antigravity ToS risk. `--from` is set from the current Pi model so a different family is chosen; pass `model` to force agy. Disable with `PI_WORKFLOW_DISABLE_OUTSIDE=1`.
   - `langfuse-trace.ts` — Zero-dependency Langfuse exporter (traces tagged with `work_id`, `work_source`, `phase`, per-turn token/cache usage, tool spans, nested subagents, automatic gate scores, `/langfuse [status|ping|reload|score]`). Works identically with local Langfuse v2 (`http://localhost:3000`) and remote Langfuse v3 (`https://langfuse.example.com`).
 - **Lean 4-Step Workflow Prompts (`prompts/`)**
   1. `/intake <ref, URL, or topic>` — `scout` subagent gathers context from any source (Slack, Jira, GitHub, Confluence, Apidog, or pasted spec) + repo scan into a compact brief.
@@ -52,7 +53,7 @@ git pull && python3 scripts/sync-host.py --apply
 # Or from inside Pi:
 /workflow-sync pull
 ```
-Whenever `host-config.json` or `scripts/models.kiro.template.json` changes, `extensions/host-sync.ts` also auto-applies updates on the next Pi startup.
+Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts` also auto-applies updates on the next Pi startup.
 
 ## Local Langfuse Container & Switching to Remote
 

@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# secret-scan.sh — Stop hook: gitleaks secret scan (+ osv-scanner where npm lockfiles exist)
+# Shared with the sibling repo — only the "repo config" block below may differ.
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+
+# --- repo config --------------------------------------------------------------
+OSV_NPM_SCAN_DIR="$REPO_ROOT"   # dir to search for package-lock.json; empty = skip osv scan
+RELEVANT_RE='.'   # any change at all: a credential can land in any file
+# -------------------------------------------------------------------------------
+
+# Turn scope. A turn that changed nothing in scope has nothing to scan; sweeping
+# the tree anyway cost seconds and a blocked turn on every read-only turn
+# (measured 2026-08-25, when eight consecutive turns were blocked by findings
+# none of them caused). Compared against the merge-base with upstream, NOT HEAD:
+# gating on uncommitted changes alone lets a session commit a broken tree, stop,
+# and skip every check -- pre-commit covers formatting and shellcheck, not
+# kustomize, checkov, semgrep or gitleaks. No upstream (fresh or local-only
+# branch) falls back to HEAD, the best signal available there.
+changed_paths() {
+  local re="$1" base
+  base=$(git -C "$REPO_ROOT" merge-base '@{upstream}' HEAD 2>/dev/null || echo HEAD)
+  {
+    git -C "$REPO_ROOT" diff --name-only "$base" 2>/dev/null || true
+    git -C "$REPO_ROOT" ls-files --others --exclude-standard 2>/dev/null || true
+  } | grep -E "$re" | sort -u || true
+}
+
+# Only review: an investigate run has full write access, so it can leave a secret behind.
+if [[ "${OUTSIDE_AGENT_PURPOSE:-}" == review ]]; then
+  echo "  SKIP  outside-agent review is read-only"
+  exit 0
+fi
+
+# SECRET_SCAN_SCOPE=tree (env) scans every run, for a repo whose verify gate must
+# check a clean tree too.
+if [[ "${SECRET_SCAN_SCOPE:-turn}" != tree && -z "$(changed_paths "$RELEVANT_RE")" ]]; then
+  echo "  SKIP  turn changed nothing in scope"
+  exit 0
+fi
+
+
+WARN=0
+
+echo "=== Gitleaks secret scan ==="
+if command -v gitleaks &>/dev/null; then
+  # NB: gitleaks 8.x has no -q flag (an invalid flag exits 1 and read as a
+  # permanent false "secrets found"); quiet via --no-banner + log-level.
+  # Scans a copy of only the files git would commit: --no-git over the repo also
+  # walks ignored build output (Handy's 11 GB target/ took 151 s and warned on
+  # .rmeta files), and gitleaks has no gitignore option. `--source .` inside the
+  # copy, not an absolute path: gitleaks bakes --source into each finding's
+  # fingerprint, so an absolute one can never match a .gitleaksignore entry
+  # committed as file:rule:line.
+  # No failure here may end the hook under set -e before gitleaks runs (a Stop
+  # exit 1 does not block): without a temp folder the whole tree is scanned in
+  # place as before; a file tar cannot read (mode 000, vanished mid-copy) is
+  # skipped, the rest is scanned, and the gap blocks the turn.
+  SCAN_DIR="$REPO_ROOT"
+  if SCAN_TMP=$(mktemp -d) && trap 'rm -rf "$SCAN_TMP"' EXIT && mkdir "$SCAN_TMP/tree"; then
+    SCAN_DIR="$SCAN_TMP/tree"
+    if ! git -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard \
+      | while IFS= read -r -d '' f; do
+          if [[ -f "$REPO_ROOT/$f" && ! -L "$REPO_ROOT/$f" ]]; then printf '%s\0' "$f"; fi
+        done \
+      | tar -C "$REPO_ROOT" --null -T - -cf - 2>"$SCAN_TMP/copy.err" \
+      | tar -xf - -C "$SCAN_DIR" 2>>"$SCAN_TMP/copy.err"; then
+      echo "WARNING: some files were not scanned — they could not be copied:" >&2
+      head -10 "$SCAN_TMP/copy.err" >&2 || true
+      WARN=1
+    fi
+  else
+    echo "  NOTE  no temp folder for the commit-scope copy; scanning the whole tree"
+  fi
+  GL_OPTS=()
+  [[ -f "$REPO_ROOT/.gitleaksignore" ]] && GL_OPTS+=(-i "$REPO_ROOT/.gitleaksignore")
+  [[ -f "$REPO_ROOT/.gitleaks.toml" && -z "${GITLEAKS_CONFIG:-}${GITLEAKS_CONFIG_TOML:-}" ]] \
+    && GL_OPTS+=(-c "$REPO_ROOT/.gitleaks.toml")
+  if ! out=$(cd "$SCAN_DIR" && gitleaks detect --source . --no-git --redact --no-banner --log-level error "${GL_OPTS[@]+"${GL_OPTS[@]}"}" 2>&1); then
+    echo "WARNING: gitleaks found potential secrets — review before committing" >&2
+    echo "$out" | head -30 >&2
+    WARN=1
+  else
+    echo "  OK  gitleaks"
+  fi
+else
+  echo "  SKIP  gitleaks not installed"
+fi
+
+if [[ "${OSV_SCOPE:-npm}" == recursive ]]; then
+  # OSV_SCOPE=recursive (env): every manifest osv knows, Python ones included, for
+  # a repo with no py-guard to run pip-audit.
+  echo ""
+  echo "=== OSV dependency scan ==="
+  if ! command -v osv-scanner &>/dev/null; then
+    echo "  SKIP  osv-scanner not installed"
+  elif out=$(cd "$REPO_ROOT" && osv-scanner scan source --recursive . --verbosity error 2>&1); then
+    echo "  OK  osv-scanner"
+  elif [[ "$out" == *"No package sources found"* ]]; then
+    # osv exits non-zero for "nothing to scan" as for findings.
+    echo "  OK  osv-scanner (no scannable dependency manifests found)"
+  else
+    echo "WARNING: osv-scanner found vulnerable dependencies" >&2
+    echo "$out" | tail -30 >&2
+    WARN=1
+  fi
+elif [[ -n "$OSV_NPM_SCAN_DIR" ]]; then
+  echo ""
+  echo "=== OSV dependency scan ==="
+  if command -v osv-scanner &>/dev/null; then
+    # osv-scanner v2 syntax; no -q flag. Scoped to npm lockfiles only: on
+    # requirements.txt osv RESOLVES transitive deps at their minimum versions
+    # and reports phantom ancient CVEs — pip-audit in py-guard owns Python.
+    LOCKFILES=()
+    while IFS= read -r lf; do LOCKFILES+=(-L "$lf"); done \
+      < <(find "$OSV_NPM_SCAN_DIR" -maxdepth 2 -name package-lock.json 2>/dev/null)
+    if [[ ${#LOCKFILES[@]} -eq 0 ]]; then
+      echo "  SKIP  no npm lockfiles found"
+    elif ! out=$(osv-scanner scan source "${LOCKFILES[@]}" 2>&1); then
+      echo "WARNING: osv-scanner found vulnerable dependencies" >&2
+      echo "$out" | tail -30 >&2
+      WARN=1
+    else
+      echo "  OK  osv-scanner"
+    fi
+  else
+    echo "  SKIP  osv-scanner not installed"
+  fi
+fi
+
+[[ $WARN -eq 0 ]] && exit 0 || exit 2

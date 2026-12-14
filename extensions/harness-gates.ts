@@ -21,6 +21,7 @@ import { exec } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type GateResultEvent, WORKFLOW_EVENTS } from "./workflow-events.ts";
 
@@ -101,7 +102,15 @@ async function runVerifySuite(
 		}
 	}
 
-	const secretScan = path.join(os.homedir(), ".agent-skills-setup", "hooks", "secret-scan.sh");
+	const bundledSecretScan = path.resolve(
+		path.dirname(fileURLToPath(import.meta.url)),
+		"..",
+		"hooks",
+		"secret-scan.sh",
+	);
+	const secretScan = fs.existsSync(bundledSecretScan)
+		? bundledSecretScan
+		: path.join(os.homedir(), ".agent-skills-setup", "hooks", "secret-scan.sh");
 	if (fs.existsSync(secretScan)) {
 		const res = await runCommand(`bash "${secretScan}"`, harness.rootDir, signal, 60_000);
 		if (!res.ok) {
