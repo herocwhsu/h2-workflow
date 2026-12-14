@@ -460,6 +460,8 @@ def _sync_host_locked(
         changed.append("runtime-lib")
     elif lib_st == "unchanged":
         unchanged.append("runtime-lib")
+    else:
+        skipped.append("runtime-lib")
 
     profiles_cfg = host_cfg.get("profiles") if isinstance(host_cfg.get("profiles"), dict) else {}
     valid_profiles = {k for k in profiles_cfg.keys() if isinstance(k, str) and k != "common"}
@@ -471,6 +473,8 @@ def _sync_host_locked(
             changed.append("profiles")
         elif prof_st == "unchanged":
             unchanged.append("profiles")
+        else:
+            skipped.append("profiles")
     else:
         active_profiles = read_host_profiles(agent_dir)
 

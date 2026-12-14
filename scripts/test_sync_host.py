@@ -785,7 +785,7 @@ class TestSyncHost(unittest.TestCase):
             self.assertTrue(parts[2].endswith("/skills/common/tmux-yank"))
             self.assertTrue(parts[3].endswith("/skills/private/ups"))
 
-            # Unknown profile warns; "off" clears back to common-only
+            # Unknown profile (e.g. typo "wrok") must NOT wipe existing ["work"] profile
             res_bad = self.mod.sync_host(
                 repo_dir=REPO_DIR,
                 home_dir=home,
@@ -796,11 +796,65 @@ class TestSyncHost(unittest.TestCase):
                 skip_shell_rc=True,
                 skip_hooks=True,
                 install_packages=False,
-                profiles=["nonexistent"],
+                profiles=["wrok"],
             )
             self.assertTrue(any("unknown profile" in w.lower() for w in res_bad["warnings"]))
-            self.assertEqual(res_bad["activeProfiles"], [])
-            self.assertEqual(res_bad["activeSkillPaths"], [])
+            self.assertIn("profiles", res_bad["skipped"])
+            self.assertEqual(res_bad["activeProfiles"], ["work"])
+            self.assertEqual(self.mod.read_host_profiles(pi_dir), ["work"])
+
+            # Path traversal (names, trailing newline, subpath, symlink escape) is rejected
+            bad_cfg = {
+                "profiles": {
+                    "evil": {
+                        "externalSkills": [
+                            {"name": "..", "subpath": "."},
+                            {"name": "obsidian\n", "subpath": "."},
+                            {"name": "obsidian", "subpath": "../../.."},
+                            {"name": "obsidian", "subpath": "escaped-link"},
+                        ]
+                    }
+                }
+            }
+            obs_root = pi_dir / "external-skills" / "obsidian"
+            obs_root.mkdir(parents=True, exist_ok=True)
+            (obs_root / "escaped-link").symlink_to(home)
+            self.assertEqual(
+                self.mod.resolve_active_skill_paths(REPO_DIR, pi_dir, bad_cfg, ["evil"]),
+                [],
+            )
+
+            # Explicit "off" clears back to common-only, and repeating "off" is unchanged
+            res_off = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                skip_hooks=True,
+                install_packages=False,
+                profiles=["off"],
+            )
+            self.assertIn("profiles", res_off["changed"])
+            self.assertEqual(res_off["activeProfiles"], [])
+            self.assertEqual(res_off["activeSkillPaths"], [])
+
+            res_off2 = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                skip_hooks=True,
+                install_packages=False,
+                profiles=["none"],
+            )
+            self.assertIn("profiles", res_off2["unchanged"])
+            self.assertEqual(res_off2["changed"], [])
 
 
 if __name__ == "__main__":

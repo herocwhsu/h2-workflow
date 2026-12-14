@@ -10,6 +10,7 @@
 #   bash scripts/setup-host.sh --skip-models
 #   bash scripts/setup-host.sh --with-rules
 #   bash scripts/setup-host.sh --git git:github.com/<user>/pi-workflow
+#   bash scripts/setup-host.sh --profile work
 #   bash scripts/setup-host.sh --check
 
 set -euo pipefail
@@ -30,7 +31,7 @@ while [[ $# -gt 0 ]]; do
     --key-mode|--shell-rc|--profile)
       SYNC_ARGS+=("$1" "$2"); shift 2 ;;
     -h|--help)
-      sed -n '2,16p' "$0" | sed 's/^# \?//'
+      sed -n '2,17p' "$0" | sed 's/^# \?//'
       exit 0 ;;
     *)
       echo "Unknown option: $1" >&2; exit 1 ;;

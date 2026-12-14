@@ -26,9 +26,11 @@ from host_sync import (  # noqa: E402
     estimate_cost_usd,
     load_catalog,
     pull_latest,
+    read_host_profiles,
     reconcile_models,
     reconcile_shell_rc,
     render_workflow_env,
+    resolve_active_skill_paths,
     sync_host,
     sync_lock as _sync_lock,
 )

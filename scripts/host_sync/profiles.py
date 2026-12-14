@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 from typing import Any, Optional
 
@@ -11,6 +12,9 @@ from .io_utils import DanglingSymlinkError, atomic_write
 
 HOST_LOCAL_FILENAME = "host-local.json"
 EXTERNAL_SKILLS_DIRNAME = "external-skills"
+_SAFE_EXT_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_SAFE_GITHUB_REPO_RE = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+_SAFE_GIT_SHA_RE = re.compile(r"\A[0-9a-fA-F]{40}\Z")
 
 
 def read_host_profiles(pi_agent_dir: pathlib.Path) -> list[str]:
@@ -41,21 +45,33 @@ def write_host_profiles(
     apply: bool,
     warnings: list[str],
 ) -> tuple[str, list[str]]:
-    """Persist host-local profiles (excluding implicit 'common')."""
+    """Persist host-local profiles (excluding implicit 'common').
+
+    Refuses to overwrite existing profiles if any requested name is unknown so a
+    typo like `wrok` never silently wipes the host's configured profile set.
+    """
+    existing = read_host_profiles(pi_agent_dir)
     normalized: list[str] = []
+    unknown: list[str] = []
     for raw in profiles:
         name = raw.strip().lower()
         if not name or name in ("common", "none", "off"):
             continue
         if valid_profiles and name not in valid_profiles:
-            warnings.append(f"profile: unknown profile {name!r} (available: {', '.join(sorted(valid_profiles))})")
+            unknown.append(name)
             continue
         if name not in normalized:
             normalized.append(name)
 
+    if unknown:
+        warnings.append(
+            f"profile: unknown profile(s) {', '.join(repr(u) for u in unknown)} "
+            f"(available: {', '.join(sorted(valid_profiles))}); existing profiles unchanged"
+        )
+        return ("skipped", existing)
+
     path = pi_agent_dir / HOST_LOCAL_FILENAME
-    existing = read_host_profiles(pi_agent_dir)
-    if path.is_file() and existing == normalized:
+    if existing == normalized:
         return ("unchanged", normalized)
 
     if apply:
@@ -74,6 +90,16 @@ def write_host_profiles(
             warnings.append(f"profile: {exc}")
             return ("skipped", existing)
     return ("changed", normalized)
+
+
+def _safe_external_subpath(ext_root: pathlib.Path, subpath: str) -> Optional[pathlib.Path]:
+    root_res = ext_root.resolve()
+    cand = (root_res / (subpath or ".")).resolve()
+    try:
+        cand.relative_to(root_res)
+    except ValueError:
+        return None
+    return cand
 
 
 def resolve_active_skill_paths(
@@ -95,12 +121,15 @@ def resolve_active_skill_paths(
             if candidate.is_dir():
                 paths.append(str(candidate))
         for ext in cfg.get("externalSkills") or []:
-            if not isinstance(ext, dict) or not isinstance(ext.get("name"), str):
+            if not isinstance(ext, dict):
                 continue
-            ext_root = pi_agent_dir / EXTERNAL_SKILLS_DIRNAME / ext["name"]
+            name = ext.get("name")
+            if not isinstance(name, str) or not name or not _SAFE_EXT_NAME_RE.match(name):
+                continue
+            ext_root = pi_agent_dir / EXTERNAL_SKILLS_DIRNAME / name
             subpath = ext.get("subpath") if isinstance(ext.get("subpath"), str) else "."
-            ext_skills = (ext_root / subpath).resolve()
-            if ext_skills.is_dir():
+            ext_skills = _safe_external_subpath(ext_root, subpath)
+            if ext_skills is not None and ext_skills.is_dir():
                 paths.append(str(ext_skills))
     return paths
 
@@ -162,17 +191,27 @@ def reconcile_external_profile_skills(
             ref = ext.get("ref")
             if not (isinstance(name, str) and isinstance(repo, str) and isinstance(ref, str)):
                 continue
+            if not _SAFE_EXT_NAME_RE.match(name):
+                warnings.append(f"external-skill: invalid name {name!r}; skipping")
+                continue
+            if not _SAFE_GITHUB_REPO_RE.match(repo) or not _SAFE_GIT_SHA_RE.match(ref):
+                warnings.append(f"external-skill ({name}): invalid repo or pinned commit SHA; skipping")
+                continue
             dest = pi_agent_dir / EXTERNAL_SKILLS_DIRNAME / name
             current_sha: Optional[str] = None
             if (dest / ".git").exists():
-                proc = subprocess.run(
-                    ["git", "-C", str(dest), "rev-parse", "HEAD"],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                if proc.returncode == 0:
-                    current_sha = proc.stdout.strip()
+                try:
+                    proc = subprocess.run(
+                        ["git", "-C", str(dest), "rev-parse", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if proc.returncode == 0:
+                        current_sha = proc.stdout.strip()
+                except (OSError, subprocess.SubprocessError) as exc:
+                    warnings.append(f"external-skill ({name}): git rev-parse failed: {exc}")
+                    continue
             if current_sha == ref:
                 continue
 
@@ -188,17 +227,25 @@ def reconcile_external_profile_skills(
             url = f"https://github.com/{repo}.git"
             try:
                 if not (dest / ".git").exists():
-                    subprocess.run(["git", "init", "-q", str(dest)], check=True, timeout=30)
-                    subprocess.run(["git", "-C", str(dest), "remote", "add", "origin", url], check=True, timeout=15)
+                    subprocess.run(["git", "init", "-q", str(dest)], check=True, timeout=15)
+                    subprocess.run(["git", "-C", str(dest), "remote", "add", "origin", url], check=True, timeout=10)
+                else:
+                    set_url = subprocess.run(
+                        ["git", "-C", str(dest), "remote", "set-url", "origin", url],
+                        capture_output=True,
+                        timeout=10,
+                    )
+                    if set_url.returncode != 0:
+                        subprocess.run(["git", "-C", str(dest), "remote", "add", "origin", url], check=True, timeout=10)
                 subprocess.run(
-                    ["git", "-C", str(dest), "fetch", "-q", "--depth", "1", "origin", ref],
+                    ["git", "-C", str(dest), "fetch", "-q", "--depth", "1", "--", "origin", ref],
                     check=True,
-                    timeout=90,
+                    timeout=60,
                 )
                 subprocess.run(
                     ["git", "-C", str(dest), "checkout", "-q", "--force", "FETCH_HEAD"],
                     check=True,
-                    timeout=30,
+                    timeout=15,
                 )
                 changed.append(label)
             except (OSError, subprocess.SubprocessError) as exc:

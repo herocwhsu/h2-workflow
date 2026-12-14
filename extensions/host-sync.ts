@@ -163,6 +163,14 @@ export function readHostProfiles(agentDir: string): string[] {
 	}
 }
 
+function isExistingDir(p: string): boolean {
+	try {
+		return fs.statSync(p).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
 export function resolveProfileSkillPaths(pkgRoot: string, agentDir: string): string[] {
 	const cfg = loadHostConfig(pkgRoot);
 	const profilesCfg = cfg.profiles;
@@ -174,14 +182,25 @@ export function resolveProfileSkillPaths(pkgRoot: string, agentDir: string): str
 		if (!spec || typeof spec !== "object") continue;
 		if (typeof spec.skillDir === "string" && spec.skillDir) {
 			const candidate = path.resolve(pkgRoot, spec.skillDir);
-			if (fs.existsSync(candidate)) paths.push(candidate);
+			if (isExistingDir(candidate)) paths.push(candidate);
 		}
 		if (Array.isArray(spec.externalSkills)) {
 			for (const ext of spec.externalSkills) {
-				if (!ext || typeof ext.name !== "string" || !ext.name) continue;
+				if (!ext || typeof ext.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(ext.name)) continue;
+				const extRoot = path.resolve(agentDir, EXTERNAL_SKILLS_DIRNAME, ext.name);
+				if (!isExistingDir(extRoot)) continue;
 				const sub = typeof ext.subpath === "string" && ext.subpath ? ext.subpath : ".";
-				const candidate = path.resolve(agentDir, EXTERNAL_SKILLS_DIRNAME, ext.name, sub);
-				if (fs.existsSync(candidate)) paths.push(candidate);
+				const candidate = path.resolve(extRoot, sub);
+				if (!isExistingDir(candidate)) continue;
+				try {
+					const realRoot = fs.realpathSync(extRoot);
+					const realCand = fs.realpathSync(candidate);
+					if (realCand === realRoot || realCand.startsWith(`${realRoot}${path.sep}`)) {
+						paths.push(realCand);
+					}
+				} catch {
+					// ignore unreadable or broken paths
+				}
 			}
 		}
 	}
