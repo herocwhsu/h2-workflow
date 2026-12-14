@@ -406,12 +406,16 @@ class TestSyncCliSessions(unittest.TestCase):
         self.assertEqual(t1["metadata"]["tool_calls"], 2)
         self.assertEqual(t1["metadata"]["tool_errors"], 1)
         self.assertEqual(t1["metadata"]["model"], "google/gemini-pro-orchestrator-neon")
+        # gen 0: (5000*2 + 30*10 + 12000*0.1) / 1e6 = 0.0115; gen 1: unknown -> 0
+        self.assertAlmostEqual(t1["metadata"]["cost_usd"], 0.0115)
         self.assertEqual(traces[1]["input"], "thanks")
 
         self.assertEqual(len(gens), 3)
         self.assertEqual(gens[0]["model"], "google/gemini-pro-orchestrator-neon")
         self.assertEqual(gens[0]["usage"]["input"], 5000)
         self.assertEqual(gens[0]["usage"]["output"], 30)
+        self.assertAlmostEqual(gens[0]["usage"]["totalCost"], 0.0115)
+        self.assertNotIn("totalCost", gens[1]["usage"])
         self.assertEqual(gens[0]["usageDetails"]["cache_read_input_tokens"], 12000)
         self.assertEqual(gens[0]["traceId"], t1["id"])
         self.assertEqual(gens[2]["traceId"], traces[1]["id"])
@@ -556,6 +560,23 @@ class TestSyncCliSessions(unittest.TestCase):
             self.mod.save_state(sp, {"b": [2]})
             self.assertEqual(json.loads(sp.read_text()), {"a": [1], "b": [2]})
             self.assertEqual([p.name for p in pathlib.Path(tmp).iterdir() if p.suffix == ".tmp"], [])
+
+    def test_estimate_cost_usd_supports_gemini_and_effort_suffixes(self):
+        est = self.mod.estimate_cost_usd
+        # gemini-4-hydrogen: 1.5 / 7.5 / 0.075
+        self.assertAlmostEqual(est("gemini-4-hydrogen", 1_000_000, 100_000, 200_000), 2.265)
+        # gemini-4-neon (and -h effort suffix / provider prefix): 2 / 10 / 0.1
+        self.assertAlmostEqual(est("gemini-4-neon-h", 100_000, 10_000, 50_000), 0.305)
+        self.assertAlmostEqual(est("google/gemini-4-carbon", 100_000, 10_000, 50_000), 0.305)
+        self.assertAlmostEqual(est("gemini-pro-orchestrator", 100_000, 10_000, 0), 0.3)
+        # gemini-3.x flash & 3.1-pro
+        self.assertAlmostEqual(est("gemini-3.7-flash", 1_000_000, 100_000, 0), 1.125)
+        self.assertAlmostEqual(est("gemini-3.5-flash", 1_000_000, 100_000, 0), 2.4)
+        self.assertAlmostEqual(est("gemini-3.1-pro", 1_000_000, 100_000, 0), 3.2)
+        # claude with effort suffix inside agy
+        self.assertAlmostEqual(est("claude-sonnet-5-5-medium", 100_000, 10_000, 0), 0.3)
+        # unknown stays 0
+        self.assertEqual(est("unknown", 10_000, 100, 0), 0.0)
 
     def test_state_skips_unchanged_files_and_chunks_batches(self):
         with tempfile.TemporaryDirectory() as tmp:

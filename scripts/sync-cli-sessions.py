@@ -95,6 +95,9 @@ def format_payload(value: Any, capture: str) -> Any:
     return clip_text(text)
 
 
+_EFFORT_SUFFIX_RE = re.compile(r"(?:-(?:l|m|h|xh|low|medium|high|xhigh)|:(?:low|medium|high|xhigh))$")
+
+
 def estimate_cost_usd(
     model: str,
     input_tokens: int,
@@ -103,6 +106,7 @@ def estimate_cost_usd(
     cache_write: int = 0,
 ) -> float:
     m = (model or "").lower()
+    base = _EFFORT_SUFFIX_RE.sub("", m.rsplit("/", 1)[-1])
     if "opus-5.5" in m or "opus-5-5" in m:
         rates = (4.0, 20.0, 0.2, 5.0)
     elif "opus" in m:
@@ -117,6 +121,16 @@ def estimate_cost_usd(
         rates = (0.8, 4.0, 0.08, 1.0)
     elif "gpt-5" in m or "gpt-6" in m:
         rates = (2.0, 10.0, 0.2, 0.0)
+    elif base == "gemini-4-hydrogen":
+        rates = (1.5, 7.5, 0.075, 0.0)
+    elif re.match(r"^gemini-4-(?:argon|carbon|neon)$|^gemini-pro-orchestrator(?:$|[-@])", base):
+        rates = (2.0, 10.0, 0.1, 0.0)
+    elif re.match(r"^gemini-3\.(?:8|7|6)-flash$", base):
+        rates = (0.75, 3.75, 0.075, 0.75)
+    elif base == "gemini-3.5-flash":
+        rates = (1.5, 9.0, 0.15, 1.5)
+    elif re.match(r"^gemini-3\.1-pro", base):
+        rates = (2.0, 12.0, 0.2, 2.0)
     else:
         return 0.0
     cost = (
@@ -1105,6 +1119,12 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
         tool_total = len(turn["tools"])
         tool_errors = sum(1 for t in turn["tools"] if t["is_error"])
 
+        gen_costs = [
+            estimate_cost_usd(g["model"], g["input"], g["output"], g["cache_read"], 0)
+            for g in turn["gens"]
+        ]
+        total_cost = round(sum(gen_costs), 8)
+
         tags = ["cli-sync", f"agent:{agent_tag}", f"project:{project}", f"provider:{provider}"]
         if parent_id:
             tags.append("agy:subagent")
@@ -1135,13 +1155,14 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
                     "output_tokens": sum(g["output"] for g in turn["gens"]),
                     "cache_read": sum(g["cache_read"] for g in turn["gens"]),
                     "cache_creation": 0,
+                    "cost_usd": total_cost,
                     "conversation_id": conv_id,
                     **({"parent_session_id": parent_id} if parent_id else {}),
                 },
             },
         })
 
-        for n, g in enumerate(turn["gens"], 1):
+        for n, (g, cost) in enumerate(zip(turn["gens"], gen_costs), 1):
             events.append({
                 "id": det_uuid(f"ev:agy:gen:{conv_id}:{g['idx']}"),
                 "type": "generation-create",
@@ -1159,6 +1180,7 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
                         "output": g["output"],
                         "total": g["input"] + g["output"],
                         "unit": "TOKENS",
+                        **({"totalCost": cost} if cost > 0 else {}),
                     },
                     "usageDetails": {
                         "input": g["input"],
