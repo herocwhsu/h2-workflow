@@ -62,13 +62,18 @@ SHORT = 80
 AUTH_DEMOTE = timedelta(days=7)
 SUB_COOLDOWN = timedelta(hours=5)
 REASON_MAX = 200
+MIN_TIMEOUT = 1200
 REVIEW_TIMEOUT = 1200
-DELEGATE_TIMEOUT = 110
+DELEGATE_TIMEOUT = 1200
 
 
 def default_timeout(purpose: str) -> int:
-    """agy reviews of real diffs took 590 to 1048 s (2026-10-18); delegated work stays short."""
+    """All outside-agent runs use at least 1200s to avoid premature timeouts."""
     return REVIEW_TIMEOUT if purpose in ("review", "investigate") else DELEGATE_TIMEOUT
+
+
+def resolve_timeout(timeout: int | None, purpose: str) -> int:
+    return max(MIN_TIMEOUT, timeout if timeout is not None else default_timeout(purpose))
 
 
 # A status number only counts right after a status word, and only for codes a client really sees; a bare
@@ -805,8 +810,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     if a.model is not None and not MODEL_RE.match(a.model):
         _say(f"--model {a.model!r}: use a name from `agy models` (a-z, 0-9, '.', '-')")
         return 2
-    if a.timeout is None:
-        a.timeout = default_timeout(a.purpose)
+    a.timeout = resolve_timeout(a.timeout, a.purpose)
     try:
         conf = read_conf()
     except ConfError as e:
@@ -1135,7 +1139,7 @@ def main(argv: list[str]) -> int:
         "--timeout",
         type=_positive_int,
         default=None,
-        help=f"seconds per agent (default {REVIEW_TIMEOUT} for review/investigate, {DELEGATE_TIMEOUT} for delegate)",
+        help=f"seconds per agent (default and minimum {MIN_TIMEOUT})",
     )
     r.add_argument("--cwd")
     r.add_argument("--allow-edits", action="store_true")

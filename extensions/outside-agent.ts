@@ -29,7 +29,16 @@ type Family = "claude" | "openai" | "gemini";
 
 const PURPOSES = ["delegate", "review", "investigate"] as const;
 const FAMILIES = ["claude", "openai", "gemini"] as const;
-const DEFAULT_TIMEOUT_S: Record<Purpose, number> = { delegate: 110, review: 1200, investigate: 1200 };
+const MIN_TIMEOUT_S = 1200;
+const DEFAULT_TIMEOUT_S: Record<Purpose, number> = {
+	delegate: MIN_TIMEOUT_S,
+	review: MIN_TIMEOUT_S,
+	investigate: MIN_TIMEOUT_S,
+};
+
+export function effectiveTimeout(purpose: Purpose, timeout?: number): number {
+	return Math.max(MIN_TIMEOUT_S, timeout ?? DEFAULT_TIMEOUT_S[purpose]);
+}
 const KILL_GRACE_MS = 15_000;
 const MAX_OUTPUT_BYTES = 50 * 1024;
 
@@ -64,7 +73,7 @@ interface RunArgs {
 
 export function buildArgv(a: RunArgs): string[] {
 	const argv = ["run", "--purpose", a.purpose, "--from", a.from, "--cwd", a.cwd];
-	if (a.timeout) argv.push("--timeout", String(a.timeout));
+	if (a.timeout !== undefined) argv.push("--timeout", String(effectiveTimeout(a.purpose, a.timeout)));
 	if (a.allowEdits) argv.push("--allow-edits");
 	if (a.model) argv.push("--model", a.model);
 	if (a.effort) argv.push("--effort", a.effort);
@@ -126,7 +135,7 @@ export default function (pi: ExtensionAPI) {
 		if (!fs.existsSync(scriptPath())) {
 			return { ok: false, text: `outside-agent script not found at ${scriptPath()} (install agent-skills-setup or set OUTSIDE_AGENT_SH)` };
 		}
-		const r = await runScript(buildArgv(a), a.timeout ?? DEFAULT_TIMEOUT_S[a.purpose], signal);
+		const r = await runScript(buildArgv(a), effectiveTimeout(a.purpose, a.timeout), signal);
 		if (r.code === 0) {
 			const t = truncateHead(r.stdout.trim(), { maxBytes: MAX_OUTPUT_BYTES });
 			return { ok: true, text: t.content + (t.truncated ? "\n[output truncated]" : "") };
@@ -156,7 +165,7 @@ export default function (pi: ExtensionAPI) {
 			model: Type.Optional(Type.String({ description: "agy model name; runs agy only" })),
 			effort: Type.Optional(StringEnum(["low", "medium", "high", "xhigh", "max"] as const, { description: "agy effort; needs model" })),
 			allowEdits: Type.Optional(Type.Boolean({ description: "Let a delegate edit files. Default false" })),
-			timeout: Type.Optional(Type.Number({ description: "Seconds per agent (default 110 delegate, 1200 otherwise)" })),
+			timeout: Type.Optional(Type.Number({ description: "Seconds per agent (default and minimum 1200)" })),
 			cwd: Type.Optional(Type.String({ description: "Working directory (default: session cwd)" })),
 			rubric: Type.Optional(Type.Boolean({ description: "Append evaluator rubric (review only)" })),
 		}),
