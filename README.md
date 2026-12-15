@@ -24,7 +24,7 @@ A portable **Pi package** (no Pi fork required) that brings a lean, model-agnost
   - `scout.md`, `planner.md`, `tdd-worker.md`, `reviewer-claude.md`, `reviewer-codex.md`
   - Override any role globally in `~/.pi/agent/agents/<name>.md` or per-repo in `.pi/agents/<name>.md`.
 - **Profile-Scoped Skills (`skills/`)** — load only what each host needs (stored per host in `~/.pi/agent/host-local.json`, never overwritten by `git pull`):
-  - `common` (always loaded): `polish-input`, `tmux-yank`
+  - `common` (always loaded): `agent-native`, `polish-input`, `tmux-yank`
   - `work` (opt-in via `/workflow-sync profile work` or `--profile work`): `jira`, `apidog`, `confluence-tree`, `cve-audit`, `sre-migration`
   - `private` (opt-in via `/workflow-sync profile private` or `--profile private`): `ups`, plus pinned external `obsidianmd/obsidian-skills`
   - Combine profiles (`--profile work,private`) or turn off extras (`/workflow-sync profile off`); Pi loads active profile skill directories dynamically via `resources_discover`.
