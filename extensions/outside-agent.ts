@@ -2,7 +2,7 @@
  * Outside Agent Extension for Pi
  *
  * Runs an outside agent (official `agy` CLI, claude, codex, kiro variants) through
- * agent-skills-setup's `~/.agent-skills-setup/outside-agent.sh run`, which owns agent
+ * pi-workflow's `scripts/outside-agent.sh run`, which owns agent
  * selection, model table, agy review allowlist, rate-limit state and attempt logging.
  *
  * No OAuth tokens are reused: each outside agent runs as its own official CLI.
@@ -17,7 +17,6 @@
 
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -45,12 +44,10 @@ const MAX_OUTPUT_BYTES = 50 * 1024;
 function scriptPath(): string {
 	const override = process.env.OUTSIDE_AGENT_SH?.trim();
 	if (override) return override;
-	const bundled = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "scripts", "outside-agent.sh");
-	if (fs.existsSync(bundled)) return bundled;
-	return path.join(os.homedir(), ".agent-skills-setup", "outside-agent.sh");
+	return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "scripts", "outside-agent.sh");
 }
 
-/** Map the current pi model to agent-skills-setup's `--from` family (so it picks a different agent). */
+/** Map the current pi model to outside-agent.sh's `--from` family (so it picks a different agent). */
 export function familyOf(provider?: string, id?: string): Family {
 	const s = `${provider ?? ""}/${id ?? ""}`.toLowerCase();
 	if (/claude|anthropic|opus|sonnet|haiku/.test(s)) return "claude";
@@ -133,7 +130,7 @@ export default function (pi: ExtensionAPI) {
 
 	const run = async (a: RunArgs, signal?: AbortSignal) => {
 		if (!fs.existsSync(scriptPath())) {
-			return { ok: false, text: `outside-agent script not found at ${scriptPath()} (install agent-skills-setup or set OUTSIDE_AGENT_SH)` };
+			return { ok: false, text: `outside-agent script not found at ${scriptPath()} (check pi-workflow/scripts/outside-agent.sh or set OUTSIDE_AGENT_SH)` };
 		}
 		const r = await runScript(buildArgv(a), effectiveTimeout(a.purpose, a.timeout), signal);
 		if (r.code === 0) {
@@ -154,7 +151,7 @@ export default function (pi: ExtensionAPI) {
 		name: "outside_agent",
 		label: "Outside Agent",
 		description: [
-			"Run an outside agent (official agy/Gemini CLI, claude, codex) via agent-skills-setup's outside-agent.sh.",
+			"Run an outside agent (official agy/Gemini CLI, claude, codex) via pi-workflow's outside-agent.sh.",
 			"Use for an independent cross-model review, investigation, or delegated task.",
 			"The script picks an agent from a different model family than yours; pass `model` (from `agy models`) to force agy.",
 			"On failure, report the error and do not work around it.",
@@ -191,7 +188,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("outside", {
-		description: "Outside agent (agy/claude/codex via agent-skills-setup): /outside status | /outside <delegate|review|investigate> <prompt>",
+		description: "Outside agent (agy/claude/codex via pi-workflow): /outside status | /outside <delegate|review|investigate> <prompt>",
 		handler: async (args, ctx) => {
 			const text = (args ?? "").trim();
 			if (!text || text === "status") {

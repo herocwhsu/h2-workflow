@@ -228,9 +228,11 @@ class TestSyncCliSessions(unittest.TestCase):
             self.assertEqual(sub_spans[0]["traceId"], trace["id"])
 
             # 1 of 2 tool calls succeeded -> tool_success_rate = 0.5
-            self.assertEqual(len(scores), 1)
-            self.assertEqual(scores[0]["body"]["name"], "tool_success_rate")
-            self.assertAlmostEqual(scores[0]["body"]["value"], 0.5)
+            score_map = {s["body"]["name"]: s["body"]["value"] for s in scores}
+            self.assertAlmostEqual(score_map["tool_success_rate"], 0.5)
+            self.assertEqual(score_map["turns_per_trace"], 2)
+            self.assertEqual(score_map["tool_calls_per_trace"], 2)
+            self.assertIn("cache_hit_rate", score_map)
 
     def test_codex_session_parses_turns_usage_tools_and_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -345,8 +347,11 @@ class TestSyncCliSessions(unittest.TestCase):
             self.assertEqual(spans[0]["body"]["name"], "tool:exec_command")
             self.assertEqual(spans[0]["body"]["level"], "DEFAULT")
 
-            self.assertEqual(len(scores), 1)
-            self.assertAlmostEqual(scores[0]["body"]["value"], 1.0)
+            score_map = {s["body"]["name"]: s["body"]["value"] for s in scores}
+            self.assertAlmostEqual(score_map["tool_success_rate"], 1.0)
+            self.assertEqual(score_map["turns_per_trace"], 1)
+            self.assertEqual(score_map["tool_calls_per_trace"], 1)
+            self.assertIn("cache_hit_rate", score_map)
 
     def test_agy_session_parses_turns_usage_model_tools_and_errors(self):
         base = 1796870560
@@ -426,8 +431,11 @@ class TestSyncCliSessions(unittest.TestCase):
         self.assertEqual(by_name["tool:read_file"]["level"], "ERROR")
         self.assertEqual(by_name["tool:read_file"]["output"], "file not found")
 
-        self.assertEqual(len(scores), 1)
-        self.assertAlmostEqual(scores[0]["value"], 0.5)
+        tool_scores = [s for s in scores if s["name"] == "tool_success_rate"]
+        self.assertEqual(len(tool_scores), 1)
+        self.assertAlmostEqual(tool_scores[0]["value"], 0.5)
+        score_names = {s["name"] for s in scores}
+        self.assertTrue({"turns_per_trace", "tool_calls_per_trace", "cache_hit_rate"}.issubset(score_names))
 
     def test_agy_subagent_uses_task_message_and_pi_provider_sessions_are_skipped(self):
         base = 1796870560
@@ -665,6 +673,79 @@ class TestSyncCliSessions(unittest.TestCase):
             self.assertEqual(len(gens), 1)
             self.assertEqual(gens[0]["body"]["model"], "anthropic/claude-sonnet-5.5")
             self.assertEqual(traces[0]["body"]["metadata"]["turns"], 1)
+
+    def test_claude_session_emits_cache_hit_turns_and_tool_call_scores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            sess_id = "sess-claude-scores"
+            main_jsonl = root / f"{sess_id}.jsonl"
+
+            write_jsonl(main_jsonl, [
+                {
+                    "type": "user",
+                    "uuid": "u-1",
+                    "sessionId": sess_id,
+                    "cwd": "/tmp/demo",
+                    "timestamp": "2026-12-15T00:00:00Z",
+                    "message": {"role": "user", "content": "run check"},
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "a-1",
+                    "sessionId": sess_id,
+                    "timestamp": "2026-12-15T00:00:01Z",
+                    "message": {
+                        "id": "msg_1",
+                        "model": "claude-sonnet-5.5",
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "tc_1", "name": "Bash", "input": {"command": "echo hi"}},
+                        ],
+                        "usage": {
+                            "input_tokens": 100,
+                            "output_tokens": 20,
+                            "cache_read_input_tokens": 300,
+                            "cache_creation_input_tokens": 100,
+                        },
+                    },
+                },
+                {
+                    "type": "user",
+                    "uuid": "u-tr-1",
+                    "sessionId": sess_id,
+                    "timestamp": "2026-12-15T00:00:02Z",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "tc_1", "content": "hi", "is_error": False}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "a-2",
+                    "sessionId": sess_id,
+                    "timestamp": "2026-12-15T00:00:03Z",
+                    "message": {
+                        "id": "msg_2",
+                        "model": "claude-sonnet-5.5",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "done"}],
+                        "usage": {
+                            "input_tokens": 100,
+                            "output_tokens": 10,
+                            "cache_read_input_tokens": 400,
+                            "cache_creation_input_tokens": 0,
+                        },
+                    },
+                },
+            ])
+
+            events = self.mod.parse_claude_session(main_jsonl, capture="sanitized")
+            scores = {e["body"]["name"]: e["body"]["value"] for e in events if e["type"] == "score-create"}
+            self.assertEqual(scores["turns_per_trace"], 2)
+            self.assertEqual(scores["tool_calls_per_trace"], 1)
+            self.assertEqual(scores["tool_success_rate"], 1.0)
+            # prompt tokens = (100+100) + (300+400) + (100+0) = 1000; cache_read = 700 -> 0.7
+            self.assertAlmostEqual(scores["cache_hit_rate"], 0.7)
 
 
 if __name__ == "__main__":

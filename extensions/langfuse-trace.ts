@@ -69,6 +69,8 @@ interface ActiveRun {
 	totalCacheWrite: number;
 	totalCost: number;
 	turns: number;
+	toolCalls: number;
+	toolErrors: number;
 	toolStarts: Map<string, { startedAt: string; toolName: string; args: unknown }>;
 }
 
@@ -369,6 +371,8 @@ export default function (pi: ExtensionAPI) {
 			totalCacheWrite: 0,
 			totalCost: 0,
 			turns: 0,
+			toolCalls: 0,
+			toolErrors: 0,
 			toolStarts: new Map(),
 		};
 
@@ -512,6 +516,8 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_execution_end", (event) => {
 		if (!activeRun) return;
+		activeRun.toolCalls += 1;
+		if (event.isError) activeRun.toolErrors += 1;
 		const now = new Date().toISOString();
 		const started = activeRun.toolStarts.get(event.toolCallId);
 		activeRun.toolStarts.delete(event.toolCallId);
@@ -610,6 +616,38 @@ export default function (pi: ExtensionAPI) {
 				},
 				now,
 			);
+
+			enqueue("score-create", { id: randomUUID(), traceId: run.traceId, name: "turns_per_trace", value: run.turns }, now);
+			enqueue("score-create", { id: randomUUID(), traceId: run.traceId, name: "tool_calls_per_trace", value: run.toolCalls }, now);
+			if (run.toolCalls > 0) {
+				const ok = run.toolCalls - run.toolErrors;
+				enqueue(
+					"score-create",
+					{
+						id: randomUUID(),
+						traceId: run.traceId,
+						name: "tool_success_rate",
+						value: Number((ok / run.toolCalls).toFixed(4)),
+						comment: `${ok}/${run.toolCalls} tool calls succeeded`,
+					},
+					now,
+				);
+			}
+			const promptTokens = run.totalInput + run.totalCacheRead + run.totalCacheWrite;
+			if (promptTokens > 0) {
+				const hitRate = Number(Math.min(1, Math.max(0, run.totalCacheRead / promptTokens)).toFixed(4));
+				enqueue(
+					"score-create",
+					{
+						id: randomUUID(),
+						traceId: run.traceId,
+						name: "cache_hit_rate",
+						value: hitRate,
+						comment: `${run.totalCacheRead}/${promptTokens} prompt tokens cached`,
+					},
+					now,
+				);
+			}
 		}
 
 		await flush();

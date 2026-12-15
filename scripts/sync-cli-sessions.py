@@ -242,6 +242,60 @@ def _merge_claude_assistant_rows(rows: list[dict]) -> list[dict]:
     return [merged[k] for k in order]
 
 
+def _build_trace_scores(
+    prefix: str,
+    key: str,
+    trace_id: str,
+    timestamp: str,
+    *,
+    turns: int,
+    tool_total: int,
+    total_in: int,
+    total_cache_r: int,
+    total_cache_w: int = 0,
+) -> list[dict]:
+    scores: list[dict] = [
+        {
+            "id": det_uuid(f"ev:{prefix}:score:turns:{key}"),
+            "type": "score-create",
+            "timestamp": timestamp,
+            "body": {
+                "id": det_uuid(f"{prefix}:score:turns:{key}"),
+                "traceId": trace_id,
+                "name": "turns_per_trace",
+                "value": int(turns),
+            },
+        },
+        {
+            "id": det_uuid(f"ev:{prefix}:score:tool_calls:{key}"),
+            "type": "score-create",
+            "timestamp": timestamp,
+            "body": {
+                "id": det_uuid(f"{prefix}:score:tool_calls:{key}"),
+                "traceId": trace_id,
+                "name": "tool_calls_per_trace",
+                "value": int(tool_total),
+            },
+        },
+    ]
+    prompt_tokens = total_in + total_cache_r + total_cache_w
+    if prompt_tokens > 0:
+        hit_rate = round(min(1.0, max(0.0, total_cache_r / prompt_tokens)), 4)
+        scores.append({
+            "id": det_uuid(f"ev:{prefix}:score:cache_hit:{key}"),
+            "type": "score-create",
+            "timestamp": timestamp,
+            "body": {
+                "id": det_uuid(f"{prefix}:score:cache_hit:{key}"),
+                "traceId": trace_id,
+                "name": "cache_hit_rate",
+                "value": hit_rate,
+                "comment": f"{total_cache_r}/{prompt_tokens} prompt tokens cached",
+            },
+        })
+    return scores
+
+
 def _read_jsonl_rows(path: pathlib.Path) -> list[dict]:
     rows = []
     with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -469,6 +523,19 @@ def parse_claude_session(main_jsonl: pathlib.Path, capture: str = "sanitized") -
                     "comment": f"{tool_ok}/{tool_total} tool calls succeeded",
                 },
             })
+        events.extend(
+            _build_trace_scores(
+                "claude",
+                f"{session_id}:{turn['prompt_uuid']}",
+                trace_id,
+                end_ts,
+                turns=len(gens),
+                tool_total=tool_total,
+                total_in=total_in,
+                total_cache_r=total_cache_r,
+                total_cache_w=total_cache_w,
+            )
+        )
 
     # Attach subagents from <session_id>/subagents/agent-*.jsonl
     sub_dir = main_jsonl.parent / session_id / "subagents"
@@ -864,6 +931,19 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
                     "comment": f"{tool_ok}/{tool_total} tool calls succeeded",
                 },
             })
+        events.extend(
+            _build_trace_scores(
+                "codex",
+                f"{session_id}:{tid}",
+                trace_id,
+                t["end_ts"],
+                turns=max(1, len(t["usage_records"])),
+                tool_total=tool_total,
+                total_in=total_in,
+                total_cache_r=total_cr,
+                total_cache_w=total_cw,
+            )
+        )
 
     return events
 
@@ -1183,6 +1263,19 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
                     "comment": f"{ok}/{tool_total} tool calls succeeded",
                 },
             })
+        events.extend(
+            _build_trace_scores(
+                "agy",
+                key,
+                trace_id,
+                turn["end_ts"],
+                turns=len(turn["gens"]),
+                tool_total=tool_total,
+                total_in=sum(g["input"] for g in turn["gens"]),
+                total_cache_r=sum(g["cache_read"] for g in turn["gens"]),
+                total_cache_w=0,
+            )
+        )
 
     return events
 
