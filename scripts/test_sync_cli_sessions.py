@@ -592,6 +592,80 @@ class TestSyncCliSessions(unittest.TestCase):
             chunks = list(self.mod.chunked(list(range(125)), 50))
             self.assertEqual([len(c) for c in chunks], [50, 50, 25])
 
+    def test_claude_session_skips_synthetic_assistant_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            sess_id = "sess-claude-synth"
+            main_jsonl = root / f"{sess_id}.jsonl"
+
+            write_jsonl(main_jsonl, [
+                # Turn 1: only a <synthetic> assistant row -> should produce no trace/generation
+                {
+                    "type": "user",
+                    "uuid": "u-synth-only",
+                    "sessionId": sess_id,
+                    "cwd": "/tmp/demo",
+                    "timestamp": "2026-12-15T00:00:00Z",
+                    "message": {"role": "user", "content": "interrupt me"},
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "a-synth-1",
+                    "sessionId": sess_id,
+                    "timestamp": "2026-12-15T00:00:01Z",
+                    "message": {
+                        "id": "msg_synth_1",
+                        "model": "<synthetic>",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "No response requested."}],
+                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                    },
+                },
+                # Turn 2: real assistant row + trailing <synthetic> stub -> only real generation emitted
+                {
+                    "type": "user",
+                    "uuid": "u-mixed",
+                    "sessionId": sess_id,
+                    "cwd": "/tmp/demo",
+                    "timestamp": "2026-12-15T00:01:00Z",
+                    "message": {"role": "user", "content": "hello"},
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "a-real-1",
+                    "sessionId": sess_id,
+                    "timestamp": "2026-12-15T00:01:02Z",
+                    "message": {
+                        "id": "msg_real_1",
+                        "model": "claude-sonnet-5.5",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "hi there"}],
+                        "usage": {"input_tokens": 100, "output_tokens": 20},
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "a-synth-2",
+                    "sessionId": sess_id,
+                    "timestamp": "2026-12-15T00:01:03Z",
+                    "message": {
+                        "id": "msg_synth_2",
+                        "model": "<synthetic>",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Interrupted."}],
+                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                    },
+                },
+            ])
+
+            events = self.mod.parse_claude_session(main_jsonl, capture="sanitized")
+            traces = [e for e in events if e["type"] == "trace-create"]
+            gens = [e for e in events if e["type"] == "generation-create"]
+            self.assertEqual(len(traces), 1)
+            self.assertEqual(len(gens), 1)
+            self.assertEqual(gens[0]["body"]["model"], "anthropic/claude-sonnet-5.5")
+            self.assertEqual(traces[0]["body"]["metadata"]["turns"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

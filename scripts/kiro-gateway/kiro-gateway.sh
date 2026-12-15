@@ -410,8 +410,8 @@ render_env_file() {
       if [[ -n "$lf_host" && -n "$lf_pk" && -n "$lf_sk" ]]; then
         lf_host="${lf_host/localhost/host.docker.internal}"
         lf_host="${lf_host/127.0.0.1/host.docker.internal}"
-        printf 'LANGFUSE_HOST=%s\nLANGFUSE_PUBLIC_KEY=%s\nLANGFUSE_SECRET_KEY=%s\nLANGFUSE_SKIP_CLIENTS=pi\n' \
-          "$lf_host" "$lf_pk" "$lf_sk" >> "$envf"
+        printf 'LANGFUSE_HOST=%s\nLANGFUSE_PUBLIC_KEY=%s\nLANGFUSE_SECRET_KEY=%s\nLANGFUSE_SKIP_CLIENTS=%s\n' \
+          "$lf_host" "$lf_pk" "$lf_sk" "${LANGFUSE_SKIP_CLIENTS:-pi,claude-cli,codex}" >> "$envf"
       fi
     fi )
   chmod 600 "$envf"

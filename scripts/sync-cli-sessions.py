@@ -183,6 +183,8 @@ def _merge_claude_assistant_rows(rows: list[dict]) -> list[dict]:
         msg = row.get("message")
         if not isinstance(msg, dict):
             continue
+        if str(msg.get("model") or "").strip().lower() == "<synthetic>":
+            continue
         msg_id = str(msg.get("id") or row.get("uuid") or f"row-{idx}")
         ts = row.get("timestamp") or _iso_now()
         entry = merged.get(msg_id)
