@@ -403,15 +403,20 @@ render_env_file() {
     printf 'PROXY_API_KEY=%s\nKIRO_CLI_DB_FILE=%s\nFIRST_TOKEN_TIMEOUT=240\nSTREAMING_READ_TIMEOUT=600\nSQLITE_READONLY=true\nFAKE_REASONING=false\nWEB_SEARCH_ENABLED=false\nDEFAULT_MAX_INPUT_TOKENS=1000000\n' "$key" "$db" > "$envf"
     local lf_env="${LANGFUSE_ENV_FILE:-$HOME/.pi/agent/langfuse.env}"
     if [[ -f "$lf_env" ]]; then
-      local lf_host lf_pk lf_sk
+      local lf_host lf_pk lf_sk lf_cf_id lf_cf_secret
       lf_host=$(awk -F= '/^LANGFUSE_HOST=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
       lf_pk=$(awk -F= '/^LANGFUSE_PUBLIC_KEY=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
       lf_sk=$(awk -F= '/^LANGFUSE_SECRET_KEY=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
+      lf_cf_id=$(awk -F= '/^CF_ACCESS_CLIENT_ID=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
+      lf_cf_secret=$(awk -F= '/^CF_ACCESS_CLIENT_SECRET=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
       if [[ -n "$lf_host" && -n "$lf_pk" && -n "$lf_sk" ]]; then
         lf_host="${lf_host/localhost/host.docker.internal}"
         lf_host="${lf_host/127.0.0.1/host.docker.internal}"
         printf 'LANGFUSE_HOST=%s\nLANGFUSE_PUBLIC_KEY=%s\nLANGFUSE_SECRET_KEY=%s\nLANGFUSE_SKIP_CLIENTS=%s\n' \
           "$lf_host" "$lf_pk" "$lf_sk" "${LANGFUSE_SKIP_CLIENTS:-pi,claude-cli,codex}" >> "$envf"
+        if [[ -n "$lf_cf_id" && -n "$lf_cf_secret" ]]; then
+          printf 'CF_ACCESS_CLIENT_ID=%s\nCF_ACCESS_CLIENT_SECRET=%s\n' "$lf_cf_id" "$lf_cf_secret" >> "$envf"
+        fi
       fi
     fi )
   chmod 600 "$envf"

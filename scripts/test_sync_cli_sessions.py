@@ -796,6 +796,36 @@ class TestSyncCliSessions(unittest.TestCase):
             scores = {e["body"]["name"]: e["body"]["value"] for e in events if e["type"] == "score-create"}
             self.assertAlmostEqual(scores["cache_hit_rate"], 0.8)
 
+    def test_cf_access_headers_and_per_host_state_path(self):
+        cfg_local = {
+            "host": "http://localhost:3000",
+            "public_key": "pk-lf-1",
+            "secret_key": "sk-lf-1",
+            "cf_client_id": "",
+            "cf_client_secret": "",
+        }
+        h_local = self.mod.build_http_headers(cfg_local)
+        self.assertNotIn("CF-Access-Client-Id", h_local)
+        self.assertEqual(
+            self.mod.state_path_for_host(pathlib.Path("/tmp/agent"), "http://localhost:3000"),
+            pathlib.Path("/tmp/agent/cli-sync-state.json"),
+        )
+
+        cfg_remote = {
+            "host": "https://langfuse.example.com",
+            "public_key": "pk-lf-2",
+            "secret_key": "sk-lf-2",
+            "cf_client_id": "cf-id-123",
+            "cf_client_secret": "cf-sec-456",
+        }
+        h_remote = self.mod.build_http_headers(cfg_remote)
+        self.assertEqual(h_remote["CF-Access-Client-Id"], "cf-id-123")
+        self.assertEqual(h_remote["CF-Access-Client-Secret"], "cf-sec-456")
+        self.assertEqual(
+            self.mod.state_path_for_host(pathlib.Path("/tmp/agent"), "https://langfuse.example.com/"),
+            pathlib.Path("/tmp/agent/cli-sync-state.langfuse.example.com.json"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

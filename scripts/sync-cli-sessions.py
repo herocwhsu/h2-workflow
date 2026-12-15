@@ -1301,10 +1301,36 @@ def load_langfuse_config() -> dict[str, str]:
     ).strip().rstrip("/")
     pk = (os.getenv("LANGFUSE_PUBLIC_KEY") or file_vars.get("LANGFUSE_PUBLIC_KEY") or "").strip()
     sk = (os.getenv("LANGFUSE_SECRET_KEY") or file_vars.get("LANGFUSE_SECRET_KEY") or "").strip()
+    cf_id = (os.getenv("CF_ACCESS_CLIENT_ID") or file_vars.get("CF_ACCESS_CLIENT_ID") or "").strip()
+    cf_secret = (os.getenv("CF_ACCESS_CLIENT_SECRET") or file_vars.get("CF_ACCESS_CLIENT_SECRET") or "").strip()
     capture = (os.getenv("LANGFUSE_CAPTURE") or file_vars.get("LANGFUSE_CAPTURE") or "sanitized").strip().lower()
     if capture not in ("metadata", "sanitized", "full"):
         capture = "sanitized"
-    return {"host": host, "public_key": pk, "secret_key": sk, "capture": capture}
+    return {
+        "host": host,
+        "public_key": pk,
+        "secret_key": sk,
+        "cf_client_id": cf_id,
+        "cf_client_secret": cf_secret,
+        "capture": capture,
+    }
+
+
+def build_http_headers(cfg: dict[str, str]) -> dict[str, str]:
+    auth = base64.b64encode(f"{cfg['public_key']}:{cfg['secret_key']}".encode("utf-8")).decode("ascii")
+    headers = {"Content-Type": "application/json", "Authorization": f"Basic {auth}"}
+    if cfg.get("cf_client_id") and cfg.get("cf_client_secret"):
+        headers["CF-Access-Client-Id"] = cfg["cf_client_id"]
+        headers["CF-Access-Client-Secret"] = cfg["cf_client_secret"]
+    return headers
+
+
+def state_path_for_host(agent_dir: pathlib.Path, host: str) -> pathlib.Path:
+    norm = host.strip().rstrip("/").lower()
+    if norm in ("http://localhost:3000", "http://127.0.0.1:3000"):
+        return agent_dir / "cli-sync-state.json"
+    slug = re.sub(r"[^a-z0-9.-]+", "-", norm.split("://", 1)[-1]).strip("-")[:48] or "remote"
+    return agent_dir / f"cli-sync-state.{slug}.json"
 
 
 def chunked(items: list[Any], size: int) -> Iterable[list[Any]]:
@@ -1362,7 +1388,7 @@ def save_state(state_path: pathlib.Path, updates: dict[str, Any]) -> None:
 def post_events(events: list[dict], cfg: dict[str, str]) -> tuple[int, int]:
     if not events:
         return 0, 0
-    auth = base64.b64encode(f"{cfg['public_key']}:{cfg['secret_key']}".encode("utf-8")).decode("ascii")
+    headers = build_http_headers(cfg)
     sent = 0
     failed = 0
     for batch in chunked(events, BATCH_SIZE):
@@ -1370,7 +1396,7 @@ def post_events(events: list[dict], cfg: dict[str, str]) -> tuple[int, int]:
         req = urllib.request.Request(
             f"{cfg['host']}/api/public/ingestion",
             data=body,
-            headers={"Content-Type": "application/json", "Authorization": f"Basic {auth}"},
+            headers=headers,
             method="POST",
         )
         try:
@@ -1478,7 +1504,8 @@ def main() -> int:
             print("Langfuse credentials not configured (~/.pi/agent/langfuse.env).", file=sys.stderr)
         return 0
 
-    state_path = pathlib.Path(os.getenv("PI_CODING_AGENT_DIR", str(pathlib.Path.home() / ".pi" / "agent"))) / "cli-sync-state.json"
+    agent_dir = pathlib.Path(os.getenv("PI_CODING_AGENT_DIR", str(pathlib.Path.home() / ".pi" / "agent")))
+    state_path = state_path_for_host(agent_dir, cfg["host"])
     state: dict[str, Any] = {}
     if state_path.is_file():
         try:

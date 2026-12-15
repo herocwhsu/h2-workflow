@@ -36,6 +36,8 @@ interface LangfuseConfig {
 	host: string;
 	publicKey: string;
 	secretKey: string;
+	cfClientId?: string;
+	cfClientSecret?: string;
 	capture: CaptureMode;
 	source: "env" | "file" | "none";
 }
@@ -174,6 +176,8 @@ function loadConfig(): LangfuseConfig {
 	);
 	const publicKey = hasEnvCreds ? envPk! : (fileVars.LANGFUSE_PUBLIC_KEY || "");
 	const secretKey = hasEnvCreds ? envSk! : (fileVars.LANGFUSE_SECRET_KEY || "");
+	const cfClientId = (process.env.CF_ACCESS_CLIENT_ID?.trim() || fileVars.CF_ACCESS_CLIENT_ID || "").trim();
+	const cfClientSecret = (process.env.CF_ACCESS_CLIENT_SECRET?.trim() || fileVars.CF_ACCESS_CLIENT_SECRET || "").trim();
 	const capture = parseCaptureMode(process.env.LANGFUSE_CAPTURE || fileVars.LANGFUSE_CAPTURE);
 
 	const validKeys = publicKey.startsWith("pk-lf-") && secretKey.startsWith("sk-lf-");
@@ -181,6 +185,7 @@ function loadConfig(): LangfuseConfig {
 		host,
 		publicKey: validKeys ? publicKey : "",
 		secretKey: validKeys ? secretKey : "",
+		...(cfClientId && cfClientSecret ? { cfClientId, cfClientSecret } : {}),
 		capture,
 		source: validKeys ? (hasEnvCreds ? "env" : "file") : "none",
 	};
@@ -254,6 +259,14 @@ export default function (pi: ExtensionAPI) {
 	const authHeader = (): string =>
 		`Basic ${Buffer.from(`${config.publicKey}:${config.secretKey}`).toString("base64")}`;
 
+	const cfHeaders = (): Record<string, string> =>
+		config.cfClientId && config.cfClientSecret
+			? {
+					"CF-Access-Client-Id": config.cfClientId,
+					"CF-Access-Client-Secret": config.cfClientSecret,
+				}
+			: {};
+
 	const enqueue = (type: string, body: Record<string, unknown>, timestamp = new Date().toISOString()) => {
 		if (!isReady()) return;
 		queue.push({
@@ -275,6 +288,7 @@ export default function (pi: ExtensionAPI) {
 				headers: {
 					"Content-Type": "application/json",
 					Authorization: authHeader(),
+					...cfHeaders(),
 				},
 				body: JSON.stringify({ batch }),
 				signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
@@ -675,10 +689,36 @@ export default function (pi: ExtensionAPI) {
 				case "reload":
 					config = loadConfig();
 					ctx.ui.notify(
-						`Langfuse reloaded: host=${config.host} | auth=${config.source} | capture=${currentCapture()}`,
+						`Langfuse reloaded: host=${config.host} | auth=${config.source} | cf=${config.cfClientId ? "on" : "off"} | capture=${currentCapture()}`,
 						config.source === "none" ? "warning" : "info",
 					);
 					return;
+				case "switch": {
+					const profile = rest[0]?.trim();
+					if (!profile || !/^[a-z0-9._-]+$/i.test(profile)) {
+						ctx.ui.notify("Usage: /langfuse switch <profile> (e.g. local | remote)", "warning");
+						return;
+					}
+					const agentDir = getAgentDir();
+					const src = path.join(agentDir, `langfuse.${profile}.env`);
+					const dst = path.join(agentDir, "langfuse.env");
+					if (!fs.existsSync(src)) {
+						ctx.ui.notify(`Profile not found: ${src}`, "error");
+						return;
+					}
+					try {
+						fs.copyFileSync(src, dst);
+						fs.chmodSync(dst, 0o600);
+						config = loadConfig();
+						ctx.ui.notify(
+							`Langfuse switched to '${profile}': host=${config.host} | cf=${config.cfClientId ? "on" : "off"}`,
+							"info",
+						);
+					} catch (err) {
+						ctx.ui.notify(`Switch failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+					}
+					return;
+				}
 				case "capture": {
 					const mode = rest[0]?.toLowerCase();
 					if (mode === "metadata" || mode === "sanitized" || mode === "full") {
@@ -693,6 +733,7 @@ export default function (pi: ExtensionAPI) {
 					config = loadConfig();
 					try {
 						const healthRes = await fetch(`${config.host}/api/public/health`, {
+							headers: { ...cfHeaders() },
 							signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
 						});
 						const healthText = await healthRes.text();
@@ -704,7 +745,7 @@ export default function (pi: ExtensionAPI) {
 							return;
 						}
 						const projRes = await fetch(`${config.host}/api/public/projects`, {
-							headers: { Authorization: authHeader() },
+							headers: { Authorization: authHeader(), ...cfHeaders() },
 							signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
 						});
 						ctx.ui.notify(
