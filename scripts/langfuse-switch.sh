@@ -28,10 +28,11 @@ validate_name() {
 
 cmd_status() {
   if [[ -f "$ACTIVE" ]]; then
-    local host cf_id
+    local host cf_id mode
     host="$(read_val "$ACTIVE" LANGFUSE_HOST || true)"
     cf_id="$(read_val "$ACTIVE" CF_ACCESS_CLIENT_ID || true)"
-    echo "Active:   ${host:-<unset>} (cf-access=$([[ -n "$cf_id" ]] && echo on || echo off))"
+    mode="$(read_val "$ACTIVE" LANGFUSE_API_MODE || true)"
+    echo "Active:   ${host:-<unset>} (mode=${mode:-ingestion}, cf-access=$([[ -n "$cf_id" ]] && echo on || echo off))"
   else
     echo "Active:   <not configured> ($ACTIVE missing)"
   fi

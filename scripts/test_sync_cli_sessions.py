@@ -826,6 +826,41 @@ class TestSyncCliSessions(unittest.TestCase):
             pathlib.Path("/tmp/agent/cli-sync-state.langfuse.example.com.json"),
         )
 
+    def test_events_to_otlp_payload_maps_trace_generation_and_ids(self):
+        tid = "12345678-1234-5678-1234-567812345678"
+        events = [
+            {
+                "id": "ev-1",
+                "type": "trace-create",
+                "timestamp": "2026-12-15T12:00:00Z",
+                "body": {"id": tid, "timestamp": "2026-12-15T12:00:00Z", "name": "claude-kiro:demo", "tags": ["cli-sync"]},
+            },
+            {
+                "id": "ev-2",
+                "type": "generation-create",
+                "timestamp": "2026-12-15T12:00:05Z",
+                "body": {
+                    "id": "abcdef01-2345-6789-abcd-ef0123456789",
+                    "traceId": tid,
+                    "name": "turn-1",
+                    "model": "kiro-claude/claude-sonnet-5.5",
+                    "startTime": "2026-12-15T12:00:01Z",
+                    "endTime": "2026-12-15T12:00:05Z",
+                    "usage": {"input": 100, "output": 20, "totalCost": 0.0004},
+                    "usageDetails": {"input": 100, "output": 20, "cache_read_input_tokens": 0},
+                },
+            },
+        ]
+        otlp = self.mod.events_to_otlp_payload(events)
+        spans = otlp["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        self.assertEqual(len(spans), 2)
+        self.assertEqual(spans[0]["traceId"], "12345678123456781234567812345678")
+        self.assertEqual(len(spans[0]["spanId"]), 16)
+        self.assertEqual(spans[1]["parentSpanId"], spans[0]["spanId"])
+        gen_attrs = {a["key"]: a["value"] for a in spans[1]["attributes"]}
+        self.assertEqual(gen_attrs["langfuse.observation.type"]["stringValue"], "generation")
+        self.assertEqual(gen_attrs["langfuse.observation.model.name"]["stringValue"], "kiro-claude/claude-sonnet-5.5")
+
 
 if __name__ == "__main__":
     unittest.main()

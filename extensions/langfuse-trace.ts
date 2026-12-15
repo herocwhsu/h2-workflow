@@ -31,6 +31,7 @@ import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil
 import { type GateResultEvent, WORKFLOW_EVENTS, type WorkContextEvent } from "./workflow-events.ts";
 
 type CaptureMode = "metadata" | "sanitized" | "full";
+type ApiMode = "ingestion" | "otel";
 
 interface LangfuseConfig {
 	host: string;
@@ -38,6 +39,7 @@ interface LangfuseConfig {
 	secretKey: string;
 	cfClientId?: string;
 	cfClientSecret?: string;
+	apiMode: ApiMode;
 	capture: CaptureMode;
 	source: "env" | "file" | "none";
 }
@@ -78,6 +80,7 @@ interface ActiveRun {
 
 const MAX_CHARS = 8000;
 const FLUSH_TIMEOUT_MS = 5000;
+const MAX_SPOOL_LINES = 500;
 
 const SECRET_PATTERNS: readonly RegExp[] = [
 	/\b(?:sk|pk)-lf-[A-Za-z0-9_-]{8,}\b/g,
@@ -161,6 +164,222 @@ function parseCaptureMode(raw: string | undefined): CaptureMode {
 	return "sanitized";
 }
 
+function parseApiMode(raw: string | undefined): ApiMode {
+	const v = raw?.trim().toLowerCase();
+	if (v === "otel" || v === "v4") return "otel";
+	return "ingestion";
+}
+
+function toHexId(raw: unknown, len: number): string {
+	const clean = String(raw ?? "")
+		.toLowerCase()
+		.replace(/[^0-9a-f]/g, "");
+	if (clean.length >= len) return clean.slice(0, len);
+	return (clean + randomUUID().replace(/-/g, "")).slice(0, len);
+}
+
+function isoToUnixNano(iso: unknown): string {
+	const ms = typeof iso === "string" ? Date.parse(iso) : NaN;
+	const safeMs = Number.isFinite(ms) ? ms : Date.now();
+	return String(BigInt(Math.trunc(safeMs)) * 1_000_000n);
+}
+
+function otlpAttr(key: string, value: unknown): Record<string, unknown> | null {
+	if (value === undefined || value === null) return null;
+	if (typeof value === "boolean") return { key, value: { boolValue: value } };
+	if (typeof value === "number" && Number.isFinite(value)) {
+		return Number.isInteger(value)
+			? { key, value: { intValue: String(value) } }
+			: { key, value: { doubleValue: value } };
+	}
+	if (Array.isArray(value)) {
+		return {
+			key,
+			value: {
+				arrayValue: {
+					values: value.map((v) => ({ stringValue: String(v) })),
+				},
+			},
+		};
+	}
+	const s = typeof value === "string" ? value : JSON.stringify(value);
+	return { key, value: { stringValue: s } };
+}
+
+function buildOtlpPayload(events: IngestionEvent[]): Record<string, unknown> | null {
+	const traceMeta = new Map<string, Record<string, unknown>>();
+	for (const ev of events) {
+		if (ev.type === "trace-create") {
+			const tid = String(ev.body.id ?? "");
+			if (tid) traceMeta.set(tid, { ...(traceMeta.get(tid) ?? {}), ...ev.body });
+		}
+	}
+
+	const spans: Record<string, unknown>[] = [];
+	const spanEvents = events.filter(
+		(e) => e.type === "generation-create" || e.type === "span-create" || e.type === "span-update",
+	);
+
+	// Emit root trace span for each trace-create so trace-level input/output/tags/session always land in v4.
+	for (const [rawTid, body] of traceMeta.entries()) {
+		const traceId = toHexId(rawTid, 32);
+		const rootSpanId = toHexId(rawTid, 16);
+		const attrs: Record<string, unknown>[] = [];
+		const push = (k: string, v: unknown) => {
+			const a = otlpAttr(k, v);
+			if (a) attrs.push(a);
+		};
+		push("langfuse.observation.type", "span");
+		if (body.name) push("langfuse.trace.name", body.name);
+		if (body.sessionId) push("langfuse.session.id", body.sessionId);
+		if (Array.isArray(body.tags) && body.tags.length > 0) push("langfuse.trace.tags", body.tags);
+		if (body.input !== undefined) push("langfuse.trace.input", body.input);
+		if (body.output !== undefined) push("langfuse.trace.output", body.output);
+		if (body.metadata && typeof body.metadata === "object") {
+			for (const [mk, mv] of Object.entries(body.metadata as Record<string, unknown>)) {
+				push(`langfuse.trace.metadata.${mk}`, mv);
+			}
+		}
+		const tsNano = isoToUnixNano(body.timestamp);
+		spans.push({
+			traceId,
+			spanId: rootSpanId,
+			name: String(body.name ?? "pi:trace"),
+			kind: 1,
+			startTimeUnixNano: tsNano,
+			endTimeUnixNano: tsNano,
+			attributes: attrs,
+		});
+	}
+
+	for (const ev of spanEvents) {
+		const b = ev.body;
+		const rawTid = String(b.traceId ?? "");
+		if (!rawTid) continue;
+		const traceId = toHexId(rawTid, 32);
+		const spanId = toHexId(b.id ?? ev.id, 16);
+		const parentSpanId = b.parentObservationId
+			? toHexId(b.parentObservationId, 16)
+			: traceMeta.has(rawTid)
+				? toHexId(rawTid, 16)
+				: undefined;
+		const isGen = ev.type === "generation-create";
+		const attrs: Record<string, unknown>[] = [];
+		const push = (k: string, v: unknown) => {
+			const a = otlpAttr(k, v);
+			if (a) attrs.push(a);
+		};
+		push("langfuse.observation.type", isGen ? "generation" : "span");
+		if (b.model) push("langfuse.observation.model.name", b.model);
+		if (b.level) push("langfuse.observation.level", b.level);
+		if (b.input !== undefined) push("langfuse.observation.input", b.input);
+		if (b.output !== undefined) push("langfuse.observation.output", b.output);
+		if (b.usageDetails && typeof b.usageDetails === "object") {
+			push("langfuse.observation.usage_details", JSON.stringify(b.usageDetails));
+		} else if (b.usage && typeof b.usage === "object") {
+			const u = b.usage as Record<string, unknown>;
+			const details: Record<string, number> = {};
+			if (typeof u.input === "number") details.input = u.input;
+			if (typeof u.output === "number") details.output = u.output;
+			if (Object.keys(details).length > 0) push("langfuse.observation.usage_details", JSON.stringify(details));
+		}
+		if (b.usage && typeof (b.usage as Record<string, unknown>).totalCost === "number") {
+			push(
+				"langfuse.observation.cost_details",
+				JSON.stringify({ total: (b.usage as Record<string, unknown>).totalCost }),
+			);
+		}
+		if (b.metadata && typeof b.metadata === "object") {
+			for (const [mk, mv] of Object.entries(b.metadata as Record<string, unknown>)) {
+				push(`langfuse.observation.metadata.${mk}`, mv);
+			}
+		}
+		const startNano = isoToUnixNano(b.startTime ?? ev.timestamp);
+		const endNano = isoToUnixNano(b.endTime ?? b.startTime ?? ev.timestamp);
+		spans.push({
+			traceId,
+			spanId,
+			...(parentSpanId && parentSpanId !== spanId ? { parentSpanId } : {}),
+			name: String(b.name ?? ev.type),
+			kind: 1,
+			startTimeUnixNano: startNano,
+			endTimeUnixNano: endNano,
+			attributes: attrs,
+		});
+	}
+
+	if (spans.length === 0) return null;
+	return {
+		resourceSpans: [
+			{
+				resource: { attributes: [{ key: "service.name", value: { stringValue: "pi-workflow" } }] },
+				scopeSpans: [{ scope: { name: "pi-workflow/langfuse-trace" }, spans }],
+			},
+		],
+	};
+}
+
+function spoolPathForHost(host: string): string {
+	const slug = host
+		.toLowerCase()
+		.replace(/^https?:\/\//, "")
+		.replace(/[^a-z0-9.-]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 48) || "default";
+	return path.join(getAgentDir(), `langfuse-spool.${slug}.jsonl`);
+}
+
+function appendSpool(host: string, batch: IngestionEvent[]): void {
+	if (batch.length === 0) return;
+	const p = spoolPathForHost(host);
+	try {
+		const existing = fs.existsSync(p)
+			? fs
+					.readFileSync(p, "utf-8")
+					.split(/\r?\n/)
+					.filter((l) => l.trim().length > 0)
+			: [];
+		existing.push(JSON.stringify(batch));
+		const trimmed = existing.slice(-MAX_SPOOL_LINES);
+		fs.writeFileSync(p, `${trimmed.join("\n")}\n`, { mode: 0o600 });
+		fs.chmodSync(p, 0o600);
+	} catch {
+		// Fail open
+	}
+}
+
+function readSpool(host: string): IngestionEvent[][] {
+	const p = spoolPathForHost(host);
+	if (!fs.existsSync(p)) return [];
+	try {
+		const out: IngestionEvent[][] = [];
+		for (const line of fs.readFileSync(p, "utf-8").split(/\r?\n/)) {
+			const s = line.trim();
+			if (!s) continue;
+			const parsed = JSON.parse(s);
+			if (Array.isArray(parsed) && parsed.length > 0) out.push(parsed as IngestionEvent[]);
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+function writeSpool(host: string, batches: IngestionEvent[][]): void {
+	const p = spoolPathForHost(host);
+	try {
+		if (batches.length === 0) {
+			if (fs.existsSync(p)) fs.unlinkSync(p);
+			return;
+		}
+		const trimmed = batches.slice(-MAX_SPOOL_LINES);
+		fs.writeFileSync(p, `${trimmed.map((b) => JSON.stringify(b)).join("\n")}\n`, { mode: 0o600 });
+		fs.chmodSync(p, 0o600);
+	} catch {
+		// Fail open
+	}
+}
+
 function loadConfig(): LangfuseConfig {
 	const envFile = path.join(getAgentDir(), "langfuse.env");
 	const fileVars = parseEnvFile(envFile);
@@ -178,6 +397,7 @@ function loadConfig(): LangfuseConfig {
 	const secretKey = hasEnvCreds ? envSk! : (fileVars.LANGFUSE_SECRET_KEY || "");
 	const cfClientId = (process.env.CF_ACCESS_CLIENT_ID?.trim() || fileVars.CF_ACCESS_CLIENT_ID || "").trim();
 	const cfClientSecret = (process.env.CF_ACCESS_CLIENT_SECRET?.trim() || fileVars.CF_ACCESS_CLIENT_SECRET || "").trim();
+	const apiMode = parseApiMode(process.env.LANGFUSE_API_MODE || fileVars.LANGFUSE_API_MODE);
 	const capture = parseCaptureMode(process.env.LANGFUSE_CAPTURE || fileVars.LANGFUSE_CAPTURE);
 
 	const validKeys = publicKey.startsWith("pk-lf-") && secretKey.startsWith("sk-lf-");
@@ -186,6 +406,7 @@ function loadConfig(): LangfuseConfig {
 		publicKey: validKeys ? publicKey : "",
 		secretKey: validKeys ? secretKey : "",
 		...(cfClientId && cfClientSecret ? { cfClientId, cfClientSecret } : {}),
+		apiMode,
 		capture,
 		source: validKeys ? (hasEnvCreds ? "env" : "file") : "none",
 	};
@@ -277,33 +498,116 @@ export default function (pi: ExtensionAPI) {
 		});
 	};
 
+	const sendBatch = async (batch: IngestionEvent[]): Promise<boolean> => {
+		const baseHeaders: Record<string, string> = {
+			"Content-Type": "application/json",
+			Authorization: authHeader(),
+			"User-Agent": "pi-workflow/1.0",
+			...cfHeaders(),
+		};
+
+		if (config.apiMode === "otel") {
+			const scoreEvents = batch
+				.filter((e) => e.type === "score-create")
+				.map((e) => ({
+					...e,
+					body: {
+						...e.body,
+						...(e.body.traceId ? { traceId: toHexId(e.body.traceId, 32) } : {}),
+					},
+				}));
+			const otlpPayload = buildOtlpPayload(batch);
+
+			if (otlpPayload) {
+				const res = await fetch(`${config.host}/api/public/otel/v1/traces`, {
+					method: "POST",
+					headers: { ...baseHeaders, "x-langfuse-ingestion-version": "4" },
+					body: JSON.stringify(otlpPayload),
+					signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
+				});
+				if (!res.ok) {
+					lastError = `OTLP HTTP ${res.status} ${res.statusText}`;
+					return false;
+				}
+			}
+
+			if (scoreEvents.length > 0) {
+				const res = await fetch(`${config.host}/api/public/ingestion`, {
+					method: "POST",
+					headers: baseHeaders,
+					body: JSON.stringify({ batch: scoreEvents }),
+					signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
+				});
+				if (!res.ok) {
+					lastError = `Score HTTP ${res.status} ${res.statusText}`;
+					return false;
+				}
+			}
+			return true;
+		}
+
+		const res = await fetch(`${config.host}/api/public/ingestion`, {
+			method: "POST",
+			headers: baseHeaders,
+			body: JSON.stringify({ batch }),
+			signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
+		});
+		if (!res.ok) {
+			lastError = `HTTP ${res.status} ${res.statusText}`;
+			return false;
+		}
+		return true;
+	};
+
+	const drainSpool = async (): Promise<void> => {
+		const pending = readSpool(config.host);
+		if (pending.length === 0) return;
+		const remaining: IngestionEvent[][] = [];
+		let broken = false;
+		for (const item of pending) {
+			if (broken) {
+				remaining.push(item);
+				continue;
+			}
+			try {
+				const ok = await sendBatch(item);
+				if (ok) {
+					sentCount += item.length;
+					lastError = null;
+				} else {
+					broken = true;
+					remaining.push(item);
+				}
+			} catch (err) {
+				lastError = err instanceof Error ? err.message : String(err);
+				broken = true;
+				remaining.push(item);
+			}
+		}
+		writeSpool(config.host, remaining);
+	};
+
 	const flush = async (): Promise<boolean> => {
-		if (!isReady() || queue.length === 0) return true;
+		if (!isReady()) return true;
+		await drainSpool();
+		if (queue.length === 0) return true;
 		const batch = queue;
 		queue = [];
 
 		try {
-			const res = await fetch(`${config.host}/api/public/ingestion`, {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					Authorization: authHeader(),
-					...cfHeaders(),
-				},
-				body: JSON.stringify({ batch }),
-				signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
-			});
-			if (res.ok) {
+			const ok = await sendBatch(batch);
+			if (ok) {
 				sentCount += batch.length;
 				lastError = null;
 				return true;
 			}
 			failedCount += batch.length;
-			lastError = `HTTP ${res.status} ${res.statusText}`;
+			appendSpool(config.host, batch);
 			return false;
 		} catch (err) {
 			failedCount += batch.length;
 			lastError = err instanceof Error ? err.message : String(err);
+			appendSpool(config.host, batch);
 			return false;
 		}
 	};
