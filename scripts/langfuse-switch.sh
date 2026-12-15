@@ -77,8 +77,8 @@ cmd_test() {
 
   local health_code auth_code
   health_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 ${cf_args[@]+"${cf_args[@]}"} "$host/api/public/health" || echo 000)"
-  auth_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 -u "$pk:$sk" ${cf_args[@]+"${cf_args[@]}"} "$host/api/public/projects" || echo 000)"
-  echo "Langfuse test ($host): health=HTTP $health_code | auth=HTTP $auth_code | cf-access=$([[ -n "$cf_id" ]] && echo on || echo off)"
+  auth_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 -X POST -H "Content-Type: application/json" -d '{"batch":[]}' -u "$pk:$sk" ${cf_args[@]+"${cf_args[@]}"} "$host/api/public/ingestion" || echo 000)"
+  echo "Langfuse test ($host): health=HTTP $health_code | ingest-auth=HTTP $auth_code | cf-access=$([[ -n "$cf_id" ]] && echo on || echo off)"
   [[ "$health_code" =~ ^2 ]] && [[ "$auth_code" =~ ^2 ]]
 }
 

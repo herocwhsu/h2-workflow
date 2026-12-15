@@ -744,8 +744,14 @@ export default function (pi: ExtensionAPI) {
 							);
 							return;
 						}
-						const projRes = await fetch(`${config.host}/api/public/projects`, {
-							headers: { Authorization: authHeader(), ...cfHeaders() },
+						const projRes = await fetch(`${config.host}/api/public/ingestion`, {
+							method: "POST",
+							headers: {
+								"Content-Type": "application/json",
+								Authorization: authHeader(),
+								...cfHeaders(),
+							},
+							body: JSON.stringify({ batch: [] }),
 							signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
 						});
 						ctx.ui.notify(

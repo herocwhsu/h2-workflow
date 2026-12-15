@@ -1318,7 +1318,11 @@ def load_langfuse_config() -> dict[str, str]:
 
 def build_http_headers(cfg: dict[str, str]) -> dict[str, str]:
     auth = base64.b64encode(f"{cfg['public_key']}:{cfg['secret_key']}".encode("utf-8")).decode("ascii")
-    headers = {"Content-Type": "application/json", "Authorization": f"Basic {auth}"}
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Basic {auth}",
+        "User-Agent": "pi-workflow/1.0",
+    }
     if cfg.get("cf_client_id") and cfg.get("cf_client_secret"):
         headers["CF-Access-Client-Id"] = cfg["cf_client_id"]
         headers["CF-Access-Client-Secret"] = cfg["cf_client_secret"]
