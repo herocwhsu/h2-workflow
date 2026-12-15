@@ -212,6 +212,8 @@ def order_candidates(
 ) -> tuple[list[str], list[tuple[str, str]]]:
     groups = records.get("groups", {})
     auth = records.get("auth", {})
+    raw_last_used = records.get("last_used")
+    last_used = raw_last_used if isinstance(raw_last_used, dict) else {}
     live: list[str] = []
     skipped: list[tuple[str, str]] = []
     for name in conf:
@@ -220,9 +222,11 @@ def order_candidates(
             skipped.append((name, f"rate_limit until {until:%Y-%m-%d %H:%M}"))
         else:
             live.append(name)
-    # Stable sorts: demoted after fresh, then (for review) the caller's family last.
+    # Stable sorts: LRU first (conf order tie-break), auth-demoted after fresh,
+    # then caller's family last for review/investigate.
+    live.sort(key=lambda n: str(last_used.get(n) or ""))
     live.sort(key=lambda n: _active(auth.get(n), now) is not None)
-    if purpose == "review":
+    if purpose in ("review", "investigate"):
         live.sort(key=lambda n: KINDS[n].family == caller)
     return live, skipped
 
@@ -657,7 +661,7 @@ def load_state() -> dict:
         d = None
     if not isinstance(d, dict):
         d = {}
-    for key in ("groups", "auth"):
+    for key in ("groups", "auth", "last_used"):
         if not isinstance(d.get(key), dict):
             d[key] = {}
     return d
@@ -816,6 +820,14 @@ def cmd_run(a: argparse.Namespace) -> int:
     except ConfError as e:
         _say(str(e))
         return 2
+    if getattr(a, "agent", None):
+        if a.model and a.agent != "agy":
+            _say("--model needs --agent agy")
+            return 2
+        if a.agent not in conf:
+            _say(f"--agent {a.agent} is not enabled in {conf_path()}")
+            return 2
+        conf = [a.agent]
     if a.model:
         # Only agy takes a model name; another agent would silently run its own default.
         if "agy" not in conf:
@@ -898,8 +910,10 @@ def cmd_run(a: argparse.Namespace) -> int:
         )
         if cls == "ok":
             print(out)
-            if state["auth"].pop(name, None) is not None:
-                save_state(state)
+            fresh = load_state()
+            fresh["auth"].pop(name, None)
+            fresh["last_used"][name] = _now().astimezone(UTC).isoformat()
+            save_state(fresh)
             used = (
                 f"used={name}{f' model={model}' if model else ''} skipped={','.join(notes) or '-'}"
             )
@@ -1143,6 +1157,7 @@ def main(argv: list[str]) -> int:
     )
     r.add_argument("--cwd")
     r.add_argument("--allow-edits", action="store_true")
+    r.add_argument("--agent", choices=tuple(KINDS.keys()), help="run a specific configured agent (e.g. codex-kiro)")
     r.add_argument("--model", help="agy model from `agy models`; runs agy only")
     r.add_argument("--effort", choices=EFFORTS, help="agy effort; needs --model")
     r.add_argument(

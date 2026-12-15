@@ -60,6 +60,7 @@ interface RunArgs {
 	purpose: Purpose;
 	prompt: string;
 	from: Family;
+	agent?: string;
 	model?: string;
 	effort?: string;
 	allowEdits?: boolean;
@@ -72,6 +73,7 @@ export function buildArgv(a: RunArgs): string[] {
 	const argv = ["run", "--purpose", a.purpose, "--from", a.from, "--cwd", a.cwd];
 	if (a.timeout !== undefined) argv.push("--timeout", String(effectiveTimeout(a.purpose, a.timeout)));
 	if (a.allowEdits) argv.push("--allow-edits");
+	if (a.agent) argv.push("--agent", a.agent);
 	if (a.model) argv.push("--model", a.model);
 	if (a.effort) argv.push("--effort", a.effort);
 	if (a.rubric) argv.push("--rubric");
@@ -159,6 +161,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({
 			purpose: StringEnum(PURPOSES, { description: "delegate | review | investigate" }),
 			prompt: Type.String({ description: "Self-contained prompt: request, acceptance checks, diff/test output as needed" }),
+			agent: Type.Optional(Type.String({ description: "Force a specific configured agent (e.g. claude-kiro, codex-kiro, agy)" })),
 			model: Type.Optional(Type.String({ description: "agy model name; runs agy only" })),
 			effort: Type.Optional(StringEnum(["low", "medium", "high", "xhigh", "max"] as const, { description: "agy effort; needs model" })),
 			allowEdits: Type.Optional(Type.Boolean({ description: "Let a delegate edit files. Default false" })),
@@ -174,6 +177,7 @@ export default function (pi: ExtensionAPI) {
 					purpose: params.purpose as Purpose,
 					prompt: params.prompt,
 					from,
+					agent: params.agent,
 					model: params.model,
 					effort: params.effort,
 					allowEdits: params.allowEdits,

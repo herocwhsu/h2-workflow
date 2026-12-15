@@ -939,7 +939,8 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
                 t["end_ts"],
                 turns=max(1, len(t["usage_records"])),
                 tool_total=tool_total,
-                total_in=total_in,
+                # Codex input_tokens already includes cached_input_tokens.
+                total_in=max(0, total_in - total_cr),
                 total_cache_r=total_cr,
                 total_cache_w=total_cw,
             )

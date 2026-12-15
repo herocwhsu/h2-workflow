@@ -4,6 +4,7 @@
 import importlib.util
 import pathlib
 import unittest
+from datetime import datetime, timezone
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("outside_agent.py")
 
@@ -31,6 +32,33 @@ class TestOutsideAgentTimeout(unittest.TestCase):
             self.assertEqual(self.mod.resolve_timeout(1199, purpose), 1200)
             self.assertEqual(self.mod.resolve_timeout(1200, purpose), 1200)
             self.assertEqual(self.mod.resolve_timeout(1800, purpose), 1800)
+
+    def test_order_candidates_rotates_lru_and_demotes_caller_for_investigate(self):
+        conf = ["claude-kiro", "codex-kiro", "agy"]
+        now = datetime(2026, 12, 15, 5, 0, 0, tzinfo=timezone.utc)
+
+        # Fresh state: caller=gemini -> non-caller claude-kiro, codex-kiro first; agy last
+        order1, _ = self.mod.order_candidates(conf, {}, now, "investigate", "gemini")
+        self.assertEqual(order1, ["claude-kiro", "codex-kiro", "agy"])
+
+        # After claude-kiro was used most recently, codex-kiro should be preferred next
+        state = {"last_used": {"claude-kiro": "2026-12-15T04:55:00+00:00"}}
+        order2, _ = self.mod.order_candidates(conf, state, now, "review", "gemini")
+        self.assertEqual(order2, ["codex-kiro", "claude-kiro", "agy"])
+
+        # After codex-kiro is used more recently than claude-kiro, claude-kiro rotates back to front
+        state["last_used"]["codex-kiro"] = "2026-12-15T04:59:00+00:00"
+        order3, _ = self.mod.order_candidates(conf, state, now, "investigate", "gemini")
+        self.assertEqual(order3, ["claude-kiro", "codex-kiro", "agy"])
+
+        # Caller=claude during investigate still puts claude-kiro last even if unused
+        order4, _ = self.mod.order_candidates(conf, {}, now, "investigate", "claude")
+        self.assertEqual(order4[-1], "claude-kiro")
+
+        # Malformed last_used (non-dict) must not crash
+        for bad in (None, [], "bad"):
+            order5, _ = self.mod.order_candidates(conf, {"last_used": bad}, now, "review", "gemini")
+            self.assertEqual(order5, ["claude-kiro", "codex-kiro", "agy"])
 
 
 if __name__ == "__main__":

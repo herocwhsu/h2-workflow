@@ -2,7 +2,7 @@
 name: tdd-worker
 description: Single-agent TDD implementer operating in an isolated context window
 tools: read, edit, write, bash, grep, find, ls
-model: kiro-claude/claude-sonnet-5.5, kiro-codex/gpt-5.6-luna, antigravity/gemini-4-hydrogen, anthropic/claude-sonnet-4-5
+model: kiro-claude/claude-sonnet-5.5, kiro-codex/gpt-6-luna, antigravity/gemini-4-hydrogen, anthropic/claude-sonnet-4-5
 thinking: medium
 ---
 

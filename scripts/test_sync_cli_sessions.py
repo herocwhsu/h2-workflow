@@ -747,6 +747,55 @@ class TestSyncCliSessions(unittest.TestCase):
             # prompt tokens = (100+100) + (300+400) + (100+0) = 1000; cache_read = 700 -> 0.7
             self.assertAlmostEqual(scores["cache_hit_rate"], 0.7)
 
+    def test_codex_cache_hit_rate_does_not_double_count_cached_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jsonl = pathlib.Path(tmp) / "rollout-2026-12-15T00-00-00-sess-codex-cache.jsonl"
+            write_jsonl(jsonl, [
+                {
+                    "timestamp": "2026-12-15T00:00:00.000Z",
+                    "type": "session_meta",
+                    "payload": {"id": "sess-codex-cache", "cwd": "/tmp/demo", "model_provider": "kiro"},
+                },
+                {
+                    "timestamp": "2026-12-15T00:00:01.000Z",
+                    "type": "event_msg",
+                    "payload": {"type": "task_started", "turn_id": "t1"},
+                },
+                {
+                    "timestamp": "2026-12-15T00:00:01.100Z",
+                    "type": "event_msg",
+                    "payload": {"type": "user_message", "message": "check cache"},
+                },
+                {
+                    "timestamp": "2026-12-15T00:00:02.000Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}],
+                    },
+                },
+                {
+                    "timestamp": "2026-12-15T00:00:02.100Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "turn_id": "t1",
+                        "response_id": "resp_cache",
+                        "model": "gpt-6-luna",
+                        "usage": {
+                            "input_tokens": 1000,
+                            "cached_input_tokens": 800,
+                            "cache_write_input_tokens": 0,
+                            "output_tokens": 50,
+                            "total_tokens": 1050,
+                        },
+                    },
+                },
+            ])
+            events = self.mod.parse_codex_session(jsonl, capture="sanitized")
+            scores = {e["body"]["name"]: e["body"]["value"] for e in events if e["type"] == "score-create"}
+            self.assertAlmostEqual(scores["cache_hit_rate"], 0.8)
+
 
 if __name__ == "__main__":
     unittest.main()
