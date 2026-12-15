@@ -319,62 +319,41 @@ function buildOtlpPayload(events: IngestionEvent[]): Record<string, unknown> | n
 	};
 }
 
-function spoolPathForHost(host: string): string {
+function spoolDirForHost(host: string): string {
 	const slug = host
 		.toLowerCase()
 		.replace(/^https?:\/\//, "")
 		.replace(/[^a-z0-9.-]+/g, "-")
 		.replace(/^-+|-+$/g, "")
 		.slice(0, 48) || "default";
-	return path.join(getAgentDir(), `langfuse-spool.${slug}.jsonl`);
+	return path.join(getAgentDir(), "langfuse-spool", slug);
 }
 
 function appendSpool(host: string, batch: IngestionEvent[]): void {
 	if (batch.length === 0) return;
-	const p = spoolPathForHost(host);
+	const dir = spoolDirForHost(host);
 	try {
-		const existing = fs.existsSync(p)
-			? fs
-					.readFileSync(p, "utf-8")
-					.split(/\r?\n/)
-					.filter((l) => l.trim().length > 0)
-			: [];
-		existing.push(JSON.stringify(batch));
-		const trimmed = existing.slice(-MAX_SPOOL_LINES);
-		fs.writeFileSync(p, `${trimmed.join("\n")}\n`, { mode: 0o600 });
-		fs.chmodSync(p, 0o600);
-	} catch {
-		// Fail open
-	}
-}
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const name = `${Date.now()}-${process.pid}-${randomUUID().slice(0, 8)}.json`;
+		const tmp = path.join(dir, `.${name}.tmp`);
+		const dst = path.join(dir, name);
+		fs.writeFileSync(tmp, JSON.stringify(batch), { mode: 0o600 });
+		fs.chmodSync(tmp, 0o600);
+		fs.renameSync(tmp, dst);
 
-function readSpool(host: string): IngestionEvent[][] {
-	const p = spoolPathForHost(host);
-	if (!fs.existsSync(p)) return [];
-	try {
-		const out: IngestionEvent[][] = [];
-		for (const line of fs.readFileSync(p, "utf-8").split(/\r?\n/)) {
-			const s = line.trim();
-			if (!s) continue;
-			const parsed = JSON.parse(s);
-			if (Array.isArray(parsed) && parsed.length > 0) out.push(parsed as IngestionEvent[]);
+		const files = fs
+			.readdirSync(dir)
+			.filter((f) => f.endsWith(".json") && !f.startsWith("."))
+			.sort();
+		if (files.length > MAX_SPOOL_LINES) {
+			for (const old of files.slice(0, files.length - MAX_SPOOL_LINES)) {
+				try {
+					fs.unlinkSync(path.join(dir, old));
+				} catch {
+					// Ignore concurrent unlink
+				}
+			}
 		}
-		return out;
-	} catch {
-		return [];
-	}
-}
-
-function writeSpool(host: string, batches: IngestionEvent[][]): void {
-	const p = spoolPathForHost(host);
-	try {
-		if (batches.length === 0) {
-			if (fs.existsSync(p)) fs.unlinkSync(p);
-			return;
-		}
-		const trimmed = batches.slice(-MAX_SPOOL_LINES);
-		fs.writeFileSync(p, `${trimmed.map((b) => JSON.stringify(b)).join("\n")}\n`, { mode: 0o600 });
-		fs.chmodSync(p, 0o600);
 	} catch {
 		// Fail open
 	}
@@ -560,13 +539,34 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const drainSpool = async (): Promise<void> => {
-		const pending = readSpool(config.host);
-		if (pending.length === 0) return;
-		const remaining: IngestionEvent[][] = [];
-		let broken = false;
-		for (const item of pending) {
-			if (broken) {
-				remaining.push(item);
+		const dir = spoolDirForHost(config.host);
+		if (!fs.existsSync(dir)) return;
+		let files: string[];
+		try {
+			files = fs
+				.readdirSync(dir)
+				.filter((f) => f.endsWith(".json") && !f.startsWith("."))
+				.sort();
+		} catch {
+			return;
+		}
+		for (const file of files) {
+			const fullPath = path.join(dir, file);
+			let item: IngestionEvent[];
+			try {
+				const parsed = JSON.parse(fs.readFileSync(fullPath, "utf-8"));
+				if (!Array.isArray(parsed) || parsed.length === 0) {
+					try {
+						fs.unlinkSync(fullPath);
+					} catch {}
+					continue;
+				}
+				item = parsed as IngestionEvent[];
+			} catch {
+				// Quarantine/remove corrupt spool file so it never blocks valid queued batches
+				try {
+					fs.unlinkSync(fullPath);
+				} catch {}
 				continue;
 			}
 			try {
@@ -574,17 +574,17 @@ export default function (pi: ExtensionAPI) {
 				if (ok) {
 					sentCount += item.length;
 					lastError = null;
+					try {
+						fs.unlinkSync(fullPath);
+					} catch {}
 				} else {
-					broken = true;
-					remaining.push(item);
+					break;
 				}
 			} catch (err) {
 				lastError = err instanceof Error ? err.message : String(err);
-				broken = true;
-				remaining.push(item);
+				break;
 			}
 		}
-		writeSpool(config.host, remaining);
 	};
 
 	const flush = async (): Promise<boolean> => {
