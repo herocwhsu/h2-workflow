@@ -28,13 +28,19 @@
   },
   "cliHooks": {
     "claude": {
-      "enabled": true
+      "enabled": true,
+      "polish": true,
+      "safety": true
     },
     "codex": {
-      "enabled": true
+      "enabled": true,
+      "polish": true,
+      "safety": true
     },
     "agy": {
-      "enabled": true
+      "enabled": true,
+      "polish": true,
+      "safety": true
     }
   }
 }

@@ -23,7 +23,9 @@ from .io_utils import (
 )
 from .packages import reconcile_packages
 from .profiles import (
+    discover_active_cli_skills,
     read_host_profiles,
+    reconcile_cli_profile_skills,
     reconcile_external_profile_skills,
     reconcile_runtime_lib,
     resolve_active_skill_paths,
@@ -393,9 +395,11 @@ def _sync_host_locked(
         else:
             skipped.append(label)
 
-    # 4. CLI Langfuse sync hooks
+    # 4. CLI hooks (Langfuse sync, polish-input, safety gates)
     cli_hooks = host_cfg.get("cliHooks") if isinstance(host_cfg.get("cliHooks"), dict) else {}
     sync_script = resolved_repo / "scripts" / "sync-cli-sessions.py"
+    polish_script = resolved_repo / "scripts" / "polish" / "polish.py"
+    global_hook_script = resolved_repo / "hooks" / "global-hook.sh"
     if skip_hooks:
         skipped.append("cli-hooks")
     elif not sync_script.is_file():
@@ -407,10 +411,20 @@ def _sync_host_locked(
             ("codex", home / ".codex" / "hooks.json", ("Stop",)),
         ]
         for agent, cfg_file, events in hook_specs:
-            if not (cli_hooks.get(agent) or {}).get("enabled", False):
+            agent_cfg = cli_hooks.get(agent) if isinstance(cli_hooks.get(agent), dict) else {}
+            if not agent_cfg.get("enabled", False):
                 skipped.append(f"{agent}-hooks (disabled)")
                 continue
-            st = reconcile_grouped_cli_hooks(cfg_file, events, agent, sync_script, apply, warnings)
+            st = reconcile_grouped_cli_hooks(
+                cfg_file,
+                events,
+                agent,
+                sync_script,
+                apply,
+                warnings,
+                polish_script=polish_script if agent_cfg.get("polish", False) else None,
+                global_hook_script=global_hook_script if agent_cfg.get("safety", False) else None,
+            )
             if st == "changed":
                 changed.append(f"{agent}-hooks")
             elif st == "unchanged":
@@ -420,7 +434,8 @@ def _sync_host_locked(
             else:
                 skipped.append(f"{agent}-hooks")
 
-        if not (cli_hooks.get("agy") or {}).get("enabled", False):
+        agy_cfg = cli_hooks.get("agy") if isinstance(cli_hooks.get("agy"), dict) else {}
+        if not agy_cfg.get("enabled", False):
             skipped.append("agy-hooks (disabled)")
         else:
             st = reconcile_agy_hooks(
@@ -428,6 +443,8 @@ def _sync_host_locked(
                 sync_script,
                 apply,
                 warnings,
+                polish_script=polish_script if agy_cfg.get("polish", False) else None,
+                global_hook_script=global_hook_script if agy_cfg.get("safety", False) else None,
             )
             if st == "changed":
                 changed.append("agy-hooks")
@@ -492,16 +509,40 @@ def _sync_host_locked(
 
     active_skill_paths = resolve_active_skill_paths(resolved_repo, agent_dir, host_cfg, active_profiles)
 
-    # 7. Optional AGENTS.md rules symlink (--with-rules)
+    cli_sk_changed, cli_sk_unchanged, cli_sk_skipped = reconcile_cli_profile_skills(
+        resolved_repo,
+        home,
+        agent_dir,
+        host_cfg,
+        active_profiles,
+        apply,
+        warnings,
+    )
+    changed.extend(cli_sk_changed)
+    unchanged.extend(cli_sk_unchanged)
+    skipped.extend(cli_sk_skipped)
+
+    # 7. Optional AGENTS.md rules symlink (--with-rules) across Pi + installed CLIs
     if with_rules:
         rules_src = pathlib.Path(
             os.environ.get("PI_WORKFLOW_RULES", str(resolved_repo / "templates" / "AGENTS.md"))
         )
-        rules_dst = agent_dir / "AGENTS.md"
         if rules_src.is_file():
-            if not rules_dst.exists() and not rules_dst.is_symlink():
-                if apply:
-                    rules_dst.symlink_to(rules_src)
+            rule_targets = [
+                agent_dir / "AGENTS.md",
+                home / ".claude" / "CLAUDE.md",
+                home / ".codex" / "AGENTS.md",
+                home / ".gemini" / "GEMINI.md",
+            ]
+            rules_changed = False
+            for rules_dst in rule_targets:
+                if rules_dst != agent_dir / "AGENTS.md" and not rules_dst.parent.is_dir():
+                    continue
+                if not rules_dst.exists() and not rules_dst.is_symlink():
+                    if apply:
+                        rules_dst.symlink_to(rules_src)
+                    rules_changed = True
+            if rules_changed:
                 changed.append("rules-symlink")
             else:
                 unchanged.append("rules-symlink")

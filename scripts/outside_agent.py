@@ -532,6 +532,7 @@ def run_one(
 ) -> tuple[str, str]:
     env = dict(os.environ)
     env["OUTSIDE_AGENT_PURPOSE"] = purpose
+    env["POLISH_DISABLE"] = "1"
     if KINDS[name].group != "kiro":
         for k in STRIP_ENV:
             env.pop(k, None)

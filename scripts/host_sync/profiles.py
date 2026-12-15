@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -253,3 +254,161 @@ def reconcile_external_profile_skills(
                 warnings.append(f"external-skill ({name}): failed to fetch {repo}@{ref[:8]}: {exc}")
 
     return (changed, missing)
+
+
+def discover_active_cli_skills(
+    repo_dir: pathlib.Path,
+    pi_agent_dir: pathlib.Path,
+    host_cfg: dict[str, Any],
+    active_profiles: list[str],
+    warnings: list[str],
+) -> dict[str, pathlib.Path]:
+    """Return {skill_name: resolved_skill_dir} for common + active profiles."""
+    profiles_cfg = host_cfg.get("profiles") if isinstance(host_cfg.get("profiles"), dict) else {}
+    ordered_profiles: list[str] = ["common"]
+    for prof in active_profiles:
+        if prof not in ordered_profiles:
+            ordered_profiles.append(prof)
+
+    skills: dict[str, pathlib.Path] = {}
+
+    def _register(name: str, src: pathlib.Path) -> None:
+        if not _SAFE_EXT_NAME_RE.match(name):
+            return
+        res = src.resolve()
+        if name in skills and skills[name] != res:
+            warnings.append(f"cli-skills: duplicate skill {name!r}; keeping {skills[name]}")
+            return
+        skills[name] = res
+
+    for prof in ordered_profiles:
+        cfg = profiles_cfg.get(prof)
+        if not isinstance(cfg, dict):
+            continue
+        skill_dir = cfg.get("skillDir")
+        if isinstance(skill_dir, str) and skill_dir:
+            base = (repo_dir / skill_dir).resolve()
+            if base.is_dir():
+                for child in sorted(base.iterdir(), key=lambda p: p.name):
+                    if child.is_dir() and (child / "SKILL.md").is_file():
+                        _register(child.name, child)
+        for ext in cfg.get("externalSkills") or []:
+            if not isinstance(ext, dict):
+                continue
+            name = ext.get("name")
+            if not isinstance(name, str) or not name or not _SAFE_EXT_NAME_RE.match(name):
+                continue
+            ext_root = pi_agent_dir / EXTERNAL_SKILLS_DIRNAME / name
+            subpath = ext.get("subpath") if isinstance(ext.get("subpath"), str) else "."
+            ext_skills = _safe_external_subpath(ext_root, subpath)
+            if ext_skills is None or not ext_skills.is_dir():
+                continue
+            if (ext_skills / "SKILL.md").is_file():
+                _register(name, ext_skills)
+            else:
+                for child in sorted(ext_skills.iterdir(), key=lambda p: p.name):
+                    if child.is_dir() and (child / "SKILL.md").is_file():
+                        _register(child.name, child)
+
+    return skills
+
+
+def _is_managed_skill_link(entry: pathlib.Path, managed_roots: tuple[pathlib.Path, ...]) -> bool:
+    if not entry.is_symlink():
+        return False
+    candidates: list[str] = []
+    try:
+        raw = os.readlink(entry)
+        candidates.append(os.path.normpath(os.path.join(str(entry.parent), raw)))
+    except OSError:
+        pass
+    try:
+        candidates.append(str(entry.resolve()))
+    except OSError:
+        pass
+    for root in managed_roots:
+        prefix = str(root) + os.sep
+        for cand in candidates:
+            if cand.startswith(prefix):
+                return True
+    return False
+
+
+def reconcile_cli_profile_skills(
+    repo_dir: pathlib.Path,
+    home_dir: pathlib.Path,
+    pi_agent_dir: pathlib.Path,
+    host_cfg: dict[str, Any],
+    active_profiles: list[str],
+    apply: bool,
+    warnings: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Symlink active profile skills into installed standalone CLI skills directories.
+
+    Only creates or prunes symlinks targeting <repo_dir>/skills or <pi_agent_dir>/external-skills,
+    never touching built-in dirs (e.g. ~/.codex/skills/.system) or user-owned directories.
+    Returns (changed, unchanged, skipped).
+    """
+    desired = discover_active_cli_skills(repo_dir, pi_agent_dir, host_cfg, active_profiles, warnings)
+    managed_roots = (
+        (repo_dir / "skills").resolve(),
+        (pi_agent_dir / EXTERNAL_SKILLS_DIRNAME).resolve(),
+    )
+    targets = (
+        ("claude", home_dir / ".claude" / "skills", (home_dir / ".claude",)),
+        ("codex", home_dir / ".codex" / "skills", (home_dir / ".codex",)),
+        (
+            "agy",
+            home_dir / ".gemini" / "antigravity-cli" / "skills",
+            (home_dir / ".gemini" / "antigravity-cli", home_dir / ".gemini" / "config"),
+        ),
+    )
+
+    changed: list[str] = []
+    unchanged: list[str] = []
+    skipped: list[str] = []
+
+    for agent, skills_dir, install_markers in targets:
+        if not any(m.is_dir() for m in install_markers):
+            skipped.append(f"{agent}-skills (not installed)")
+            continue
+
+        agent_changed = False
+        if desired and apply:
+            skills_dir.mkdir(parents=True, exist_ok=True)
+
+        for name, src in desired.items():
+            dst = skills_dir / name
+            if dst.is_symlink():
+                try:
+                    if dst.exists() and dst.resolve() == src:
+                        continue
+                except OSError:
+                    pass
+                if apply:
+                    dst.unlink()
+                    dst.symlink_to(src)
+                agent_changed = True
+            elif dst.exists():
+                warnings.append(f"{agent}-skills: {dst} exists as non-symlink; skipping")
+                continue
+            else:
+                if apply:
+                    dst.symlink_to(src)
+                agent_changed = True
+
+        if skills_dir.is_dir():
+            for entry in sorted(skills_dir.iterdir(), key=lambda p: p.name):
+                if entry.name in desired:
+                    continue
+                if _is_managed_skill_link(entry, managed_roots):
+                    if apply:
+                        entry.unlink()
+                    agent_changed = True
+
+        if agent_changed:
+            changed.append(f"{agent}-skills")
+        else:
+            unchanged.append(f"{agent}-skills")
+
+    return (changed, unchanged, skipped)

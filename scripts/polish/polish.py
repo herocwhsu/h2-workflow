@@ -45,16 +45,22 @@ import site
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
+def _runtime_dirs() -> list[Path]:
+    primary = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent")
+    legacy = Path.home() / f".{_repo_id(__file__)}"
+    return [primary] if primary == legacy else [primary, legacy]
+
+
 def _add_runtime_site_packages() -> None:
     """Add isolated runtime venv site-packages to sys.path so installed SDKs are importable."""
-    rt_dir = Path.home() / f".{_repo_id(__file__)}"
-    for venv_name in ("venv", ".venv"):
-        vdir = rt_dir / venv_name
-        if vdir.is_dir():
-            sps = list(vdir.glob("lib/python*/site-packages")) + list(vdir.glob("Lib/site-packages"))
-            for sp in sps:
-                if sp.is_dir():
-                    site.addsitedir(str(sp))
+    for rt_dir in _runtime_dirs():
+        for venv_name in ("venv", ".venv"):
+            vdir = rt_dir / venv_name
+            if vdir.is_dir():
+                sps = list(vdir.glob("lib/python*/site-packages")) + list(vdir.glob("Lib/site-packages"))
+                for sp in sps:
+                    if sp.is_dir():
+                        site.addsitedir(str(sp))
 
 
 def _reexec_in_runtime_venv() -> None:
@@ -66,23 +72,24 @@ def _reexec_in_runtime_venv() -> None:
     """
     if os.environ.get("POLISH_REEXEC"):
         return
-    rt_dir = Path.home() / f".{_repo_id(__file__)}"
-    for venv_name in ("venv", ".venv"):
-        py = rt_dir / venv_name / "bin" / "python"
-        if py.exists() and Path(sys.prefix) != rt_dir / venv_name:
-            os.environ["POLISH_REEXEC"] = "1"
-            try:
-                os.execv(str(py), [str(py), *sys.argv])
-            except OSError:
-                return
+    for rt_dir in _runtime_dirs():
+        for venv_name in ("venv", ".venv"):
+            py = rt_dir / venv_name / "bin" / "python"
+            if py.exists() and Path(sys.prefix) != rt_dir / venv_name:
+                os.environ["POLISH_REEXEC"] = "1"
+                try:
+                    os.execv(str(py), [str(py), *sys.argv])
+                except OSError:
+                    return
 
 
-_reexec_in_runtime_venv()
+if __name__ == "__main__":
+    _reexec_in_runtime_venv()
 _add_runtime_site_packages()
 
 MAX_LEN = 4000
 
-DEFAULT_STATE_DIR = f"~/.{_repo_id(__file__)}/state/polish-input"
+DEFAULT_STATE_DIR = str(_runtime_dirs()[0] / "state" / "polish-input")
 LEGACY_STATE_DIR = "~/.claude/skills/polish-input"
 _MIGRATED = False
 

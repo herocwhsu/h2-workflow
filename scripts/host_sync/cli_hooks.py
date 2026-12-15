@@ -1,4 +1,4 @@
-"""CLI Langfuse sync hook reconciliation for Claude Code, Codex CLI, and agy."""
+"""CLI hook reconciliation (Langfuse sync, polish-input, safety gates) for Claude Code, Codex CLI, and agy."""
 
 from __future__ import annotations
 
@@ -6,17 +6,32 @@ import json
 import pathlib
 import re
 import shlex
-from typing import Any
+from typing import Any, Callable, Optional
 
 from .io_utils import DanglingSymlinkError, atomic_write
 
 SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
 
+CLAUDE_EDIT_MATCHER = "Edit|Write|MultiEdit"
+CODEX_EDIT_MATCHER = "apply_patch|file_edit|Edit|Write|MultiEdit"
+AGY_EDIT_MATCHER = "replace_file_content|write_to_file"
+
+
+def _quote_path(path: pathlib.Path) -> str:
+    raw = str(path.resolve())
+    return raw if SAFE_PATH_RE.match(raw) else shlex.quote(raw)
+
 
 def format_sync_cmd(script_path: pathlib.Path, agent: str) -> str:
-    raw = str(script_path.resolve())
-    quoted = raw if SAFE_PATH_RE.match(raw) else shlex.quote(raw)
-    return f"python3 {quoted} --hook-bg {agent}"
+    return f"python3 {_quote_path(script_path)} --hook-bg {agent}"
+
+
+def format_polish_cmd(polish_script: pathlib.Path) -> str:
+    return f"python3 {_quote_path(polish_script)}"
+
+
+def format_global_hook_cmd(global_hook_script: pathlib.Path, agent: str, event: str) -> str:
+    return f"bash {_quote_path(global_hook_script)} {agent} {event}"
 
 
 def is_sync_hook_cmd(cmd: Any, agent: str) -> bool:
@@ -25,15 +40,39 @@ def is_sync_hook_cmd(cmd: Any, agent: str) -> bool:
     return bool(re.search(rf"sync-cli-sessions\.py\b.*--hook-bg\s+{re.escape(agent)}\b", cmd))
 
 
+def is_polish_hook_cmd(cmd: Any) -> bool:
+    if not isinstance(cmd, str):
+        return False
+    return bool(re.search(r"\bpolish\.py\b", cmd))
+
+
+def is_global_hook_cmd(cmd: Any, agent: str, event: str) -> bool:
+    if not isinstance(cmd, str):
+        return False
+    return bool(re.search(rf"global-hook\.sh[\"']?\s+{re.escape(agent)}\s+{re.escape(event)}\b", cmd))
+
+
 def _upsert_grouped_hook_event(
     hooks_root: dict[str, Any],
     event_name: str,
-    agent: str,
+    match_fn: Callable[[Any], bool],
     desired_cmd: str,
+    matcher: Optional[str] = None,
+    timeout: Optional[int] = None,
 ) -> bool:
+    def _new_group() -> dict[str, Any]:
+        hook_obj: dict[str, Any] = {"type": "command", "command": desired_cmd}
+        if timeout is not None:
+            hook_obj["timeout"] = timeout
+        grp: dict[str, Any] = {}
+        if matcher is not None:
+            grp["matcher"] = matcher
+        grp["hooks"] = [hook_obj]
+        return grp
+
     entries = hooks_root.get(event_name)
     if entries is None:
-        hooks_root[event_name] = [{"hooks": [{"type": "command", "command": desired_cmd}]}]
+        hooks_root[event_name] = [_new_group()]
         return True
     if not isinstance(entries, list):
         return False
@@ -48,13 +87,14 @@ def _upsert_grouped_hook_event(
             continue
         sub_hooks = group["hooks"]
         matching_indices = [
-            i for i, h in enumerate(sub_hooks) if isinstance(h, dict) and is_sync_hook_cmd(h.get("command"), agent)
+            i for i, h in enumerate(sub_hooks) if isinstance(h, dict) and match_fn(h.get("command"))
         ]
         if not matching_indices:
             new_entries.append(group)
             continue
 
         kept_sub: list[Any] = []
+        only_matched = len(matching_indices) == len(sub_hooks)
         for i, h in enumerate(sub_hooks):
             if i in matching_indices:
                 if not found_exact:
@@ -62,6 +102,8 @@ def _upsert_grouped_hook_event(
                     desired_hook = dict(h)
                     desired_hook["type"] = "command"
                     desired_hook["command"] = desired_cmd
+                    if timeout is not None:
+                        desired_hook["timeout"] = timeout
                     if desired_hook != h:
                         changed = True
                     kept_sub.append(desired_hook)
@@ -72,17 +114,54 @@ def _upsert_grouped_hook_event(
 
         if kept_sub:
             updated_group = dict(group)
+            if matcher is not None and only_matched and updated_group.get("matcher") != matcher:
+                updated_group["matcher"] = matcher
+                changed = True
             updated_group["hooks"] = kept_sub
             new_entries.append(updated_group)
         else:
             changed = True
 
     if not found_exact:
-        new_entries.append({"hooks": [{"type": "command", "command": desired_cmd}]})
+        new_entries.append(_new_group())
         changed = True
 
     if changed:
         hooks_root[event_name] = new_entries
+    return changed
+
+
+def _remove_grouped_hook_matches(
+    hooks_root: dict[str, Any],
+    event_name: str,
+    match_fn: Callable[[Any], bool],
+) -> bool:
+    entries = hooks_root.get(event_name)
+    if not isinstance(entries, list):
+        return False
+
+    new_entries: list[Any] = []
+    changed = False
+    for group in entries:
+        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+            new_entries.append(group)
+            continue
+        sub_hooks = group["hooks"]
+        kept_sub = [h for h in sub_hooks if not (isinstance(h, dict) and match_fn(h.get("command")))]
+        if len(kept_sub) != len(sub_hooks):
+            changed = True
+            if kept_sub:
+                updated_group = dict(group)
+                updated_group["hooks"] = kept_sub
+                new_entries.append(updated_group)
+        else:
+            new_entries.append(group)
+
+    if changed:
+        if new_entries:
+            hooks_root[event_name] = new_entries
+        else:
+            del hooks_root[event_name]
     return changed
 
 
@@ -93,6 +172,8 @@ def reconcile_grouped_cli_hooks(
     script_path: pathlib.Path,
     apply: bool,
     warnings: list[str],
+    polish_script: Optional[pathlib.Path] = None,
+    global_hook_script: Optional[pathlib.Path] = None,
 ) -> str:
     if not cfg_path.parent.is_dir():
         return "not-installed"
@@ -118,11 +199,52 @@ def reconcile_grouped_cli_hooks(
         warnings.append(f"{agent}-hooks: 'hooks' in {cfg_path} is not an object; skipping")
         return "skipped"
 
-    desired_cmd = format_sync_cmd(script_path, agent)
+    desired_sync_cmd = format_sync_cmd(script_path, agent)
     any_changed = False
     for ev in events:
-        if _upsert_grouped_hook_event(hooks_root, ev, agent, desired_cmd):
+        if _upsert_grouped_hook_event(
+            hooks_root,
+            ev,
+            lambda c, a=agent: is_sync_hook_cmd(c, a),
+            desired_sync_cmd,
+        ):
             any_changed = True
+
+    if polish_script is not None and polish_script.is_file():
+        if _upsert_grouped_hook_event(
+            hooks_root,
+            "UserPromptSubmit",
+            is_polish_hook_cmd,
+            format_polish_cmd(polish_script),
+            matcher="",
+        ):
+            any_changed = True
+
+    if global_hook_script is not None and global_hook_script.is_file():
+        edit_matcher = CLAUDE_EDIT_MATCHER if agent == "claude" else CODEX_EDIT_MATCHER
+        if _upsert_grouped_hook_event(
+            hooks_root,
+            "PostToolUse",
+            lambda c, a=agent: is_global_hook_cmd(c, a, "edit"),
+            format_global_hook_cmd(global_hook_script, agent, "edit"),
+            matcher=edit_matcher,
+        ):
+            any_changed = True
+        if _upsert_grouped_hook_event(
+            hooks_root,
+            "Stop",
+            lambda c, a=agent: is_global_hook_cmd(c, a, "stop"),
+            format_global_hook_cmd(global_hook_script, agent, "stop"),
+            timeout=120,
+        ):
+            any_changed = True
+        if agent == "claude":
+            if _remove_grouped_hook_matches(
+                hooks_root,
+                "SessionStart",
+                lambda c: is_global_hook_cmd(c, "claude", "start"),
+            ):
+                any_changed = True
 
     if not any_changed and cfg_path.is_file():
         return "unchanged"
@@ -135,11 +257,62 @@ def reconcile_grouped_cli_hooks(
     return "changed"
 
 
+def _strip_agy_matches(
+    updated: dict[str, Any],
+    keep_block: str,
+    match_fn: Callable[[Any], bool],
+) -> None:
+    """Remove matching hook commands from every agy top-level block except `keep_block`."""
+    for block_key in list(updated.keys()):
+        if block_key == keep_block:
+            continue
+        block = updated.get(block_key)
+        if not isinstance(block, dict):
+            continue
+        block_changed = False
+        for ev_name in list(block.keys()):
+            ev_list = block.get(ev_name)
+            if not isinstance(ev_list, list):
+                continue
+            new_ev: list[Any] = []
+            ev_changed = False
+            for item in ev_list:
+                if not isinstance(item, dict):
+                    new_ev.append(item)
+                    continue
+                if isinstance(item.get("hooks"), list):
+                    kept_sub = [
+                        h for h in item["hooks"] if not (isinstance(h, dict) and match_fn(h.get("command")))
+                    ]
+                    if len(kept_sub) != len(item["hooks"]):
+                        ev_changed = True
+                        if kept_sub:
+                            updated_item = dict(item)
+                            updated_item["hooks"] = kept_sub
+                            new_ev.append(updated_item)
+                    else:
+                        new_ev.append(item)
+                elif match_fn(item.get("command")):
+                    ev_changed = True
+                else:
+                    new_ev.append(item)
+            if ev_changed:
+                block_changed = True
+                if new_ev:
+                    block[ev_name] = new_ev
+                else:
+                    del block[ev_name]
+        if block_changed and not block:
+            del updated[block_key]
+
+
 def reconcile_agy_hooks(
     cfg_path: pathlib.Path,
     script_path: pathlib.Path,
     apply: bool,
     warnings: list[str],
+    polish_script: Optional[pathlib.Path] = None,
+    global_hook_script: Optional[pathlib.Path] = None,
 ) -> str:
     if not cfg_path.parent.is_dir():
         return "not-installed"
@@ -159,44 +332,57 @@ def reconcile_agy_hooks(
     else:
         data = {}
 
-    desired_cmd = format_sync_cmd(script_path, "agy")
-    desired_block = {
+    updated = json.loads(json.dumps(data))
+
+    _strip_agy_matches(updated, "langfuse-sync", lambda c: is_sync_hook_cmd(c, "agy"))
+    updated["langfuse-sync"] = {
         "Stop": [
             {
                 "type": "command",
-                "command": desired_cmd,
+                "command": format_sync_cmd(script_path, "agy"),
                 "timeout": 10,
             }
         ]
     }
-    updated = json.loads(json.dumps(data))
 
-    for block_key in list(updated.keys()):
-        if block_key == "langfuse-sync":
-            continue
-        block = updated.get(block_key)
-        if not isinstance(block, dict):
-            continue
-        block_changed = False
-        for ev_name in list(block.keys()):
-            ev_list = block.get(ev_name)
-            if not isinstance(ev_list, list):
-                continue
-            filtered = [
-                h
-                for h in ev_list
-                if not (isinstance(h, dict) and is_sync_hook_cmd(h.get("command"), "agy"))
+    if polish_script is not None and polish_script.is_file():
+        _strip_agy_matches(updated, "polish-input", is_polish_hook_cmd)
+        updated["polish-input"] = {
+            "PreInvocation": [
+                {
+                    "type": "command",
+                    "command": format_polish_cmd(polish_script),
+                }
             ]
-            if len(filtered) != len(ev_list):
-                block_changed = True
-                if filtered:
-                    block[ev_name] = filtered
-                else:
-                    del block[ev_name]
-        if block_changed and not block:
-            del updated[block_key]
+        }
 
-    updated["langfuse-sync"] = desired_block
+    if global_hook_script is not None and global_hook_script.is_file():
+        _strip_agy_matches(
+            updated,
+            "harness-global",
+            lambda c: is_global_hook_cmd(c, "agy", "edit") or is_global_hook_cmd(c, "agy", "stop"),
+        )
+        updated["harness-global"] = {
+            "PostToolUse": [
+                {
+                    "matcher": AGY_EDIT_MATCHER,
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": format_global_hook_cmd(global_hook_script, "agy", "edit"),
+                        }
+                    ],
+                }
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": format_global_hook_cmd(global_hook_script, "agy", "stop"),
+                    "timeout": 120,
+                }
+            ],
+        }
+
     if cfg_path.is_file() and updated == data:
         return "unchanged"
     if apply:

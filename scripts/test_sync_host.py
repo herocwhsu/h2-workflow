@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -147,7 +148,8 @@ class TestSyncHost(unittest.TestCase):
 
             codex_cfg = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
             codex_cmds = [h["command"] for g in codex_cfg["hooks"]["Stop"] for h in g.get("hooks", [])]
-            self.assertIn("bash global-hook.sh codex stop", codex_cmds)
+            expected_global_hook = str((REPO_DIR / "hooks" / "global-hook.sh").resolve())
+            self.assertIn(f"bash {expected_global_hook} codex stop", codex_cmds)
             self.assertIn(f"python3 {expected_script} --hook-bg codex", codex_cmds)
 
             agy_cfg = json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
@@ -319,8 +321,9 @@ class TestSyncHost(unittest.TestCase):
 
             claude_cfg = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
             stop_cmds = [h["command"] for g in claude_cfg["hooks"]["Stop"] for h in g.get("hooks", [])]
-            expected = f"python3 {(REPO_DIR / 'scripts' / 'sync-cli-sessions.py').resolve()} --hook-bg claude"
-            self.assertEqual(stop_cmds, ["keep-me", expected])
+            expected_sync = f"python3 {(REPO_DIR / 'scripts' / 'sync-cli-sessions.py').resolve()} --hook-bg claude"
+            expected_stop = f"bash {(REPO_DIR / 'hooks' / 'global-hook.sh').resolve()} claude stop"
+            self.assertEqual(stop_cmds, ["keep-me", expected_sync, expected_stop])
 
     def test_models_preserve_other_providers_and_check_mode_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -855,6 +858,236 @@ class TestSyncHost(unittest.TestCase):
             )
             self.assertIn("profiles", res_off2["unchanged"])
             self.assertEqual(res_off2["changed"], [])
+
+    def test_cli_profile_skill_symlinks_sync_and_prune_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            # Seed Codex .system dir and a user-owned skill in ~/.claude/skills
+            (home / ".codex" / "skills" / ".system").mkdir(parents=True)
+            (home / ".codex" / "skills" / ".system" / "marker.txt").write_text("keep")
+            (home / ".claude" / "skills" / "my-custom-skill").mkdir(parents=True)
+            (home / ".claude" / "skills" / "jira").mkdir(parents=True)  # regular dir collides with work skill
+
+            # Seed fake obsidian external skill for private profile
+            obs_skill = pi_dir / "external-skills" / "obsidian" / "plugins" / "obsidian" / "skills" / "obsidian-markdown"
+            obs_skill.mkdir(parents=True)
+            (obs_skill / "SKILL.md").write_text("---\nname: obsidian-markdown\n---\n")
+
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                skip_hooks=True,
+                install_packages=False,
+                profiles=["work", "private"],
+            )
+            self.assertIn("claude-skills", res["changed"])
+            self.assertIn("codex-skills", res["changed"])
+            self.assertIn("agy-skills", res["changed"])
+            # Colliding regular directory in ~/.claude/skills/jira must be preserved with a warning
+            self.assertFalse((home / ".claude" / "skills" / "jira").is_symlink())
+            self.assertTrue((home / ".claude" / "skills" / "jira").is_dir())
+            self.assertTrue(any("jira" in w for w in res["warnings"]))
+            # Non-colliding skills linked across all 3 CLIs
+            for cli_skills in (
+                home / ".claude" / "skills",
+                home / ".codex" / "skills",
+                home / ".gemini" / "antigravity-cli" / "skills",
+            ):
+                self.assertTrue((cli_skills / "tmux-yank").is_symlink())
+                self.assertTrue((cli_skills / "apidog").is_symlink())
+                self.assertTrue((cli_skills / "ups").is_symlink())
+                self.assertTrue((cli_skills / "obsidian-markdown").is_symlink())
+            self.assertTrue((home / ".codex" / "skills" / "jira").is_symlink())
+
+            # Switch to work-only: private + obsidian links pruned, common + work + .system + custom kept
+            res2 = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                skip_hooks=True,
+                install_packages=False,
+                profiles=["work"],
+            )
+            self.assertIn("codex-skills", res2["changed"])
+            self.assertFalse((home / ".codex" / "skills" / "ups").exists())
+            self.assertFalse((home / ".codex" / "skills" / "obsidian-markdown").exists())
+            self.assertTrue((home / ".codex" / "skills" / "apidog").is_symlink())
+            self.assertTrue((home / ".codex" / "skills" / "tmux-yank").is_symlink())
+            self.assertTrue((home / ".codex" / "skills" / ".system" / "marker.txt").is_file())
+            self.assertTrue((home / ".claude" / "skills" / "my-custom-skill").is_dir())
+
+    def test_cli_polish_and_safety_hooks_migrate_legacy_paths_and_preserve_user_hooks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+
+            # Legacy ~/.claude/settings.json with user hooks + legacy agent-skills-setup hooks
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "hooks": {
+                            "UserPromptSubmit": [
+                                {"matcher": "", "hooks": [{"type": "command", "command": "python3 /Users/u/.claude/skills/utils/polish-input/lib/polish.py"}]},
+                                {"hooks": [{"type": "command", "command": "/Users/u/.config/iterm2/cc-status"}]},
+                            ],
+                            "PostToolUse": [
+                                {"hooks": [{"type": "command", "command": "/Users/u/.config/iterm2/cc-status"}]},
+                                {"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": 'bash "/Users/u/.agent-skills-setup/hooks/global-hook.sh" claude edit'}]},
+                            ],
+                            "SessionStart": [
+                                {"hooks": [{"type": "command", "command": "/Users/u/.config/iterm2/cc-status"}]},
+                                {"hooks": [{"type": "command", "command": 'bash "/Users/u/.agent-skills-setup/hooks/global-hook.sh" claude start'}]},
+                            ],
+                            "Stop": [
+                                {"hooks": [{"type": "command", "command": 'bash "/Users/u/.agent-skills-setup/hooks/global-hook.sh" claude stop', "timeout": 120}]},
+                            ],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Legacy ~/.codex/hooks.json
+            (home / ".codex" / "hooks.json").write_text(
+                json.dumps(
+                    {
+                        "hooks": {
+                            "UserPromptSubmit": [
+                                {"matcher": "", "hooks": [{"type": "command", "command": "python3 /Users/u/.codex/skills/utils/polish-input/lib/polish.py"}]}
+                            ],
+                            "PostToolUse": [
+                                {"matcher": "apply_patch|file_edit", "hooks": [{"type": "command", "command": 'bash "/Users/u/.agent-skills-setup/hooks/global-hook.sh" codex edit'}]}
+                            ],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Legacy ~/.gemini/config/hooks.json
+            (home / ".gemini" / "config" / "hooks.json").write_text(
+                json.dumps(
+                    {
+                        "polish-input": {
+                            "PreInvocation": [{"type": "command", "command": "python3 /Users/u/.gemini/antigravity-cli/skills/utils/polish-input/lib/polish.py"}]
+                        },
+                        "harness-global": {
+                            "PostToolUse": [{"matcher": "replace_file_content|write_to_file", "hooks": [{"type": "command", "command": 'bash "/Users/u/.agent-skills-setup/hooks/global-hook.sh" agy edit'}]}],
+                            "Stop": [{"type": "command", "command": 'bash "/Users/u/.agent-skills-setup/hooks/global-hook.sh" agy stop', "timeout": 120}],
+                        },
+                        "custom-block": {"Stop": [{"type": "command", "command": "echo keep"}]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                install_packages=False,
+            )
+            self.assertIn("claude-hooks", res["changed"])
+            self.assertIn("codex-hooks", res["changed"])
+            self.assertIn("agy-hooks", res["changed"])
+
+            polish_cmd = f"python3 {(REPO_DIR / 'scripts' / 'polish' / 'polish.py').resolve()}"
+            global_hook = (REPO_DIR / "hooks" / "global-hook.sh").resolve()
+
+            claude = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertNotIn("agent-skills-setup", json.dumps(claude))
+            ups_cmds = [h["command"] for g in claude["hooks"]["UserPromptSubmit"] for h in g.get("hooks", [])]
+            self.assertEqual(ups_cmds, [polish_cmd, "/Users/u/.config/iterm2/cc-status"])
+            ptu_cmds = [h["command"] for g in claude["hooks"]["PostToolUse"] for h in g.get("hooks", [])]
+            self.assertEqual(ptu_cmds, ["/Users/u/.config/iterm2/cc-status", f"bash {global_hook} claude edit"])
+            ss_cmds = [h["command"] for g in claude["hooks"]["SessionStart"] for h in g.get("hooks", [])]
+            self.assertEqual(ss_cmds, ["/Users/u/.config/iterm2/cc-status"])
+
+            codex = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertNotIn("agent-skills-setup", json.dumps(codex))
+            codex_ups = [h["command"] for g in codex["hooks"]["UserPromptSubmit"] for h in g.get("hooks", [])]
+            self.assertEqual(codex_ups, [polish_cmd])
+            codex_ptu = [h["command"] for g in codex["hooks"]["PostToolUse"] for h in g.get("hooks", [])]
+            self.assertEqual(codex_ptu, [f"bash {global_hook} codex edit"])
+
+            agy = json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertNotIn("agent-skills-setup", json.dumps(agy))
+            self.assertEqual(agy["polish-input"]["PreInvocation"][0]["command"], polish_cmd)
+            self.assertEqual(agy["harness-global"]["PostToolUse"][0]["hooks"][0]["command"], f"bash {global_hook} agy edit")
+            self.assertEqual(agy["harness-global"]["Stop"][0]["command"], f"bash {global_hook} agy stop")
+            self.assertEqual(agy["custom-block"]["Stop"][0]["command"], "echo keep")
+
+            # Second apply is completely idempotent
+            res2 = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                install_packages=False,
+            )
+            self.assertEqual(res2["changed"], [])
+
+    def test_outside_agent_disables_polish_and_polish_uses_pi_runtime_dir(self):
+        outside_src = (REPO_DIR / "scripts" / "outside_agent.py").read_text(encoding="utf-8")
+        self.assertIn('env["POLISH_DISABLE"] = "1"', outside_src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pi = pathlib.Path(tmp) / "pi-agent"
+            out = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    f'import sys; sys.path.insert(0, "{(REPO_DIR / "scripts" / "polish").resolve()}"); '
+                    'import polish, polish_engine; '
+                    'print(polish._state_dir()); print(polish_engine._state_dir()); print(polish_engine._KEYCHAIN_PREFIX)',
+                ],
+                env={**os.environ, "PI_CODING_AGENT_DIR": str(fake_pi)},
+                text=True,
+            ).strip().splitlines()
+            self.assertEqual(pathlib.Path(out[0]).resolve(), (fake_pi / "state" / "polish-input").resolve())
+            self.assertEqual(pathlib.Path(out[1]).resolve(), (fake_pi / "state" / "polish-input").resolve())
+            self.assertEqual(out[2], "agent-skills-setup")
+
+    def test_with_rules_links_all_installed_clis_without_overwriting_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            # Pre-existing ~/.claude/CLAUDE.md must NOT be overwritten
+            (home / ".claude" / "CLAUDE.md").write_text("# user rules\n", encoding="utf-8")
+
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                skip_hooks=True,
+                install_packages=False,
+                with_rules=True,
+            )
+            self.assertIn("rules-symlink", res["changed"])
+            self.assertTrue((pi_dir / "AGENTS.md").is_symlink())
+            self.assertTrue((home / ".codex" / "AGENTS.md").is_symlink())
+            self.assertTrue((home / ".gemini" / "GEMINI.md").is_symlink())
+            self.assertFalse((home / ".claude" / "CLAUDE.md").is_symlink())
+            self.assertEqual((home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8"), "# user rules\n")
 
 
 if __name__ == "__main__":

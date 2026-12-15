@@ -37,19 +37,24 @@ import site
 
 _KEYCHAIN_PREFIX = _repo_id(__file__)
 _GEMINI_SVC = f"{_KEYCHAIN_PREFIX}:gemini"
-_FALLBACK_STORE = f"~/.{_KEYCHAIN_PREFIX}/credentials.json"
+
+
+def _runtime_dirs() -> list[Path]:
+    primary = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent")
+    legacy = Path.home() / f".{_KEYCHAIN_PREFIX}"
+    return [primary] if primary == legacy else [primary, legacy]
 
 
 def _add_runtime_site_packages() -> None:
     """Add isolated runtime venv site-packages to sys.path so installed SDKs are importable."""
-    rt_dir = Path.home() / f".{_KEYCHAIN_PREFIX}"
-    for venv_name in ("venv", ".venv"):
-        vdir = rt_dir / venv_name
-        if vdir.is_dir():
-            sps = list(vdir.glob("lib/python*/site-packages")) + list(vdir.glob("Lib/site-packages"))
-            for sp in sps:
-                if sp.is_dir():
-                    site.addsitedir(str(sp))
+    for rt_dir in _runtime_dirs():
+        for venv_name in ("venv", ".venv"):
+            vdir = rt_dir / venv_name
+            if vdir.is_dir():
+                sps = list(vdir.glob("lib/python*/site-packages")) + list(vdir.glob("Lib/site-packages"))
+                for sp in sps:
+                    if sp.is_dir():
+                        site.addsitedir(str(sp))
 
 
 _add_runtime_site_packages()
@@ -78,7 +83,7 @@ def _unwrap(text: str) -> str:
 DEFAULT_MODEL = "claude-haiku-4-5"
 DEFAULT_TIMEOUT_MS = 3000
 DEFAULT_MAX_TOKENS = 1500
-DEFAULT_STATE_DIR = f"~/.{_KEYCHAIN_PREFIX}/state/polish-input"
+DEFAULT_STATE_DIR = str(_runtime_dirs()[0] / "state" / "polish-input")
 
 
 # ---------------------------------------------------------------------------
@@ -220,11 +225,14 @@ class AnthropicKeychainProvider(AuthProvider):
     def credential(self) -> str | None:
         try:
             user = "default"
-            config_path = Path(os.path.expanduser(f"~/.{_KEYCHAIN_PREFIX}/config.sh"))
-            if config_path.exists():
-                for line in config_path.read_text().splitlines():
-                    if line.startswith("ANTHROPIC_USER="):
-                        user = line.split("=", 1)[1].strip("\"' ")
+            for rt_dir in _runtime_dirs():
+                config_path = rt_dir / "config.sh"
+                if config_path.exists():
+                    for line in config_path.read_text().splitlines():
+                        if line.startswith("ANTHROPIC_USER="):
+                            user = line.split("=", 1)[1].strip("\"' ")
+                            break
+                    if user != "default":
                         break
 
             svc = f"{_KEYCHAIN_PREFIX}:anthropic"
@@ -265,10 +273,13 @@ class AnthropicKeychainProvider(AuthProvider):
             except FileNotFoundError:
                 pass
 
-            fb = Path(os.path.expanduser(_FALLBACK_STORE))
-            if fb.exists():
-                data = json.loads(fb.read_text())
-                return data.get(f"{svc}:{user}") or None
+            for rt_dir in _runtime_dirs():
+                fb = rt_dir / "credentials.json"
+                if fb.exists():
+                    data = json.loads(fb.read_text())
+                    val = data.get(f"{svc}:{user}")
+                    if val:
+                        return val
         except Exception:
             pass
         return None
@@ -284,11 +295,14 @@ class GeminiKeychainProvider(AuthProvider):
     def credential(self) -> str | None:
         try:
             user = "default"
-            config_path = Path(os.path.expanduser(f"~/.{_KEYCHAIN_PREFIX}/config.sh"))
-            if config_path.exists():
-                for line in config_path.read_text().splitlines():
-                    if line.startswith("GEMINI_USER="):
-                        user = line.split("=", 1)[1].strip("\"' ")
+            for rt_dir in _runtime_dirs():
+                config_path = rt_dir / "config.sh"
+                if config_path.exists():
+                    for line in config_path.read_text().splitlines():
+                        if line.startswith("GEMINI_USER="):
+                            user = line.split("=", 1)[1].strip("\"' ")
+                            break
+                    if user != "default":
                         break
 
             try:
@@ -328,10 +342,13 @@ class GeminiKeychainProvider(AuthProvider):
             except FileNotFoundError:
                 pass
 
-            fb = Path(os.path.expanduser(_FALLBACK_STORE))
-            if fb.exists():
-                data = json.loads(fb.read_text())
-                return data.get(f"{_GEMINI_SVC}:{user}") or None
+            for rt_dir in _runtime_dirs():
+                fb = rt_dir / "credentials.json"
+                if fb.exists():
+                    data = json.loads(fb.read_text())
+                    val = data.get(f"{_GEMINI_SVC}:{user}")
+                    if val:
+                        return val
         except Exception:
             pass
         return None
