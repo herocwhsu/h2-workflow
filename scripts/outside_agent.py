@@ -35,6 +35,8 @@ KINDS: dict[str, Kind] = {
     for k in (
         Kind("claude-kiro", "kiro", "claude"),
         Kind("codex-kiro", "kiro", "openai"),
+        Kind("claude-kiro-acp", "kiro-acp", "claude"),
+        Kind("codex-kiro-acp", "kiro-acp", "openai"),
         Kind("agy", "agy", "gemini"),
         Kind("claude", "claude", "claude"),
         Kind("codex", "codex", "openai"),
@@ -256,7 +258,48 @@ def _gateway_up() -> bool:
         return False
 
 
+def _acp_gateway_url() -> str:
+    return os.environ.get("OUTSIDE_AGENT_ACP_GATEWAY", "http://127.0.0.1:7789").rstrip("/")
+
+
+def _acp_gateway_up() -> bool:
+    import urllib.request
+
+    url = _acp_gateway_url() + "/health"
+    try:
+        with urllib.request.urlopen(url, timeout=1) as r:
+            return bool(r.status == 200)
+    except OSError:
+        return False
+
+
+def _read_kiro_proxy_key(env: dict[str, str]) -> str:
+    for var in ("KIRO_ACP_API_KEY", "KIRO_PROXY_KEY"):
+        if env.get(var):
+            return env[var]
+    if shutil.which("security", path=env.get("PATH")):
+        try:
+            r = subprocess.run(
+                ["security", "find-generic-password", "-s", "agent-skills-setup:kiro-gateway", "-a", "proxy-key", "-w"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except OSError:
+            pass
+    return ""
+
+
 def precheck(name: str, env: dict[str, str]) -> str | None:
+    if KINDS[name].group == "kiro-acp":
+        if not _acp_gateway_up():
+            return f"kiro-acp not answering on {_acp_gateway_url()}"
+        cli_bin = "claude" if name == "claude-kiro-acp" else "codex"
+        if not shutil.which(cli_bin, path=env.get("PATH")):
+            return f"{cli_bin} not on PATH"
+        return None
     if KINDS[name].group == "kiro":
         # The HTTP probe takes milliseconds; check it before paying for an interactive shell.
         if not _gateway_up():
@@ -495,6 +538,34 @@ def build_argv(
                 "-p",
                 prompt,
             ]
+    elif name == "claude-kiro-acp":
+        if allow_edits:
+            raise ValueError("claude-kiro-acp is read-only (ACP_TRUST_TOOLS=false)")
+        argv = ["claude", "--model", effective, "--permission-mode", "plan", "-p", prompt]
+    elif name == "codex-kiro-acp":
+        if allow_edits:
+            raise ValueError("codex-kiro-acp is read-only (ACP_TRUST_TOOLS=false)")
+        acp_url = _acp_gateway_url()
+        argv = [
+            "codex",
+            "exec",
+            "--skip-git-repo-check",
+            "-c",
+            "model_provider=kiro",
+            "-c",
+            "model_providers.kiro.name=Kiro",
+            "-c",
+            f"model_providers.kiro.base_url={acp_url}/v1",
+            "-c",
+            "model_providers.kiro.env_key=KIRO_PROXY_KEY",
+            "-c",
+            "model_providers.kiro.wire_api=responses",
+            "-m",
+            effective,
+            "-s",
+            "read-only",
+            prompt,
+        ]
     elif name == "claude":
         mode = "acceptEdits" if (purpose == "delegate" and allow_edits) else "plan"
         argv = [name, "--model", effective, "-p", "--permission-mode", mode, prompt]
@@ -542,6 +613,12 @@ def run_one(
     env = dict(os.environ)
     env["OUTSIDE_AGENT_PURPOSE"] = purpose
     env["POLISH_DISABLE"] = "1"
+    if KINDS[name].group == "kiro-acp":
+        acp_url = _acp_gateway_url()
+        key = _read_kiro_proxy_key(env)
+        env["ANTHROPIC_BASE_URL"] = acp_url
+        env["ANTHROPIC_API_KEY"] = key
+        env["KIRO_PROXY_KEY"] = key
     if KINDS[name].group != "kiro":
         for k in STRIP_ENV:
             env.pop(k, None)
@@ -824,7 +901,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         if a.model and a.agent != "agy":
             _say("--model needs --agent agy")
             return 2
-        if a.agent not in conf:
+        if a.agent not in conf and KINDS[a.agent].group != "kiro-acp":
             _say(f"--agent {a.agent} is not enabled in {conf_path()}")
             return 2
         conf = [a.agent]

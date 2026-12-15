@@ -60,6 +60,21 @@ class TestOutsideAgentTimeout(unittest.TestCase):
             order5, _ = self.mod.order_candidates(conf, {"last_used": bad}, now, "review", "gemini")
             self.assertEqual(order5, ["claude-kiro", "codex-kiro", "agy"])
 
+    def test_acp_agents_build_read_only_argv_and_refuse_edits(self):
+        self.mod.load_models()
+        c_argv = self.mod.build_argv("claude-kiro-acp", "review diff", "review", allow_edits=False)
+        self.assertEqual(c_argv[0], "claude")
+        self.assertIn("plan", c_argv)
+
+        x_argv = self.mod.build_argv("codex-kiro-acp", "review diff", "review", allow_edits=False)
+        self.assertEqual(x_argv[0], "codex")
+        self.assertIn("read-only", x_argv)
+        self.assertTrue(any("7789/v1" in a for a in x_argv))
+
+        for name in ("claude-kiro-acp", "codex-kiro-acp"):
+            with self.assertRaises(ValueError):
+                self.mod.build_argv(name, "edit", "delegate", allow_edits=True)
+
 
 if __name__ == "__main__":
     unittest.main()

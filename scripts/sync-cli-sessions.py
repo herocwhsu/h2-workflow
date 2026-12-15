@@ -319,6 +319,7 @@ def parse_claude_session(main_jsonl: pathlib.Path, capture: str = "sanitized") -
     cwd = ""
     git_branch = ""
     is_kiro = False
+    is_acp = False
 
     for r in rows:
         if r.get("sessionId") and session_id == main_jsonl.stem:
@@ -329,9 +330,13 @@ def parse_claude_session(main_jsonl: pathlib.Path, capture: str = "sanitized") -
             git_branch = str(r["gitBranch"])
         if r.get("type") == "api-request-route" and r.get("provider") == "customEndpoint":
             is_kiro = True
+            ep = str(r.get("endpoint") or r.get("baseUrl") or r.get("url") or "")
+            if ":7789" in ep:
+                is_acp = True
 
-    agent_tag = "claude-kiro" if is_kiro else "claude"
-    provider_prefix = "kiro-claude" if is_kiro else "anthropic"
+    agent_tag = "claude-kiro-acp" if (is_kiro and is_acp) else ("claude-kiro" if is_kiro else "claude")
+    provider_prefix = "kiro-claude-acp" if (is_kiro and is_acp) else ("kiro-claude" if is_kiro else "anthropic")
+    bridge_tag = "bridge:acp" if (is_kiro and is_acp) else ("bridge:http-gateway" if is_kiro else None)
     project = pathlib.Path(cwd).name if cwd else main_jsonl.parent.name
 
     # Partition rows into human prompt turns
@@ -470,6 +475,8 @@ def parse_claude_session(main_jsonl: pathlib.Path, capture: str = "sanitized") -
                 })
 
         tags = ["cli-sync", f"agent:{agent_tag}", f"project:{project}", f"provider:{provider_prefix}"]
+        if bridge_tag:
+            tags.append(bridge_tag)
         branch = turn["git_branch"]
         if branch:
             tags.append(f"work:{branch}")

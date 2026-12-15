@@ -103,7 +103,15 @@
       "better": "claude-opus-5.5",
       "normal": "claude-sonnet-5.5"
     },
+    "claude-kiro-acp": {
+      "better": "claude-opus-5.5",
+      "normal": "claude-sonnet-5.5"
+    },
     "codex-kiro": {
+      "better": "gpt-5.6-terra",
+      "normal": "gpt-6-luna"
+    },
+    "codex-kiro-acp": {
       "better": "gpt-5.6-terra",
       "normal": "gpt-6-luna"
     },
