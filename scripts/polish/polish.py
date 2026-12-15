@@ -72,10 +72,14 @@ def _reexec_in_runtime_venv() -> None:
     """
     if os.environ.get("POLISH_REEXEC"):
         return
+    cur_prefix = Path(sys.prefix).resolve()
     for rt_dir in _runtime_dirs():
         for venv_name in ("venv", ".venv"):
-            py = rt_dir / venv_name / "bin" / "python"
-            if py.exists() and Path(sys.prefix) != rt_dir / venv_name:
+            vdir = rt_dir / venv_name
+            py = vdir / "bin" / "python"
+            if py.exists():
+                if cur_prefix == vdir.resolve():
+                    return
                 os.environ["POLISH_REEXEC"] = "1"
                 try:
                     os.execv(str(py), [str(py), *sys.argv])
@@ -153,28 +157,34 @@ def _migrate_legacy_state(new_dir: Path) -> None:
     if _MIGRATED:
         return
     _MIGRATED = True
-    legacy_raw = os.environ.get("POLISH_OLD_STATE_DIR") or LEGACY_STATE_DIR
-    legacy = Path(os.path.expanduser(legacy_raw))
-    if legacy.resolve() == new_dir.resolve():
-        return
-    if not legacy.is_dir():
-        return
-    for name in ("debug.log",):
-        src = legacy / name
-        if not src.is_file():
+    override = os.environ.get("POLISH_OLD_STATE_DIR")
+    candidates = (
+        [Path(os.path.expanduser(override))]
+        if override
+        else [
+            Path.home() / f".{_repo_id(__file__)}" / "state" / "polish-input",
+            Path(os.path.expanduser(LEGACY_STATE_DIR)),
+        ]
+    )
+    for legacy in candidates:
+        if legacy.resolve() == new_dir.resolve() or not legacy.is_dir():
             continue
-        dst = new_dir / name
-        try:
-            if name == "debug.log" and dst.exists():
-                dst.write_text(dst.read_text() + src.read_text())
-            else:
-                src.replace(dst)
+        for name in ("debug.log",):
+            src = legacy / name
+            if not src.is_file():
+                continue
+            dst = new_dir / name
             try:
-                src.unlink()
-            except FileNotFoundError:
+                if name == "debug.log" and dst.exists():
+                    dst.write_text(dst.read_text() + src.read_text())
+                else:
+                    src.replace(dst)
+                try:
+                    src.unlink()
+                except FileNotFoundError:
+                    pass
+            except OSError:
                 pass
-        except OSError:
-            pass
 
 
 def _state_dir() -> Path:

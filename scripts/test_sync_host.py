@@ -926,6 +926,36 @@ class TestSyncHost(unittest.TestCase):
             self.assertTrue((home / ".codex" / "skills" / ".system" / "marker.txt").is_file())
             self.assertTrue((home / ".claude" / "skills" / "my-custom-skill").is_dir())
 
+            # User-owned symlink at skill target must NOT be overwritten
+            user_skill_src = pathlib.Path(tmp) / "user-skill-src"
+            user_skill_src.mkdir()
+            (home / ".claude" / "skills" / "apidog").unlink()
+            (home / ".claude" / "skills" / "apidog").symlink_to(user_skill_src)
+            # Symlinked CLI skills root must be skipped and never written into
+            ext_skills_dir = pathlib.Path(tmp) / "ext-skills-root"
+            ext_skills_dir.mkdir()
+            import shutil as _shutil
+
+            _shutil.rmtree(home / ".codex" / "skills")
+            (home / ".codex" / "skills").symlink_to(ext_skills_dir)
+
+            res3 = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                skip_hooks=True,
+                install_packages=False,
+                profiles=["work"],
+            )
+            self.assertEqual((home / ".claude" / "skills" / "apidog").resolve(), user_skill_src.resolve())
+            self.assertTrue(any("user-managed symlink" in w for w in res3["warnings"]))
+            self.assertIn("codex-skills", res3["skipped"])
+            self.assertEqual(list(ext_skills_dir.iterdir()), [])
+
     def test_cli_polish_and_safety_hooks_migrate_legacy_paths_and_preserve_user_hooks(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = self._make_fake_home(tmp)
@@ -1041,6 +1071,56 @@ class TestSyncHost(unittest.TestCase):
                 install_packages=False,
             )
             self.assertEqual(res2["changed"], [])
+
+            # Unrelated user polish.py is untouched; explicit polish=false/safety=false removes managed hooks
+            claude_data = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            claude_data["hooks"]["UserPromptSubmit"].append(
+                {"hooks": [{"type": "command", "command": "python3 /Users/u/my-skills/utils/polish-input/lib/polish.py"}]}
+            )
+            (home / ".claude" / "settings.json").write_text(json.dumps(claude_data), encoding="utf-8")
+
+            fake_repo = pathlib.Path(tmp) / "repo-disable-hooks"
+            (fake_repo / "scripts").mkdir(parents=True)
+            (fake_repo / "scripts" / "sync-cli-sessions.py").write_text("#!/usr/bin/env python3\n")
+            (fake_repo / "host-config.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "cliHooks": {
+                            "claude": {"enabled": True, "polish": False, "safety": False},
+                            "codex": {"enabled": True, "polish": False, "safety": False},
+                            "agy": {"enabled": True, "polish": False, "safety": False},
+                        },
+                    }
+                )
+            )
+            res_off = self.mod.sync_host(
+                repo_dir=fake_repo,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_models=True,
+                skip_env=True,
+                skip_shell_rc=True,
+                install_packages=False,
+            )
+            self.assertIn("claude-hooks", res_off["changed"])
+            self.assertIn("codex-hooks", res_off["changed"])
+            self.assertIn("agy-hooks", res_off["changed"])
+            claude_after = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            ups_after = [h["command"] for g in claude_after["hooks"]["UserPromptSubmit"] for h in g.get("hooks", [])]
+            self.assertEqual(
+                ups_after,
+                ["/Users/u/.config/iterm2/cc-status", "python3 /Users/u/my-skills/utils/polish-input/lib/polish.py"],
+            )
+            self.assertNotIn("global-hook.sh", json.dumps(claude_after))
+            codex_after = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertNotIn("polish.py", json.dumps(codex_after))
+            self.assertNotIn("global-hook.sh", json.dumps(codex_after))
+            agy_after = json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertNotIn("polish-input", agy_after)
+            self.assertNotIn("harness-global", agy_after)
+            self.assertIn("custom-block", agy_after)
 
     def test_outside_agent_disables_polish_and_polish_uses_pi_runtime_dir(self):
         outside_src = (REPO_DIR / "scripts" / "outside_agent.py").read_text(encoding="utf-8")

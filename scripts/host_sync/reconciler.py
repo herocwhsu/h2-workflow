@@ -424,6 +424,8 @@ def _sync_host_locked(
                 warnings,
                 polish_script=polish_script if agent_cfg.get("polish", False) else None,
                 global_hook_script=global_hook_script if agent_cfg.get("safety", False) else None,
+                remove_polish=(agent_cfg.get("polish") is False),
+                remove_safety=(agent_cfg.get("safety") is False),
             )
             if st == "changed":
                 changed.append(f"{agent}-hooks")
@@ -445,6 +447,8 @@ def _sync_host_locked(
                 warnings,
                 polish_script=polish_script if agy_cfg.get("polish", False) else None,
                 global_hook_script=global_hook_script if agy_cfg.get("safety", False) else None,
+                remove_polish=(agy_cfg.get("polish") is False),
+                remove_safety=(agy_cfg.get("safety") is False),
             )
             if st == "changed":
                 changed.append("agy-hooks")

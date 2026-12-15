@@ -372,6 +372,10 @@ def reconcile_cli_profile_skills(
         if not any(m.is_dir() for m in install_markers):
             skipped.append(f"{agent}-skills (not installed)")
             continue
+        if skills_dir.is_symlink():
+            warnings.append(f"{agent}-skills: {skills_dir} is a symlink; skipping")
+            skipped.append(f"{agent}-skills")
+            continue
 
         agent_changed = False
         if desired and apply:
@@ -385,6 +389,9 @@ def reconcile_cli_profile_skills(
                         continue
                 except OSError:
                     pass
+                if not _is_managed_skill_link(dst, managed_roots):
+                    warnings.append(f"{agent}-skills: {dst} is a user-managed symlink; skipping")
+                    continue
                 if apply:
                     dst.unlink()
                     dst.symlink_to(src)

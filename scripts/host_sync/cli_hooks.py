@@ -43,7 +43,7 @@ def is_sync_hook_cmd(cmd: Any, agent: str) -> bool:
 def is_polish_hook_cmd(cmd: Any) -> bool:
     if not isinstance(cmd, str):
         return False
-    return bool(re.search(r"\bpolish\.py\b", cmd))
+    return bool(re.search(r"(?:^|[\s/\"'])(?:skills/utils/polish-input/lib|scripts/polish)/polish\.py\b", cmd))
 
 
 def is_global_hook_cmd(cmd: Any, agent: str, event: str) -> bool:
@@ -174,6 +174,8 @@ def reconcile_grouped_cli_hooks(
     warnings: list[str],
     polish_script: Optional[pathlib.Path] = None,
     global_hook_script: Optional[pathlib.Path] = None,
+    remove_polish: bool = False,
+    remove_safety: bool = False,
 ) -> str:
     if not cfg_path.parent.is_dir():
         return "not-installed"
@@ -219,6 +221,9 @@ def reconcile_grouped_cli_hooks(
             matcher="",
         ):
             any_changed = True
+    elif remove_polish:
+        if _remove_grouped_hook_matches(hooks_root, "UserPromptSubmit", is_polish_hook_cmd):
+            any_changed = True
 
     if global_hook_script is not None and global_hook_script.is_file():
         edit_matcher = CLAUDE_EDIT_MATCHER if agent == "claude" else CODEX_EDIT_MATCHER
@@ -243,6 +248,20 @@ def reconcile_grouped_cli_hooks(
                 hooks_root,
                 "SessionStart",
                 lambda c: is_global_hook_cmd(c, "claude", "start"),
+            ):
+                any_changed = True
+    elif remove_safety:
+        if _remove_grouped_hook_matches(
+            hooks_root, "PostToolUse", lambda c, a=agent: is_global_hook_cmd(c, a, "edit")
+        ):
+            any_changed = True
+        if _remove_grouped_hook_matches(
+            hooks_root, "Stop", lambda c, a=agent: is_global_hook_cmd(c, a, "stop")
+        ):
+            any_changed = True
+        if agent == "claude":
+            if _remove_grouped_hook_matches(
+                hooks_root, "SessionStart", lambda c: is_global_hook_cmd(c, "claude", "start")
             ):
                 any_changed = True
 
@@ -313,6 +332,8 @@ def reconcile_agy_hooks(
     warnings: list[str],
     polish_script: Optional[pathlib.Path] = None,
     global_hook_script: Optional[pathlib.Path] = None,
+    remove_polish: bool = False,
+    remove_safety: bool = False,
 ) -> str:
     if not cfg_path.parent.is_dir():
         return "not-installed"
@@ -355,6 +376,8 @@ def reconcile_agy_hooks(
                 }
             ]
         }
+    elif remove_polish:
+        _strip_agy_matches(updated, "", is_polish_hook_cmd)
 
     if global_hook_script is not None and global_hook_script.is_file():
         _strip_agy_matches(
@@ -382,6 +405,12 @@ def reconcile_agy_hooks(
                 }
             ],
         }
+    elif remove_safety:
+        _strip_agy_matches(
+            updated,
+            "",
+            lambda c: is_global_hook_cmd(c, "agy", "edit") or is_global_hook_cmd(c, "agy", "stop"),
+        )
 
     if cfg_path.is_file() and updated == data:
         return "unchanged"
