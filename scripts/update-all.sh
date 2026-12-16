@@ -6,7 +6,7 @@
 #   bash scripts/update-all.sh --bump-external  # also move external skill pins to upstream HEAD
 #   bash scripts/update-all.sh --pi             # also update pi itself and model catalogs
 #   bash scripts/update-all.sh --clis           # also upgrade claude, codex, agy and kiro-cli, then re-run the permission tests
-#   bash scripts/update-all.sh --check          # preview only: no pull, no installs, no restarts
+#   bash scripts/update-all.sh --check          # preview only: no pull, no installs, no restarts; prints current vs latest versions
 #
 # Each step runs even if an earlier one failed; the exit code is 1 if any step failed.
 
@@ -34,6 +34,48 @@ cli_versions() {
     if command -v "$c" >/dev/null 2>&1; then echo "   $c: $("$c" --version 2>&1 | head -n1)"; else echo "   $c: not installed"; fi
   done
 }
+semver() { grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n1; }
+npm_latest() { command -v npm >/dev/null 2>&1 && timeout 30 npm view "$1" version 2>/dev/null | semver; }
+version_row() {
+  local name="$1" cur="$2" latest="$3" status
+  if [[ -z "$cur" ]]; then cur="-"; latest="-"; status="not installed"
+  elif [[ -z "$latest" ]]; then latest="?"; status="latest unknown"
+  elif [[ "$cur" == "$latest" ]]; then status="up to date"
+  else status="UPDATE AVAILABLE"; fi
+  printf '   %-22s %-12s %-12s %s\n' "$name" "$cur" "$latest" "$status"
+}
+cli_current() { command -v "$1" >/dev/null 2>&1 && "$1" --version 2>&1 | semver; }
+show_version_table() {
+  printf '   %-22s %-12s %-12s %s\n' tool current latest status
+  version_row pi "$(cli_current pi)" "$(npm_latest @earendil-works/pi-coding-agent)"
+  local pkg dir cur
+  for pkg in $(python3 - "$HERE/../host-config.json" <<'PY'
+import json, sys
+for p in json.load(open(sys.argv[1])).get("packages", []):
+    if isinstance(p, str) and p.startswith("npm:"):
+        print(p[4:])
+PY
+  ); do
+    cur=""
+    for dir in "$AGENT_DIR/npm/node_modules/$pkg" "$(npm root -g 2>/dev/null)/$pkg"; do
+      [[ -f "$dir/package.json" ]] && { cur="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$dir/package.json" 2>/dev/null)"; break; }
+    done
+    version_row "$pkg" "$cur" "$(npm_latest "$pkg")"
+  done
+  version_row claude "$(cli_current claude)" "$(npm_latest @anthropic-ai/claude-code)"
+  version_row codex "$(cli_current codex)" "$(npm_latest @openai/codex)"
+  version_row agy "$(cli_current agy)" ""
+  local kiro_out kiro_cur kiro_latest
+  kiro_cur="$(cli_current kiro-cli)"
+  if [[ -n "$kiro_cur" ]]; then
+    kiro_out="$(timeout 60 kiro-cli update --check 2>&1 || true)"
+    if grep -qi "current version" <<<"$kiro_out"; then kiro_latest="$kiro_cur"
+    else kiro_latest="$(grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' <<<"$kiro_out" | grep -vx "$kiro_cur" | head -n1)"; fi
+  fi
+  version_row kiro-cli "$kiro_cur" "${kiro_latest:-}"
+  echo "   (agy has no way to query its latest version; run \`agy update\` to check)"
+}
+
 update_clis() {
   local c rc=0
   for c in "${CLI_NAMES[@]}"; do
@@ -57,7 +99,7 @@ step() {
 if [[ $CHECK -eq 1 ]]; then
   step "sync host (preview)" python3 "$HERE/sync-host.py" --check
   [[ $BUMP -eq 1 ]] && step "external skills (preview)" python3 "$HERE/bump-external-skills.py" --check
-  if [[ $CLIS -eq 1 ]]; then echo "==> CLI versions"; cli_versions; kiro-cli update --check 2>/dev/null || true; fi
+  echo "==> versions"; show_version_table
   echo "(preview only: Pi packages, kiro-gateway and kiro-acp were not touched)"
 else
   [[ $BUMP -eq 1 ]] && step "bump external skills" python3 "$HERE/bump-external-skills.py"

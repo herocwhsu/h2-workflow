@@ -70,7 +70,7 @@ class TestUpdateAllScript(unittest.TestCase):
         for c in ("claude", "codex", "agy", "kiro-cli"):
             f = self.bin / c
             rc = 1 if c in failing else 0
-            f.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && {{ echo {c} 1.0; exit 0; }}\necho \"{c} $*\" >> {self.log}\nexit {rc}\n")
+            f.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && {{ echo {c} 1.0.0; exit 0; }}\necho \"{c} $*\" >> {self.log}\nexit {rc}\n")
             f.chmod(0o755)
         for m in ("test_outside_agent_permissions", "test_outside_agent_sandbox"):
             (self.scripts / f"{m}.py").write_text(
@@ -133,12 +133,23 @@ class TestUpdateAllScript(unittest.TestCase):
         self.assertIn("test_outside_agent_sandbox", calls)
         self.assertIn("update CLIs", r.stderr)
 
-    def test_check_with_clis_only_reports_versions(self):
+    def test_check_prints_current_and_latest_and_never_installs(self):
         self.fake_clis()
-        r, calls = self.run_script("--check", "--clis")
-        self.assertIn("kiro-cli: kiro-cli 1.0", r.stdout)
+        npm = self.bin / "npm"
+        npm.write_text('#!/bin/sh\n[ "$1" = view ] && case "$2" in @anthropic-ai/claude-code) echo 2.0.0;; @openai/codex) echo 1.0.0;; *) echo 3.0.0;; esac\n')
+        npm.chmod(0o755)
+        r, calls = self.run_script("--check")
+        rows = {l.split()[0]: l.split() for l in r.stdout.splitlines() if l.startswith("   ") and len(l.split()) >= 4}
+        self.assertEqual(rows["claude"][1:3], ["1.0.0", "2.0.0"])
+        self.assertIn("UPDATE", r.stdout.split("claude", 1)[1].splitlines()[0])
+        self.assertEqual(rows["codex"][1:4], ["1.0.0", "1.0.0", "up"])
+        self.assertEqual(rows["agy"][2], "?")
         self.assertNotIn("claude update", calls)
-        self.assertIn("kiro-cli update --check", calls)
+        self.assertNotIn("codex update", calls)
+
+    def test_check_marks_missing_tools_and_unreachable_registry(self):
+        r, _ = self.run_script("--check")
+        self.assertRegex(r.stdout, r"kiro-cli\s+-\s+-\s+not installed")
 
     def test_unknown_option_exits_2(self):
         self.assertEqual(self.run_script("--nope")[0].returncode, 2)
