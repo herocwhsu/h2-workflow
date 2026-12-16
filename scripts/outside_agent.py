@@ -619,7 +619,7 @@ def run_one(
         env["ANTHROPIC_BASE_URL"] = acp_url
         env["ANTHROPIC_API_KEY"] = key
         env["KIRO_PROXY_KEY"] = key
-    if KINDS[name].group != "kiro":
+    if KINDS[name].group not in ("kiro", "kiro-acp"):
         for k in STRIP_ENV:
             env.pop(k, None)
     # Own session so a timeout can kill grandchildren that would otherwise hold the pipes open.

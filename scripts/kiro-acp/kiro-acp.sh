@@ -95,12 +95,12 @@ cmd_start() {
     nohup uv run main.py > "$LOG_FILE" 2>&1 &
     echo $! > "$PID_FILE"
   )
-  for _ in $(seq 1 25); do
+  for _ in $(seq 1 60); do
     if curl -sf "http://$HOST:$PORT/health" >/dev/null 2>&1; then
       echo "Started kiro-acp (pid=$(cat "$PID_FILE"), http://$HOST:$PORT)"
       return 0
     fi
-    sleep 0.4
+    sleep 0.5
   done
   echo "error: kiro-acp did not pass /health on http://$HOST:$PORT (check $LOG_FILE)" >&2
   return 1
