@@ -1498,6 +1498,24 @@ def cmd_allow_agy(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sandbox_profile(a: argparse.Namespace) -> int:
+    """Print the sandbox-exec profile for the git repo containing --cwd (used by the Pi subagent extension)."""
+    if not sandbox_available():
+        _say("sandbox-exec is not available on this host")
+        return 3
+    repo = _repo_root(a.cwd)
+    if repo is None:
+        _say(f"{a.cwd or os.getcwd()} is not inside a git repository")
+        return 3
+    try:
+        argv = sandbox_wrap(["true"], Path(repo))
+    except ValueError as e:
+        _say(str(e))
+        return 3
+    sys.stdout.write(argv[2])
+    return 0
+
+
 def _positive_int(s: str) -> int:
     try:
         n = int(s)
@@ -1563,6 +1581,8 @@ def main(argv: list[str]) -> int:
     s = sub.add_parser("reset")
     s.add_argument("target", nargs="?")
     sub.add_parser("allow-agy")
+    sp = sub.add_parser("sandbox-profile")
+    sp.add_argument("--cwd")
     a = p.parse_args(argv)
     return {
         "run": cmd_run,
@@ -1570,6 +1590,7 @@ def main(argv: list[str]) -> int:
         "status": cmd_status,
         "reset": cmd_reset,
         "allow-agy": cmd_allow_agy,
+        "sandbox-profile": cmd_sandbox_profile,
     }[a.cmd](a)
 
 

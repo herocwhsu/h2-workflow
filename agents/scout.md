@@ -2,6 +2,7 @@
 name: scout
 description: Fast recon specialist that gathers external context (Slack, Jira, GitHub, Confluence, Apidog) and codebase files into a compact brief
 tools: read, grep, find, ls, bash
+sandbox: readonly-repo
 model: kiro-claude/claude-sonnet-5.5, antigravity/gemini-4-hydrogen, anthropic/claude-sonnet-4-5
 thinking: low
 ---

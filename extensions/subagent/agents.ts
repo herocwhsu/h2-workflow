@@ -24,6 +24,8 @@ export interface AgentConfig {
 	name: string;
 	description: string;
 	tools?: string[];
+	/** `readonly-repo`: run under the OS sandbox that write-protects the git repo (macOS). */
+	sandbox?: "readonly-repo";
 	/** Ordered fallback list of `provider/modelId` or `modelId` specs. */
 	models?: string[];
 	thinking?: ThinkingLevel;
@@ -41,6 +43,7 @@ type AgentFrontmatter = {
 	name?: unknown;
 	description?: unknown;
 	tools?: unknown;
+	sandbox?: unknown;
 	model?: unknown;
 	thinking?: unknown;
 };
@@ -106,6 +109,7 @@ function loadAgentsFromDir(dir: string, source: AgentSource): AgentConfig[] {
 			name: frontmatter.name,
 			description: frontmatter.description,
 			tools: parseStringList(frontmatter.tools),
+			sandbox: frontmatter.sandbox === "readonly-repo" ? "readonly-repo" : undefined,
 			models: parseStringList(frontmatter.model),
 			thinking: parseThinking(frontmatter.thinking),
 			systemPrompt: body,

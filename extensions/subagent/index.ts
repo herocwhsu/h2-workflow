@@ -12,10 +12,11 @@
  * Uses JSON mode to capture structured output from subagents.
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -310,6 +311,24 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	return { command: "pi", args };
 }
 
+function outsideAgentScript(): string {
+	return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "scripts", "outside-agent.sh");
+}
+
+/** SBPL profile that write-protects the git repo containing `cwd`; throws if it cannot be built. */
+export function readonlyRepoProfile(cwd: string): string {
+	try {
+		return execFileSync(process.env.OUTSIDE_AGENT_SH ?? outsideAgentScript(), ["sandbox-profile", "--cwd", cwd], {
+			encoding: "utf-8",
+			stdio: ["ignore", "pipe", "pipe"],
+			timeout: 30000,
+		});
+	} catch (error) {
+		const e = error as { stderr?: string; message?: string };
+		throw new Error((e.stderr || e.message || "sandbox profile failed").trim());
+	}
+}
+
 type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
 
 interface DispatchDefaults {
@@ -469,7 +488,20 @@ async function runSingleAgent(
 		emitUpdate();
 		let wasAborted = false;
 		const outcome = await new Promise<ProcessOutcome>((resolve) => {
-			const invocation = getPiInvocation(args);
+			let invocation = getPiInvocation(args);
+			if (agent.sandbox === "readonly-repo" && process.platform !== "darwin") {
+				currentResult.stderr += `warning: ${agent.name} asks for a read-only repo sandbox, which is only implemented on macOS; running without it\n`;
+			} else if (agent.sandbox === "readonly-repo") {
+				try {
+					invocation = {
+						command: "sandbox-exec",
+						args: ["-p", readonlyRepoProfile(effectiveCwd), invocation.command, ...invocation.args],
+					};
+				} catch (error) {
+					resolve({ code: null, signal: null, spawnError: new Error(`${agent.name} needs a read-only sandbox: ${(error as Error).message}`) });
+					return;
+				}
+			}
 			let settled = false;
 			let exited = false;
 			let closed = false;

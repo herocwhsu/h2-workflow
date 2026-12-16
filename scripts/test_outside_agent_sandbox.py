@@ -211,6 +211,36 @@ class TestSandboxEscapes(unittest.TestCase):
         self.assertIn("git repository", out)
 
 
+@unittest.skipUnless(sys.platform == "darwin", "sandbox-exec is macOS only")
+class TestSandboxProfileCommand(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=str(pathlib.Path.home()))
+        self.repo = make_repo(pathlib.Path(os.path.realpath(self.tmp.name)))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, cwd):
+        return subprocess.run([sys.executable, str(SCRIPT_PATH), "sandbox-profile", "--cwd", str(cwd)], capture_output=True, text=True)
+
+    def test_prints_a_profile_that_protects_the_repo_root_from_a_subdirectory(self):
+        sub = self.repo / "target"
+        r = self.run_cli(sub)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        w = subprocess.run(["sandbox-exec", "-p", r.stdout, "sh", "-c", "echo x > m.py"], cwd=self.repo, capture_output=True)
+        self.assertNotEqual(w.returncode, 0)
+        ok = subprocess.run(["sandbox-exec", "-p", r.stdout, "sh", "-c", "git status --short && echo x > target/o"], cwd=self.repo, capture_output=True)
+        self.assertEqual(ok.returncode, 0)
+
+    def test_refuses_with_exit_3_outside_a_repository(self):
+        plain = pathlib.Path(os.path.realpath(self.tmp.name)) / "plain"
+        plain.mkdir()
+        r = self.run_cli(plain)
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("git repository", r.stderr)
+
+
 class TestExecArgv(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()

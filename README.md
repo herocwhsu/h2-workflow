@@ -81,6 +81,10 @@ Canonical IDs are `<runner>:<family>`. Legacy names still work everywhere (`--ag
 | `agy` | Antigravity CLI | `agy:gemini` (`agy`) | yes |
 | `direct` | official CLI login | `direct:claude` (`claude`), `direct:gpt` (`codex`) | yes, if the CLI is installed |
 
+### Pi subagents
+
+Agent files in `agents/*.md` list `tools:` that Pi enforces. `bash` can write, so the three agents that have it (`scout`, `reviewer-claude`, `reviewer-codex`) also set `sandbox: readonly-repo`. The `subagent` extension then starts their `pi` process under the same `sandbox-exec` profile as `outside-agent.sh run --allow-exec` (`outside-agent.sh sandbox-profile --cwd <dir>` prints it). Probed with a subagent on macOS: `echo x > file` in the repo was denied, a write outside the repo and `git log` succeeded, and the same agent without the field wrote the file. On macOS an agent with this field refuses to start outside a git repository. On other systems it runs unsandboxed and the result carries a warning. `planner` has no `bash` and `tdd-worker` edits by design.
+
 ### What each purpose may do
 
 | Purpose | Tools | Writes |

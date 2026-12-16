@@ -75,5 +75,29 @@ class TestNonWritingPurposesAreReadOnly(unittest.TestCase):
         self.assertIn("workspace-write", flat(self.mod.build_argv("kiro-gw:gpt", "p", "delegate", True)))
 
 
+class TestPiSubagentDefinitions(unittest.TestCase):
+    AGENTS = SCRIPT_PATH.parent.parent / "agents"
+
+    @staticmethod
+    def front(path):
+        head = path.read_text(encoding="utf-8").split("---", 2)[1]
+        return dict(line.split(":", 1) for line in head.strip().splitlines() if ":" in line)
+
+    def test_only_agents_that_may_edit_can_use_bash_without_the_repo_sandbox(self):
+        for f in sorted(self.AGENTS.glob("*.md")):
+            meta = {k.strip(): v.strip() for k, v in self.front(f).items()}
+            tools = {t.strip() for t in meta.get("tools", "").split(",")}
+            if "bash" in tools and not tools & {"edit", "write"}:
+                self.assertEqual(meta.get("sandbox"), "readonly-repo", f"{f.name} has bash but can write to the repo")
+
+    def test_agents_that_edit_declare_no_sandbox(self):
+        meta = {k.strip(): v.strip() for k, v in self.front(self.AGENTS / "tdd-worker.md").items()}
+        self.assertNotIn("sandbox", meta)
+
+    def test_planner_stays_free_of_bash(self):
+        meta = {k.strip(): v.strip() for k, v in self.front(self.AGENTS / "planner.md").items()}
+        self.assertNotIn("bash", meta["tools"])
+
+
 if __name__ == "__main__":
     unittest.main()
