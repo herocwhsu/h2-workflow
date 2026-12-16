@@ -7,7 +7,7 @@
  *
  * No OAuth tokens are reused: each outside agent runs as its own official CLI.
  *
- * Tool:    outside_agent { purpose, prompt, runner?, family?, agent?, model?, effort?, allowEdits?, timeout?, cwd?, rubric? }
+ * Tool:    outside_agent { purpose, prompt, runner?, family?, agent?, model?, effort?, allowEdits?, allowExec?, timeout?, cwd?, rubric? }
  * Command: /outside [status | delegate|review|investigate <prompt>]
  *
  * Env:
@@ -66,6 +66,7 @@ interface RunArgs {
 	model?: string;
 	effort?: string;
 	allowEdits?: boolean;
+	allowExec?: boolean;
 	timeout?: number;
 	cwd: string;
 	rubric?: boolean;
@@ -75,6 +76,7 @@ export function buildArgv(a: RunArgs): string[] {
 	const argv = ["run", "--purpose", a.purpose, "--from", a.from, "--cwd", a.cwd];
 	if (a.timeout !== undefined) argv.push("--timeout", String(effectiveTimeout(a.purpose, a.timeout)));
 	if (a.allowEdits) argv.push("--allow-edits");
+	if (a.allowExec) argv.push("--allow-exec");
 	if (a.runner) argv.push("--runner", a.runner);
 	if (a.family) argv.push("--family", a.family);
 	if (a.agent) argv.push("--agent", a.agent);
@@ -171,6 +173,7 @@ export default function (pi: ExtensionAPI) {
 			model: Type.Optional(Type.String({ description: "agy model name; runs agy only" })),
 			effort: Type.Optional(StringEnum(["low", "medium", "high", "xhigh", "max"] as const, { description: "agy effort; needs model" })),
 			allowEdits: Type.Optional(Type.Boolean({ description: "Let a delegate edit files. Default false" })),
+			allowExec: Type.Optional(Type.Boolean({ description: "review only: let the reviewer run commands (tests, scripts) with the repo write-protected by an OS sandbox (macOS). Default false" })),
 			timeout: Type.Optional(Type.Number({ description: "Seconds per agent (default and minimum 1200)" })),
 			cwd: Type.Optional(Type.String({ description: "Working directory (default: session cwd)" })),
 			rubric: Type.Optional(Type.Boolean({ description: "Append evaluator rubric (review only)" })),
@@ -189,6 +192,7 @@ export default function (pi: ExtensionAPI) {
 					model: params.model,
 					effort: params.effort,
 					allowEdits: params.allowEdits,
+					allowExec: params.allowExec,
 					timeout: params.timeout,
 					cwd: params.cwd ? path.resolve(ctx.cwd, params.cwd) : ctx.cwd,
 					rubric: params.rubric,

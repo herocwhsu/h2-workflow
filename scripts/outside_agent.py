@@ -342,8 +342,13 @@ def precheck(
     env: dict[str, str],
     purpose: str = "review",
     allow_edits: bool = False,
+    allow_exec: bool = False,
 ) -> str | None:
     name = resolve_agent(name)
+    if allow_exec and purpose == "review" and KINDS[name].group == "kiro-acp":
+        return "kiro-acp cannot run commands (ACP_TRUST_TOOLS=false is global)"
+    if allow_exec and purpose == "review" and not sandbox_available():
+        return "--allow-exec needs sandbox-exec (macOS); not available on this host"
     if KINDS[name].group == "kiro-cli":
         if not shutil.which("kiro-cli", path=env.get("PATH")):
             return "kiro-cli not on PATH"
@@ -558,8 +563,10 @@ def build_argv(
     allow_edits: bool,
     model: str | None = None,
     effort: str | None = None,
+    allow_exec: bool = False,
 ) -> list[str]:
     name = resolve_agent(name)
+    exec_ok = purpose == "investigate" or (purpose == "review" and allow_exec)
     effective = model or model_for(name, purpose)
     if effective is None:
         raise ValueError(f"no model in table for {name} {purpose}")
@@ -567,7 +574,7 @@ def build_argv(
     # model gets --effort only when one was asked for.
     chosen = ["--model", effective, *(["--effort", effort] if effort else [])]
     if KINDS[name].runner == "kiro-cli":
-        if purpose == "investigate":
+        if exec_ok:
             trust = "fs_read,grep,glob,execute_bash"
         elif purpose == "delegate" and allow_edits:
             trust = "fs_read,fs_write,grep,glob,execute_bash"
@@ -585,38 +592,34 @@ def build_argv(
         ]
     elif name == "kiro-gw:claude":
         gw_alias = _KIRO_GW_ALIAS[name]
-        if purpose == "review":
+        # --permission-mode default: a user's defaultMode (e.g. bypassPermissions in
+        # ~/.claude/settings.json) would otherwise make --allowedTools restrict nothing.
+        if exec_ok:
             argv = [
                 gw_alias,
                 "--model",
                 effective,
-                "--allowedTools",
-                ",".join(f"Bash(git {c} *)" for c in _REVIEW_GIT)
-                + ",Bash(cat *),Bash(grep *),Read,Glob,Grep",
-                "--disallowedTools",
-                "Bash(git *--out*)",
-                "-p",
-                prompt,
-            ]
-        elif purpose == "investigate":
-            argv = [
-                gw_alias,
-                "--model",
-                effective,
+                "--permission-mode",
+                "default",
                 "--allowedTools",
                 "Bash,Read,Glob,Grep",
                 "-p",
                 prompt,
             ]
-        elif allow_edits:
+        elif purpose == "delegate" and allow_edits:
             argv = [gw_alias, "--model", effective, "-p", "--dangerously-skip-permissions", prompt]
         else:
             argv = [
                 gw_alias,
                 "--model",
                 effective,
+                "--permission-mode",
+                "default",
                 "--allowedTools",
-                "Bash,Read,Glob,Grep",
+                ",".join(f"Bash(git {c} *)" for c in _REVIEW_GIT)
+                + ",Bash(cat *),Bash(grep *),Read,Glob,Grep",
+                "--disallowedTools",
+                "Bash(git *--out*)",
                 "-p",
                 prompt,
             ]
@@ -649,12 +652,15 @@ def build_argv(
             prompt,
         ]
     elif name == "direct:claude":
-        mode = "acceptEdits" if (purpose == "delegate" and allow_edits) else "plan"
-        argv = ["claude", "--model", effective, "-p", "--permission-mode", mode, prompt]
+        if exec_ok:
+            argv = ["claude", "--model", effective, "--permission-mode", "default", "--allowedTools", "Bash,Read,Glob,Grep", "-p", prompt]
+        else:
+            mode = "acceptEdits" if (purpose == "delegate" and allow_edits) else "plan"
+            argv = ["claude", "--model", effective, "-p", "--permission-mode", mode, prompt]
     elif name == "kiro-gw:gpt":
         gw_alias = _KIRO_GW_ALIAS[name]
         codex_head = ["exec", "--skip-git-repo-check", "-m", effective]
-        if purpose == "investigate":
+        if exec_ok:
             argv = [gw_alias, *codex_head, "-s", "danger-full-access", prompt]
         elif purpose == "delegate" and allow_edits:
             argv = [gw_alias, *codex_head, "-s", "workspace-write", prompt]
@@ -662,25 +668,98 @@ def build_argv(
             argv = [gw_alias, *codex_head, "-s", "read-only", prompt]
     elif name == "direct:gpt":
         codex_head = ["exec", "--skip-git-repo-check", "-m", effective]
-        if purpose == "investigate":
+        if exec_ok:
             argv = ["codex", *codex_head, "-s", "danger-full-access", prompt]
         elif purpose == "delegate" and allow_edits:
             argv = ["codex", *codex_head, "-s", "workspace-write", prompt]
         else:
             argv = ["codex", *codex_head, "-s", "read-only", prompt]
-    elif purpose == "review":
-        # Headless agy refuses any tool outside the allowlist in its settings.json
-        # (written by `outside-agent.sh allow-agy`) and then ends the run with no output, so the prompt steers it
-        # off tests and scripts.
-        argv = ["agy", *chosen, "-p", f"{AGY_REVIEW_NOTE}\n\n{prompt}"]
     elif purpose == "investigate":
         argv = ["agy", "--dangerously-skip-permissions", *chosen, "-p", prompt]
+    elif purpose == "review" and allow_exec:
+        settings = json.dumps({"permissions": {"allow": ["command(regex:^.*$)"]}})
+        argv = ["agy", "--mode", "plan", "--settings", settings, *chosen, "-p", prompt]
+    elif purpose == "delegate" and allow_edits:
+        argv = ["agy", "--dangerously-skip-permissions", "--mode", "accept-edits", *chosen, "-p", prompt]
     else:
-        perm = ["--mode", "accept-edits" if allow_edits else "plan"]
-        argv = ["agy", "--dangerously-skip-permissions", *perm, *chosen, "-p", prompt]
+        # --mode plan with --settings makes the session allowlist replace the global
+        # ~/.gemini/antigravity-cli/settings.json one (probed 2026-12-16): shell commands outside it
+        # and the file-write tool are refused. Without these flags an unlisted `touch` ran.
+        settings = json.dumps({"permissions": {"allow": list(AGY_REVIEW_ALLOW)}})
+        note = f"{AGY_REVIEW_NOTE}\n\n{prompt}" if purpose == "review" else prompt
+        argv = ["agy", "--mode", "plan", "--settings", settings, *chosen, "-p", note]
     if KINDS[name].group == "kiro":
         return [_shell(), "-i", "-c", shlex.join(argv)]
     return argv
+
+
+SANDBOX_SKIP_NAMES = (".git",)
+
+
+def sandbox_available() -> bool:
+    return sys.platform == "darwin" and shutil.which("sandbox-exec") is not None
+
+
+def _writable_ignored_dirs(root: Path) -> list[str]:
+    """Git-ignored directories (build output, caches) that stay writable; never .env* or files."""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        rel = line.strip()
+        if not rel.endswith("/"):
+            continue
+        parts = rel.rstrip("/").split("/")
+        if any(p.startswith(".env") or p in SANDBOX_SKIP_NAMES for p in parts):
+            continue
+        out.append(rel.rstrip("/"))
+    return out
+
+
+def _sbpl_quote(path: str) -> str:
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def sandbox_profile(root: Path) -> str:
+    """macOS profile: the repo is read-only except git-ignored directories; everything else is writable."""
+    real = Path(os.path.realpath(root))
+    rules = ["(version 1)", "(allow default)", f"(deny file-write* (subpath {_sbpl_quote(str(real))}))"]
+    for rel in _writable_ignored_dirs(real):
+        rules.append(f"(allow file-write* (subpath {_sbpl_quote(str(real / rel))}))")
+    return "".join(rules)
+
+
+def sandbox_wrap(argv: list[str], root: Path) -> list[str]:
+    real = Path(os.path.realpath(root))
+    home = Path(os.path.realpath(Path.home()))
+    if real == home or real in home.parents:
+        # Denying writes under HOME would also block the CLI's own state directories.
+        raise ValueError(f"refusing to sandbox {real}: it contains your home directory")
+    return ["sandbox-exec", "-p", sandbox_profile(root), *argv]
+
+
+def _status_snapshot(root: str | None) -> str | None:
+    if not root:
+        return None
+    try:
+        r = subprocess.run(
+            ["git", "-C", root, "status", "--porcelain=v1", "-uall"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return r.stdout if r.returncode == 0 else None
 
 
 def run_one(
@@ -692,6 +771,7 @@ def run_one(
     cwd: str | None,
     model: str | None = None,
     effort: str | None = None,
+    allow_exec: bool = False,
 ) -> tuple[str, str]:
     env = dict(os.environ)
     env["OUTSIDE_AGENT_PURPOSE"] = purpose
@@ -705,10 +785,25 @@ def run_one(
     if KINDS[name].group not in ("kiro", "kiro-acp"):
         for k in STRIP_ENV:
             env.pop(k, None)
+    argv = build_argv(name, prompt, purpose, allow_edits, model, effort, allow_exec)
+    exec_run = purpose == "investigate" or (purpose == "review" and allow_exec)
+    repo = _repo_root(cwd)
+    before = None
+    if exec_run:
+        if not sandbox_available():
+            if purpose == "review":
+                return "error", "--allow-exec needs sandbox-exec (macOS); not available on this host"
+            print("[outside-agent] warning: no OS sandbox on this host; investigate runs unrestricted", file=sys.stderr)
+        else:
+            try:
+                argv = sandbox_wrap(argv, Path(repo or cwd or os.getcwd()))
+            except ValueError as e:
+                return "error", str(e)
+            before = _status_snapshot(repo)
     # Own session so a timeout can kill grandchildren that would otherwise hold the pipes open.
     try:
         proc = subprocess.Popen(
-            build_argv(name, prompt, purpose, allow_edits, model, effort),
+            argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
@@ -749,6 +844,8 @@ def run_one(
     finally:
         for signum, h in prev.items():
             signal.signal(signum, h)
+    if before is not None and _status_snapshot(repo) != before:
+        return "error", f"workspace {repo} changed during {purpose}; discarding the result"
     if proc.returncode == 0 and not (stdout or "").strip() and (stderr or "").strip():
         # A headless agy that hit a refused tool exits 0 and names the permission on stderr.
         return "error", ESC_RE.sub("", stderr).strip()
@@ -1053,7 +1150,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             notes.append(f"{name}({no_model})")
             _log_attempt(name, a.purpose, a.from_, "skipped", 0, no_model, cwd=a.cwd)
             continue
-        why = precheck(name, env, purpose=a.purpose, allow_edits=a.allow_edits)
+        why = precheck(name, env, purpose=a.purpose, allow_edits=a.allow_edits, allow_exec=getattr(a, "allow_exec", False))
         if why:
             notes.append(f"{name}(precheck: {why})")
             _log_attempt(name, a.purpose, a.from_, "skipped", 0, why, cwd=a.cwd, model=model)
@@ -1061,7 +1158,8 @@ def cmd_run(a: argparse.Namespace) -> int:
         started = time.monotonic()
         try:
             cls, out = run_one(
-                name, prompt, a.purpose, a.allow_edits, a.timeout, a.cwd, model, a.effort
+                name, prompt, a.purpose, a.allow_edits, a.timeout, a.cwd, model, a.effort,
+                getattr(a, "allow_exec", False),
             )
         except BaseException:
             _log_attempt(
@@ -1341,6 +1439,11 @@ def main(argv: list[str]) -> int:
     )
     r.add_argument("--cwd")
     r.add_argument("--allow-edits", action="store_true")
+    r.add_argument(
+        "--allow-exec",
+        action="store_true",
+        help="review only: let the reviewer run commands; the repo is write-protected by an OS sandbox (macOS)",
+    )
     r.add_argument(
         "--runner",
         choices=RUNNERS,

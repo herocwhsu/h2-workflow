@@ -73,19 +73,35 @@ Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts`
 
 Canonical IDs are `<runner>:<family>`. Legacy names still work everywhere (`--agent`, `outside-agents.conf`).
 
-| Runner | Transport | IDs (legacy alias) | Tools | Default pool |
-|---|---|---|---|---|
-| `kiro-cli` | native `kiro-cli chat --no-interactive`, no daemon | `kiro-cli:claude` (`kiro-claude`), `kiro-cli:gpt` (`kiro-codex`) | per purpose: review `fs_read,grep,glob`; investigate adds `execute_bash`; delegate with `--allow-edits` adds `fs_write` | yes, tried first |
-| `kiro-gw` | `claude`/`codex` CLI through Docker gateway `:7788` | `kiro-gw:claude` (`claude-kiro`), `kiro-gw:gpt` (`codex-kiro`) | the CLI's own tools | yes |
-| `kiro-acp` | `claude`/`codex` CLI through ACP bridge `:7789` | `kiro-acp:claude` (`claude-kiro-acp`), `kiro-acp:gpt` (`codex-kiro-acp`) | none: read-only, edits are skipped | no, opt-in only |
-| `agy` | Antigravity CLI | `agy:gemini` (`agy`) | agy's own tools | yes |
-| `direct` | official CLI login | `direct:claude` (`claude`), `direct:gpt` (`codex`) | the CLI's own tools | yes, if the CLI is installed |
+| Runner | Transport | IDs (legacy alias) | Default pool |
+|---|---|---|---|
+| `kiro-cli` | native `kiro-cli chat --no-interactive`, no daemon | `kiro-cli:claude` (`kiro-claude`), `kiro-cli:gpt` (`kiro-codex`) | yes, tried first |
+| `kiro-gw` | `claude`/`codex` CLI through Docker gateway `:7788` | `kiro-gw:claude` (`claude-kiro`), `kiro-gw:gpt` (`codex-kiro`) | yes |
+| `kiro-acp` | `claude`/`codex` CLI through ACP bridge `:7789` | `kiro-acp:claude` (`claude-kiro-acp`), `kiro-acp:gpt` (`codex-kiro-acp`) | no, opt-in only |
+| `agy` | Antigravity CLI | `agy:gemini` (`agy`) | yes |
+| `direct` | official CLI login | `direct:claude` (`claude`), `direct:gpt` (`codex`) | yes, if the CLI is installed |
+
+### What each purpose may do
+
+| Purpose | Tools | Writes |
+|---|---|---|
+| `review` | read files, search, `git` read commands | none |
+| `review --allow-exec` | adds running commands (tests, scripts, `python`) | none to the repo; scratch directories and git-ignored build dirs are writable; macOS only |
+| `investigate` | read, search, run any command | none to the repo (same sandbox); scratch and ignored build dirs are writable |
+| `delegate` | same as `review` | none |
+| `delegate --allow-edits` | all tools, edits allowed | repo files |
+
+Enforcement differs by runner, and the README states what was verified (macOS, 2026-12-16):
+- `review`, `delegate` without edits: `kiro-cli` refuses tools outside `--trust-tools`; `kiro-gw:claude` runs with `--permission-mode default` so a user `defaultMode: bypassPermissions` cannot widen it; `*:gpt` runs in the `read-only` OS sandbox; `agy` runs in `--mode plan` with a session allowlist that replaces your global `~/.gemini/antigravity-cli/settings.json` one. `agy` only enforces this in directories it trusts (`trustedWorkspaces`); in an untrusted directory such as the system temp dir it wrote a file during testing.
+- `review --allow-exec` and `investigate`: the call runs under `sandbox-exec` with the repo's real path write-protected, except git-ignored directories (never `.env*` or `.git`). This stops shell redirects, `python open(...,'w')` and file-write tools for every runner. Reads and the network are not restricted, so a reviewer can read `~/.ssh` and send data out. Afterwards the repo's `git status` is compared and the result is discarded with an error if it changed. Without `sandbox-exec` (Linux, not yet implemented), `--allow-exec` is refused and `investigate` prints a warning and runs unrestricted. `kiro-acp` refuses `--allow-exec`.
+- A repo root that contains your home directory is refused, because denying writes there would block the CLIs' own state directories.
 
 Ordering for one call: agents in a rate-limit cooldown are dropped. The rest are sorted by, in priority order: caller's own model family last (`review` and `investigate` only), agents with a recent auth failure last, transport tier (`kiro-cli`/`kiro-acp` before `kiro-gw`), then least recently used. Candidates are tried in that order until one succeeds.
 
 ```bash
 outside-agent.sh run --purpose review --from gemini "..."                         # automatic
 outside-agent.sh run --purpose review --from gemini --runner kiro-cli --family gpt "..."
+outside-agent.sh run --purpose review --allow-exec --from gemini "..."              # reviewer may run tests, repo write-protected
 outside-agent.sh run --purpose review --from gemini --runner kiro-acp "..."        # opt-in, read-only
 outside-agent.sh run --purpose delegate --from gemini --agent kiro-cli:claude --allow-edits "..."
 outside-agent.sh status | init [--force] | reset [agent|group]
