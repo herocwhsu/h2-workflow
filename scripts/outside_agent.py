@@ -33,6 +33,8 @@ class Kind(NamedTuple):
 KINDS: dict[str, Kind] = {
     k.name: k
     for k in (
+        Kind("kiro-claude", "kiro-cli", "claude"),
+        Kind("kiro-codex", "kiro-cli", "openai"),
         Kind("claude-kiro", "kiro", "claude"),
         Kind("codex-kiro", "kiro", "openai"),
         Kind("claude-kiro-acp", "kiro-acp", "claude"),
@@ -42,7 +44,7 @@ KINDS: dict[str, Kind] = {
         Kind("codex", "codex", "openai"),
     )
 }
-DEFAULT_ORDER = ["claude-kiro", "codex-kiro", "agy", "claude", "codex"]
+DEFAULT_ORDER = ["kiro-claude", "kiro-codex", "claude-kiro", "codex-kiro", "agy", "claude", "codex"]
 FAMILIES = ("claude", "openai", "gemini")
 
 AUTH_RE = re.compile(r"not logged in|\b401\b|unauthorized|/login", re.I)
@@ -192,7 +194,7 @@ def rate_limit_reset(group: str, now: datetime, output: str) -> datetime:
                 return t
         except ValueError:
             pass
-    if group == "kiro":
+    if group in ("kiro", "kiro-cli", "kiro-acp"):
         return _first_of_next_month(now)
     return now + SUB_COOLDOWN
 
@@ -224,9 +226,11 @@ def order_candidates(
             skipped.append((name, f"rate_limit until {until:%Y-%m-%d %H:%M}"))
         else:
             live.append(name)
-    # Stable sorts: LRU first (conf order tie-break), auth-demoted after fresh,
-    # then caller's family last for review/investigate.
+    # Stable sorts: LRU first (conf order tie-break), transport tier (native kiro-cli /
+    # kiro-acp ahead of :7788 kiro-gateway so interactive coding stays off :7788 contention),
+    # auth-demoted after fresh, then caller's family last for review/investigate.
     live.sort(key=lambda n: str(last_used.get(n) or ""))
+    live.sort(key=lambda n: 0 if KINDS[n].group in ("kiro-cli", "kiro-acp") else 1)
     live.sort(key=lambda n: _active(auth.get(n), now) is not None)
     if purpose in ("review", "investigate"):
         live.sort(key=lambda n: KINDS[n].family == caller)
@@ -292,13 +296,26 @@ def _read_kiro_proxy_key(env: dict[str, str]) -> str:
     return ""
 
 
-def precheck(name: str, env: dict[str, str]) -> str | None:
+def precheck(
+    name: str,
+    env: dict[str, str],
+    purpose: str = "review",
+    allow_edits: bool = False,
+) -> str | None:
+    if KINDS[name].group == "kiro-cli":
+        if not shutil.which("kiro-cli", path=env.get("PATH")):
+            return "kiro-cli not on PATH"
+        return None
     if KINDS[name].group == "kiro-acp":
+        if allow_edits:
+            return "kiro-acp is read-only (ACP_TRUST_TOOLS=false)"
         if not _acp_gateway_up():
             return f"kiro-acp not answering on {_acp_gateway_url()}"
         cli_bin = "claude" if name == "claude-kiro-acp" else "codex"
         if not shutil.which(cli_bin, path=env.get("PATH")):
             return f"{cli_bin} not on PATH"
+        if not _read_kiro_proxy_key(env):
+            return "kiro proxy key not found"
         return None
     if KINDS[name].group == "kiro":
         # The HTTP probe takes milliseconds; check it before paying for an interactive shell.
@@ -502,7 +519,24 @@ def build_argv(
     # agy rejects an --effort that differs from the level a model name ends in, so a
     # model gets --effort only when one was asked for.
     chosen = ["--model", effective, *(["--effort", effort] if effort else [])]
-    if name == "claude-kiro":
+    if name in ("kiro-claude", "kiro-codex"):
+        if purpose == "investigate":
+            trust = "fs_read,grep,glob,execute_bash"
+        elif purpose == "delegate" and allow_edits:
+            trust = "fs_read,fs_write,grep,glob,execute_bash"
+        else:
+            trust = "fs_read,grep,glob"
+        argv = [
+            "kiro-cli",
+            "chat",
+            "--no-interactive",
+            "--model",
+            effective,
+            *(["--effort", effort] if effort else []),
+            f"--trust-tools={trust}",
+            prompt,
+        ]
+    elif name == "claude-kiro":
         if purpose == "review":
             argv = [
                 name,
@@ -948,7 +982,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             notes.append(f"{name}({no_model})")
             _log_attempt(name, a.purpose, a.from_, "skipped", 0, no_model, cwd=a.cwd)
             continue
-        why = precheck(name, env)
+        why = precheck(name, env, purpose=a.purpose, allow_edits=a.allow_edits)
         if why:
             notes.append(f"{name}(precheck: {why})")
             _log_attempt(name, a.purpose, a.from_, "skipped", 0, why, cwd=a.cwd, model=model)

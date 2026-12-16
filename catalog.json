@@ -99,6 +99,14 @@
     }
   ],
   "outsideAgents": {
+    "kiro-claude": {
+      "better": "claude-opus-5.5",
+      "normal": "claude-sonnet-5.5"
+    },
+    "kiro-codex": {
+      "better": "gpt-5.6-terra",
+      "normal": "gpt-6-luna"
+    },
     "claude-kiro": {
       "better": "claude-opus-5.5",
       "normal": "claude-sonnet-5.5"
