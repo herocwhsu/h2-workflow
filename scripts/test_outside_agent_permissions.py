@@ -79,24 +79,33 @@ class TestPiSubagentDefinitions(unittest.TestCase):
     AGENTS = SCRIPT_PATH.parent.parent / "agents"
 
     @staticmethod
-    def front(path):
+    def meta(path):
+        import yaml
+
         head = path.read_text(encoding="utf-8").split("---", 2)[1]
-        return dict(line.split(":", 1) for line in head.strip().splitlines() if ":" in line)
+        data = yaml.safe_load(head)
+        tools = data.get("tools", "")
+        data["tools"] = {x.strip() for x in (tools.split(",") if isinstance(tools, str) else tools)}
+        return data
+
+    def test_the_agent_files_are_found_and_parsed(self):
+        names = {self.meta(f)["name"] for f in self.AGENTS.glob("*.md")}
+        self.assertEqual(names, {"planner", "scout", "reviewer-claude", "reviewer-codex", "tdd-worker"})
 
     def test_only_agents_that_may_edit_can_use_bash_without_the_repo_sandbox(self):
+        checked = 0
         for f in sorted(self.AGENTS.glob("*.md")):
-            meta = {k.strip(): v.strip() for k, v in self.front(f).items()}
-            tools = {t.strip() for t in meta.get("tools", "").split(",")}
-            if "bash" in tools and not tools & {"edit", "write"}:
-                self.assertEqual(meta.get("sandbox"), "readonly-repo", f"{f.name} has bash but can write to the repo")
+            m = self.meta(f)
+            if "bash" in m["tools"] and not m["tools"] & {"edit", "write"}:
+                checked += 1
+                self.assertEqual(m.get("sandbox"), "readonly-repo", f"{f.name} has bash but can write to the repo")
+        self.assertEqual(checked, 3)
 
     def test_agents_that_edit_declare_no_sandbox(self):
-        meta = {k.strip(): v.strip() for k, v in self.front(self.AGENTS / "tdd-worker.md").items()}
-        self.assertNotIn("sandbox", meta)
+        self.assertNotIn("sandbox", self.meta(self.AGENTS / "tdd-worker.md"))
 
     def test_planner_stays_free_of_bash(self):
-        meta = {k.strip(): v.strip() for k, v in self.front(self.AGENTS / "planner.md").items()}
-        self.assertNotIn("bash", meta["tools"])
+        self.assertNotIn("bash", self.meta(self.AGENTS / "planner.md")["tools"])
 
 
 if __name__ == "__main__":

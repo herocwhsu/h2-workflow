@@ -795,7 +795,7 @@ def sandbox_profile(root: Path) -> str:
         rules.append(f"(allow file-write* (subpath {_sbpl_quote(str(real / rel))}))")
     esc = _sbpl_regex_escape(str(real))
     rules.append(f'(deny file-write* (regex #"^{esc}/(.*/)?(\\.env[^/]*|\\.git)(/.*)?$"))')
-    for gd in _git_dirs(real):
+    for gd in _git_dirs(real) + _pi_protected_paths():
         rules.append(f"(deny file-write* (subpath {_sbpl_quote(gd)}))")
     return "".join(rules)
 
@@ -862,7 +862,7 @@ def run_one(
             env.pop(k, None)
     argv = build_argv(name, prompt, purpose, allow_edits, model, effort, allow_exec)
     exec_run = purpose == "investigate" or (purpose == "review" and allow_exec)
-    repo = _repo_root(cwd)
+    repo = _outermost_repo_root(cwd) if exec_run else _repo_root(cwd)
     before = None
     if exec_run:
         if not sandbox_available():
@@ -1055,6 +1055,28 @@ def _repo_root(cwd: str | None) -> str | None:
     except (subprocess.SubprocessError, OSError):
         pass
     return None
+
+
+def _outermost_repo_root(cwd: str | None) -> str | None:
+    """Repo root for sandboxing: climb out of nested repos and submodules, so protecting an inner repo
+    cannot leave the outer one writable. Stops below a root that would contain the home directory."""
+    root = _repo_root(cwd)
+    home = os.path.realpath(Path.home())
+    while root:
+        outer = _repo_root(str(Path(root).parent))
+        if not outer:
+            break
+        real = os.path.realpath(outer)
+        if real == home or home.startswith(real + os.sep):
+            break
+        root = outer
+    return root
+
+
+def _pi_protected_paths() -> list[str]:
+    """Pi config that decides what later agents may do; a sandboxed agent must not rewrite it."""
+    base = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent")
+    return [os.path.realpath(base / name) for name in ("agents", "extensions")]
 
 
 def _session_id() -> str | None:
@@ -1503,7 +1525,7 @@ def cmd_sandbox_profile(a: argparse.Namespace) -> int:
     if not sandbox_available():
         _say("sandbox-exec is not available on this host")
         return 3
-    repo = _repo_root(a.cwd)
+    repo = _outermost_repo_root(a.cwd)
     if repo is None:
         _say(f"{a.cwd or os.getcwd()} is not inside a git repository")
         return 3
@@ -1512,7 +1534,7 @@ def cmd_sandbox_profile(a: argparse.Namespace) -> int:
     except ValueError as e:
         _say(str(e))
         return 3
-    sys.stdout.write(argv[2])
+    sys.stdout.write(os.path.realpath(repo) if getattr(a, "print_root", False) else argv[2])
     return 0
 
 
@@ -1583,6 +1605,7 @@ def main(argv: list[str]) -> int:
     sub.add_parser("allow-agy")
     sp = sub.add_parser("sandbox-profile")
     sp.add_argument("--cwd")
+    sp.add_argument("--print-root", action="store_true", help="print the repo root that would be protected")
     a = p.parse_args(argv)
     return {
         "run": cmd_run,

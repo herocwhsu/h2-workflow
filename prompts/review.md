@@ -8,7 +8,7 @@ Use the `subagent` tool in **parallel mode** (`tasks` array) to launch both fres
 1. `reviewer-claude`: Review `git diff` and changed files for spec conformance, business logic correctness, architecture fit, and test intent.
 2. `reviewer-codex`: Independently review `git diff` and changed files for edge cases, security/secrets, error handling, concurrency, and subtle regressions.
 
-Both reviewers run their `pi` process in a write-protected sandbox (the repo is read-only, build and cache directories stay writable), so they may run tests or reproduce a suspected defect. Give them the diff, the acceptance criteria and the test output you already have. Ask for a command only when a finding needs one to be confirmed. For a second opinion from another runner, use `outside_agent` with `purpose: "review"` and `allowExec: true`.
+On macOS both reviewers run their `pi` process in a write-protected sandbox (the repo is read-only, only git-ignored build and cache directories stay writable, and tests that call `sandbox-exec` cannot run inside it); elsewhere they run without `bash`. They may run tests or reproduce a suspected defect where the sandbox applies. Give them the diff, the acceptance criteria and the test output you already have. Ask for a command only when a finding needs one to be confirmed. For a second opinion from another runner, use `outside_agent` with `purpose: "review"` and `allowExec: true`.
 
 After both reviewers finish:
 - Deduplicate and merge their findings into **Blocking (Must Fix)**, **Warnings (Should Fix)**, and **Verdict**.

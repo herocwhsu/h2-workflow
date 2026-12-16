@@ -83,7 +83,14 @@ Canonical IDs are `<runner>:<family>`. Legacy names still work everywhere (`--ag
 
 ### Pi subagents
 
-Agent files in `agents/*.md` list `tools:` that Pi enforces. `bash` can write, so the three agents that have it (`scout`, `reviewer-claude`, `reviewer-codex`) also set `sandbox: readonly-repo`. The `subagent` extension then starts their `pi` process under the same `sandbox-exec` profile as `outside-agent.sh run --allow-exec` (`outside-agent.sh sandbox-profile --cwd <dir>` prints it). Probed with a subagent on macOS: `echo x > file` in the repo was denied, a write outside the repo and `git log` succeeded, and the same agent without the field wrote the file. On macOS an agent with this field refuses to start outside a git repository. On other systems it runs unsandboxed and the result carries a warning. `planner` has no `bash` and `tdd-worker` edits by design.
+Agent files in `agents/*.md` list `tools:` that Pi enforces. `bash` can write, so an agent that has `bash` and no `edit`/`write` (`scout`, `reviewer-claude`, `reviewer-codex`) is read-only and runs in a sandbox. The `subagent` extension derives that from `tools:`, so a typo in `sandbox:`, a missing field, or a user or project override of the same name cannot switch it off; `sandbox: readonly-repo` only forces it for an agent without `bash`. The agent's `pi` process runs under the same `sandbox-exec` profile as `outside-agent.sh run --allow-exec` (`outside-agent.sh sandbox-profile --cwd <dir>` prints it).
+
+- The profile protects the outermost git repo around `cwd`, so a `cwd` in a nested repo or submodule does not leave the parent writable. It also denies `~/.pi/agent/agents` and `~/.pi/agent/extensions` (or `$PI_CODING_AGENT_DIR`), so a sandboxed agent cannot rewrite an agent definition for the next run.
+- On macOS an agent in a sandbox refuses to start outside a git repository.
+- Elsewhere there is no sandbox, so the agent runs without `bash` and a warning goes to the run's stderr (visible in the expanded view, not in the model's result).
+- The prompt file for `--append-system-prompt` is written outside the repo even if `TMPDIR` points inside it.
+- Probed with a real subagent on macOS: `echo x > file` in the repo was denied, a write outside the repo and `git log` succeeded, and the same agent without a sandbox wrote the file. Tests that call `sandbox-exec` cannot run inside the sandbox (it cannot nest), and a test that writes to a directory not ignored by git is denied.
+- `planner` has no `bash` and `tdd-worker` edits by design.
 
 ### What each purpose may do
 
@@ -128,22 +135,30 @@ flowchart LR
   Pi[Pi /model kiro-claude/*] -->|interactive coding| G
 ```
 
-How a call is confined (macOS; the same profile guards Pi subagents):
+How a call is confined (macOS; Linux has no sandbox yet):
 
 ```mermaid
 flowchart TD
-  P{purpose} -->|review, delegate| RO[read-only argv per runner<br/>permission-mode default, trust-tools, codex read-only, agy plan + session allowlist]
+  P{purpose} -->|review, delegate| PC{agy outside trustedWorkspaces,<br/>or kiro-acp with --allow-exec?}
+  PC -->|yes| E0[refuse]
+  PC -->|no| RO[read-only argv per runner<br/>permission-mode default, trust-tools,<br/>codex read-only, agy plan + session allowlist]
   P -->|review --allow-exec| X
   P -->|investigate| X
   P -->|delegate --allow-edits| W[write-capable argv, no sandbox<br/>repo files may change]
-  X[exec argv: Bash, execute_bash, codex danger-full-access] --> S{sandbox-exec and git repo?}
+  X[exec argv: Bash, execute_bash,<br/>codex danger-full-access] --> S{sandbox-exec available?}
   S -->|no, review| E1[refuse]
   S -->|no, investigate| E2[warn, run unrestricted]
-  S -->|yes| B[snapshot git status] --> SB[run under profile:<br/>repo read-only, ignored dirs writable,<br/>.env* and .git denied, git dirs denied]
+  S -->|yes| G{inside a git repo,<br/>path without a double quote,<br/>root does not contain HOME?}
+  G -->|no| E4[refuse]
+  G -->|yes| B[snapshot git status] --> SB[run under profile:<br/>outermost repo read-only, ignored dirs writable,<br/>.env* .git and git dirs denied,<br/>pi agents and extensions dirs denied]
   SB --> C{status changed or unreadable?}
   C -->|yes| E3[error, result discarded]
   C -->|no| OK[return result]
-  SA[Pi subagent with sandbox: readonly-repo<br/>scout, reviewer-claude, reviewer-codex] --> SB
+  SA[Pi subagent: bash and no edit/write<br/>scout, reviewer-claude, reviewer-codex] --> SM{macOS?}
+  SM -->|no| NB[run without bash, warn on stderr]
+  SM -->|yes| SG{inside a git repo?}
+  SG -->|no| E5[refuse to start]
+  SG -->|yes| SP[pi child under the same profile<br/>no status snapshot]
 ```
 
 ## Kiro gateways: install, update, uninstall

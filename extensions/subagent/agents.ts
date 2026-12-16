@@ -16,6 +16,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { needsRepoSandbox } from "./sandbox.ts";
 
 export type AgentScope = "user" | "project" | "both";
 export type AgentSource = "package" | "user" | "project";
@@ -105,11 +106,14 @@ function loadAgentsFromDir(dir: string, source: AgentSource): AgentConfig[] {
 			continue;
 		}
 
+		const tools = parseStringList(frontmatter.tools);
 		agents.push({
 			name: frontmatter.name,
 			description: frontmatter.description,
-			tools: parseStringList(frontmatter.tools),
-			sandbox: frontmatter.sandbox === "readonly-repo" ? "readonly-repo" : undefined,
+			tools,
+			sandbox: needsRepoSandbox(tools, typeof frontmatter.sandbox === "string" ? frontmatter.sandbox.trim() : undefined)
+				? "readonly-repo"
+				: undefined,
 			models: parseStringList(frontmatter.model),
 			thinking: parseThinking(frontmatter.thinking),
 			systemPrompt: body,

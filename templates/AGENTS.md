@@ -38,5 +38,5 @@ Follow these rules across all repositories. Repo-specific `AGENTS.md` / `CLAUDE.
   - Ordinary code with failing-first tests → 1 fresh-context reviewer.
   - Hooks, gates, permissions, security, data models, or external API contracts → 2 parallel cross-model reviewers (`reviewer-claude` for spec/logic + `reviewer-codex` for edge cases/security).
 - **Keep reviews sharp and independent:** Give reviewers the diff, acceptance criteria, and already-run test output (so they don't waste turns re-running suites). Omit your own reasoning or claims of verification.
-- **Reviewers can confirm, not just read:** `reviewer-*` subagents and `outside_agent` with `allowExec: true` run commands in a sandbox where the repo is write-protected. Ask them to reproduce a suspected defect before reporting it. They still cannot edit files.
+- **Reviewers can confirm, not just read:** `reviewer-*` subagents and `outside_agent` with `allowExec: true` run commands in a sandbox where the repo is write-protected (macOS; elsewhere `reviewer-*` lose `bash` and `allowExec` is refused). Ask them to reproduce a suspected defect before reporting it. They cannot edit files.
 - **Verify subagent output directly:** Inspect `git diff` / `git show --stat` and test results yourself. Require `file:line` references and concrete failure scenarios for defects. Keep concurrent subagents `<= 3`.

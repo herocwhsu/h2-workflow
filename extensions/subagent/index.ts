@@ -36,6 +36,7 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, type AgentSource, discoverAgents } from "./agents.ts";
+import { isInside, toolsWithoutSandbox } from "./sandbox.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -281,8 +282,15 @@ async function mapWithConcurrencyLimit<TIn, TOut>(
 	return results;
 }
 
-async function writePromptToTempFile(agentName: string, prompt: string): Promise<{ dir: string; filePath: string }> {
-	const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
+async function writePromptToTempFile(
+	agentName: string,
+	prompt: string,
+	avoidInside?: string,
+): Promise<{ dir: string; filePath: string }> {
+	let base = fs.realpathSync(os.tmpdir());
+	// A TMPDIR inside the protected repo would make this write modify it before the sandbox starts.
+	if (avoidInside && isInside(base, avoidInside)) base = fs.realpathSync("/tmp");
+	const tmpDir = await fs.promises.mkdtemp(path.join(base, "pi-subagent-"));
 	const safeName = agentName.replace(/[^\w.-]+/g, "_");
 	const filePath = path.join(tmpDir, `prompt-${safeName}.md`);
 	await withFileMutationQueue(filePath, async () => {
@@ -312,13 +320,14 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 }
 
 function outsideAgentScript(): string {
+	const override = process.env.OUTSIDE_AGENT_SH?.trim();
+	if (override) return override;
 	return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "scripts", "outside-agent.sh");
 }
 
-/** SBPL profile that write-protects the git repo containing `cwd`; throws if it cannot be built. */
-export function readonlyRepoProfile(cwd: string): string {
+function sandboxCommand(args: string[]): string {
 	try {
-		return execFileSync(process.env.OUTSIDE_AGENT_SH ?? outsideAgentScript(), ["sandbox-profile", "--cwd", cwd], {
+		return execFileSync("bash", [outsideAgentScript(), "sandbox-profile", ...args], {
 			encoding: "utf-8",
 			stdio: ["ignore", "pipe", "pipe"],
 			timeout: 30000,
@@ -327,6 +336,16 @@ export function readonlyRepoProfile(cwd: string): string {
 		const e = error as { stderr?: string; message?: string };
 		throw new Error((e.stderr || e.message || "sandbox profile failed").trim());
 	}
+}
+
+/** SBPL profile that write-protects the outermost git repo containing `cwd`; throws if it cannot be built. */
+export function readonlyRepoProfile(cwd: string): string {
+	return sandboxCommand(["--cwd", cwd]);
+}
+
+/** Real path of the repo that readonlyRepoProfile protects. */
+export function readonlyRepoRoot(cwd: string): string {
+	return sandboxCommand(["--cwd", cwd, "--print-root"]).trim();
 }
 
 type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
@@ -446,7 +465,10 @@ async function runSingleAgent(
 	if (thinking) {
 		args.push("--thinking", thinking);
 	}
-	if (agent.tools && agent.tools.length > 0) args.push("--tools", agent.tools.join(","));
+	const sandboxed = agent.sandbox === "readonly-repo";
+	const sandboxAvailable = process.platform === "darwin";
+	const agentTools = agent.tools ? toolsWithoutSandbox(agent.tools, sandboxAvailable, sandboxed) : undefined;
+	if (agentTools && agentTools.length > 0) args.push("--tools", agentTools.join(","));
 
 	let tmpPromptDir: string | null = null;
 	let tmpPromptPath: string | null = null;
@@ -471,8 +493,18 @@ async function runSingleAgent(
 	};
 
 	try {
+		let protectedRoot: string | undefined;
+		if (sandboxed && sandboxAvailable) {
+			try {
+				protectedRoot = readonlyRepoRoot(effectiveCwd);
+			} catch (error) {
+				currentResult.status = "failed";
+				currentResult.errorMessage = `Failed to spawn subagent: ${agent.name} needs a read-only sandbox: ${(error as Error).message}`;
+				return currentResult;
+			}
+		}
 		if (agent.systemPrompt.trim()) {
-			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
+			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt, protectedRoot);
 			tmpPromptDir = tmp.dir;
 			tmpPromptPath = tmp.filePath;
 			args.push("--append-system-prompt", tmpPromptPath);
@@ -489,9 +521,9 @@ async function runSingleAgent(
 		let wasAborted = false;
 		const outcome = await new Promise<ProcessOutcome>((resolve) => {
 			let invocation = getPiInvocation(args);
-			if (agent.sandbox === "readonly-repo" && process.platform !== "darwin") {
-				currentResult.stderr += `warning: ${agent.name} asks for a read-only repo sandbox, which is only implemented on macOS; running without it\n`;
-			} else if (agent.sandbox === "readonly-repo") {
+			if (sandboxed && !sandboxAvailable) {
+				currentResult.stderr += `warning: ${agent.name} is read-only but no OS sandbox exists on this platform; it runs without bash\n`;
+			} else if (sandboxed) {
 				try {
 					invocation = {
 						command: "sandbox-exec",

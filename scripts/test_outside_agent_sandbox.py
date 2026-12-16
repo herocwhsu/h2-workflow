@@ -190,6 +190,28 @@ class TestSandboxEscapes(unittest.TestCase):
             self.mod.sandbox_wrap(["true"], bad)
         self.assertIn("double quote", str(cm.exception))
 
+    def test_nested_repo_cwd_protects_the_outermost_repo(self):
+        inner = self.main / "fixtures" / "inner"
+        inner.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(inner)], check=True)
+        self.assertEqual(os.path.realpath(self.mod._outermost_repo_root(str(inner))), str(self.main))
+        argv = self.mod.sandbox_wrap(["sh", "-c", "echo x >> m.py"], pathlib.Path(self.mod._outermost_repo_root(str(inner))))
+        self.assertNotEqual(subprocess.run(argv, cwd=self.main, capture_output=True).returncode, 0)
+        r = subprocess.run([sys.executable, str(SCRIPT_PATH), "sandbox-profile", "--cwd", str(inner), "--print-root"], capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), str(self.main))
+
+    def test_pi_agents_and_extensions_dirs_are_write_protected(self):
+        agent_dir = self.base / "pi-agent"
+        (agent_dir / "agents").mkdir(parents=True)
+        os.environ["PI_CODING_AGENT_DIR"] = str(agent_dir)
+        try:
+            argv = self.mod.sandbox_wrap(["sh", "-c", f"echo x > {agent_dir}/agents/evil.md"], self.main)
+            self.assertNotEqual(subprocess.run(argv, cwd=self.main, capture_output=True).returncode, 0)
+            argv = self.mod.sandbox_wrap(["sh", "-c", f"echo x > {agent_dir}/other.txt"], self.main)
+            self.assertEqual(subprocess.run(argv, cwd=self.main, capture_output=True).returncode, 0)
+        finally:
+            del os.environ["PI_CODING_AGENT_DIR"]
+
     def test_unreadable_baseline_refuses_to_run(self):
         mod = self.mod
         mod.sandbox_available = lambda: True
