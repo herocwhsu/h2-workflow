@@ -559,16 +559,33 @@ cmd_init() {
   [[ "${SKIP_HEALTH_PROBE:-0}" == "1" ]] || health_probe
 }
 
+cmd_uninstall() {
+  require_docker
+  if [[ "$(container_status)" != "absent" ]]; then
+    docker stop "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    docker rm "$CONTAINER_NAME" >/dev/null
+  fi
+  docker images --format '{{.Repository}}:{{.Tag}}' | grep '^kiro-gateway:' | xargs -r docker rmi 2>/dev/null || true
+  rm -f "$HOME/.env.kiro-gateway" "$STATE_FILE"
+  echo "Removed container, images, env file and state."
+  echo "Kept (remove manually if unwanted): macOS Keychain/secret-tool item agent-skills-setup:kiro-gateway,"
+  echo "  shell aliases (claude-kiro/codex-kiro/hermes-kiro), ~/kiro-gateway-logs, ~/.hermes/.env key."
+}
+
 cmd_update() {
   require_docker
   resolve_build_path
   local repo; repo="$(build_path)"
   git -C "$repo" pull --ff-only >&2 || die "git pull failed in $repo"
   fix_guard
+  local env_before=""; [[ -f "$HOME/.env.kiro-gateway" ]] && env_before="$(cksum < "$HOME/.env.kiro-gateway")"
   render_env_file
+  local env_after; env_after="$(cksum < "$HOME/.env.kiro-gateway")"
   local new_sha; new_sha="$(build_image)"
   local current; current=$(read_state current)
-  if [[ "$new_sha" == "$current" ]] && image_exists "$new_sha"; then
+  # --env-file is read at container creation, so a changed env (Langfuse switch,
+  # rotated key) needs a recreate even when the image SHA is unchanged.
+  if [[ "$new_sha" == "$current" ]] && image_exists "$new_sha" && [[ "$env_before" == "$env_after" ]]; then
     echo "Already up to date: kiro-gateway:$new_sha"; return 0
   fi
   if [[ "$(container_status)" != "absent" ]]; then
@@ -583,8 +600,8 @@ cmd_setup_alias() {
   local rc; rc=$(rc_file_path)
   local read_cmd; read_cmd=$(store_proxy_key)
   local claude_normal claude_better
-  claude_normal=$(catalog_model "claude-kiro" "normal" "claude-sonnet-5.5")
-  claude_better=$(catalog_model "claude-kiro" "better" "claude-opus-5.5")
+  claude_normal=$(catalog_model "kiro-gw:claude" "normal" "claude-sonnet-5.5")
+  claude_better=$(catalog_model "kiro-gw:claude" "better" "claude-opus-5.5")
   write_managed_line "$rc" "claude-kiro" \
     "alias claude-kiro='ANTHROPIC_BASE_URL=http://localhost:7788 ANTHROPIC_MODEL=${claude_normal} ANTHROPIC_DEFAULT_OPUS_MODEL=${claude_better} ANTHROPIC_DEFAULT_SONNET_MODEL=${claude_normal} ANTHROPIC_DEFAULT_HAIKU_MODEL=${claude_normal} CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=70 ANTHROPIC_API_KEY=${read_cmd} claude --disallowedTools WebSearch'"
   write_managed_line "$rc" "hermes-kiro" \
@@ -604,7 +621,7 @@ cmd_setup_codex() {
   local rc; rc=$(rc_file_path)
   local read_cmd; read_cmd=$(store_proxy_key)
   local codex_normal
-  codex_normal=$(catalog_model "codex-kiro" "normal" "gpt-6-luna")
+  codex_normal=$(catalog_model "kiro-gw:gpt" "normal" "gpt-6-luna")
   write_managed_line "$rc" "codex-kiro" \
     "alias codex-kiro='KIRO_PROXY_KEY=${read_cmd} codex -c model_provider=kiro -c model_providers.kiro.name=Kiro -c model_providers.kiro.base_url=http://localhost:7788/v1 -c model_providers.kiro.env_key=KIRO_PROXY_KEY -c model_providers.kiro.wire_api=responses -c model=${codex_normal} -c model_reasoning_effort=medium -c model_context_window=1000000 -c model_auto_compact_token_limit=700000'"
   if [[ -d "$HOME/.codex-kiro" ]]; then
@@ -644,6 +661,9 @@ case "${1:-}" in
   update)        cmd_update ;;
   rollback)      cmd_rollback ;;
   status)        cmd_status ;;
+  stop)          require_docker; docker stop "$CONTAINER_NAME" ;;
+  start)         require_docker; docker start "$CONTAINER_NAME" ;;
+  uninstall)     cmd_uninstall ;;
   setup-alias)   cmd_setup_alias ;;
   setup-codex)   cmd_setup_codex ;;
   remove-codex)  cmd_remove_codex ;;

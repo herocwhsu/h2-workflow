@@ -7,7 +7,7 @@
  *
  * No OAuth tokens are reused: each outside agent runs as its own official CLI.
  *
- * Tool:    outside_agent { purpose, prompt, model?, effort?, allowEdits?, timeout?, cwd?, rubric? }
+ * Tool:    outside_agent { purpose, prompt, runner?, family?, agent?, model?, effort?, allowEdits?, timeout?, cwd?, rubric? }
  * Command: /outside [status | delegate|review|investigate <prompt>]
  *
  * Env:
@@ -159,7 +159,7 @@ export default function (pi: ExtensionAPI) {
 		description: [
 			"Run an outside agent (official agy/Gemini CLI, claude, codex) via pi-workflow's outside-agent.sh.",
 			"Use for an independent cross-model review, investigation, or delegated task.",
-			"The script picks an agent from a different model family than yours; pass `model` (from `agy models`) to force agy.",
+			"For review/investigate the script prefers a different model family than yours; narrow the pool with `runner` (kiro-cli, kiro-gw, kiro-acp, agy, direct) and/or `family` (claude, gpt, gemini), or pin one with `agent` (e.g. kiro-cli:claude). kiro-acp is read-only.",
 			"On failure, report the error and do not work around it.",
 		].join(" "),
 		parameters: Type.Object({
@@ -183,6 +183,8 @@ export default function (pi: ExtensionAPI) {
 					purpose: params.purpose as Purpose,
 					prompt: params.prompt,
 					from,
+					runner: params.runner,
+					family: params.family,
 					agent: params.agent,
 					model: params.model,
 					effort: params.effort,

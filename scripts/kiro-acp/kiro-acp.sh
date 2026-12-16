@@ -30,13 +30,15 @@ read_proxy_key() {
     printf '%s' "$KIRO_PROXY_KEY"
     return 0
   fi
+  local k=""
   if command -v security >/dev/null 2>&1; then
-    local k
     k="$(security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w 2>/dev/null || true)"
-    if [[ -n "$k" ]]; then
-      printf '%s' "$k"
-      return 0
-    fi
+  elif command -v secret-tool >/dev/null 2>&1; then
+    k="$(secret-tool lookup service "agent-skills-setup:kiro-gateway" username "proxy-key" 2>/dev/null || true)"
+  fi
+  if [[ -n "$k" ]]; then
+    printf '%s' "$k"
+    return 0
   fi
   echo "error: set KIRO_ACP_API_KEY or KIRO_PROXY_KEY (or store key in macOS Keychain)" >&2
   return 1
@@ -77,7 +79,12 @@ ensure_repo() {
 }
 
 is_running() {
-  [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null
+  local pid
+  [[ -f "$PID_FILE" ]] || return 1
+  pid="$(cat "$PID_FILE" 2>/dev/null)"
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+  # A reused PID must not count as ours: require the uv/main.py command line.
+  ps -p "$pid" -o command= 2>/dev/null | grep -q "main.py" || { rm -f "$PID_FILE"; return 1; }
 }
 
 cmd_start() {
@@ -104,6 +111,7 @@ cmd_start() {
     sleep 0.5
   done
   echo "error: kiro-acp did not pass /health on http://$HOST:$PORT (check $LOG_FILE)" >&2
+  cmd_stop >/dev/null 2>&1 || true
   return 1
 }
 
@@ -123,6 +131,13 @@ cmd_stop() {
 
 cmd_uninstall() {
   cmd_stop
+  case "$REPO_DIR" in
+    "$AGENT_DIR"/*) ;;
+    *) [[ "${KIRO_ACP_FORCE:-0}" == "1" && -d "$REPO_DIR/.git" ]] || {
+         echo "error: refusing to remove $REPO_DIR (outside $AGENT_DIR); set KIRO_ACP_FORCE=1 to override" >&2
+         return 1
+       } ;;
+  esac
   rm -rf "$REPO_DIR"
   rm -f "$ENV_FILE" "$PID_FILE" "$LOG_FILE"
   echo "Uninstalled kiro-acp (removed $REPO_DIR, $ENV_FILE, $LOG_FILE)"
@@ -150,9 +165,10 @@ case "${1:-status}" in
   status)    cmd_status ;;
   uninstall) cmd_uninstall ;;
   update)
-    cmd_stop
+    [[ -d "$REPO_DIR/.git" ]] || { echo "error: not installed; run 'kiro-acp.sh install'" >&2; exit 1; }
     (cd "$REPO_DIR" && git pull --ff-only)
     ensure_repo
+    cmd_stop
     render_env
     cmd_start
     ;;

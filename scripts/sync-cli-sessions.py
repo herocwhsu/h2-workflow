@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Incremental, idempotent exporter: Claude Code, Codex CLI & agy sessions -> Langfuse.
+"""Incremental, idempotent exporter: Claude Code, Codex CLI, agy & kiro-cli sessions -> Langfuse.
 
 Reads local session transcripts from:
   - Claude Code: ~/.claude/projects/*/*.jsonl (+ <session>/subagents/agent-*.jsonl)
   - Codex CLI:   ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
   - agy:         ~/.gemini/antigravity-cli/conversations/<id>.db (SQLite + protobuf steps)
+  - kiro-cli:    ~/.kiro/sessions/<hash>/sess_<id>/messages.jsonl (--agent kiro; credits, no token counts)
 
 Exports deterministic (uuid5) traces, LLM generations, tool spans (with error
 status), subagent spans, estimated costs, and `tool_success_rate` scores to
-Langfuse's `/api/public/ingestion` REST API using Python stdlib only.
+Langfuse's `/api/public/ingestion` REST API (or OTLP `/api/public/otel/v1/traces` when
+`LANGFUSE_API_MODE=otel`) using Python stdlib only. Every trace carries a `harness:*` tag.
 
 Usage:
   python3 scripts/sync-cli-sessions.py --since-hours 72
@@ -1323,7 +1325,7 @@ def parse_kiro_session(path: pathlib.Path, capture: str = "sanitized") -> list[d
         if not isinstance(payload, dict):
             continue
         ptype = payload.get("type")
-        ts = str(rec.get("timestamp") or session_meta.get("createdAt") or now_iso())
+        ts = str(rec.get("timestamp") or session_meta.get("createdAt") or _iso_now())
 
         if ptype == "user":
             if cur is not None:

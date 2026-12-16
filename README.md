@@ -11,10 +11,10 @@ A portable **Pi package** (no Pi fork required) that brings a lean, model-agnost
   - `polish-input.ts` — Rewrites single-line prompts into natural English and renders `[polish] ...` durably in the transcript without entering LLM context. Supports `/polish [status|on|off|replace|display|model|test]`.
   - `work-context.ts` — Source-agnostic work item & phase tracker (`/work [status|<ref>|phase <p>|clear]`) supporting Slack, Jira, GitHub, Linear, git branches, or `PI_WORK_ID` / `PI_WORK_SOURCE` env vars. Auto-updates phase on `/intake`, `/plan`, `/tdd`, `/review`.
   - `subagent/` — Multi-model subagents (`single`, `parallel`, `chain`) with bundled roles, user/project overrides, comma-separated model fallback lists, and `/agents` inspection.
-  - `goal-loop.ts` — Provider-agnostic autonomous loop (`/loop [--max N] [--verify "cmd"] <task>`) that works across `kiro-claude`, `kiro-codex`, `antigravity`, and any other Pi provider, auto-scoring `--verify` pass/fail into Langfuse.
+  - `goal-loop.ts` — Provider-agnostic autonomous loop (`/loop [--max N] [--verify "cmd"] <task>`) that works across `kiro-claude`, `antigravity`, and any other Pi provider, auto-scoring `--verify` pass/fail into Langfuse.
   - `harness-gates.ts` — Mechanically runs `agent-harness.json` `verify` commands and shell syntax checks on `agent_before_settle` (`/gates [status|on|off|run]`), auto-scoring gate pass/fail into Langfuse.
-  - `outside-agent.ts` — `outside_agent` tool + `/outside [status|delegate|review|investigate <prompt>]`. Runs outside agents (official `agy` CLI, claude, codex, kiro) via bundled `scripts/outside-agent.sh` reading `catalog.json` (override with `OUTSIDE_AGENT_SH`). Features LRU rotation across healthy non-caller agents, cross-family ordering for `review`/`investigate`, `--agent <name>` pinning, and a `>= 1200s` timeout floor across all purposes. No OAuth reuse, so no Antigravity ToS risk. Disable with `PI_WORKFLOW_DISABLE_OUTSIDE=1`.
-  - `langfuse-trace.ts` — Zero-dependency Langfuse exporter (traces tagged with `work_id`, `work_source`, `phase`, per-turn token/cache usage, tool spans, nested subagents, automatic gate scores, and deterministic efficiency scores: `turns_per_trace`, `tool_calls_per_trace`, `tool_success_rate`, `cache_hit_rate`; `/langfuse [status|ping|reload|score]`). Works identically with local Langfuse v2 (`http://localhost:3000`) and remote Langfuse v3 (`https://langfuse.example.com`).
+  - `outside-agent.ts` — `outside_agent` tool + `/outside [status|delegate|review|investigate <prompt>]`. Runs outside agents through bundled `scripts/outside-agent.sh` (models from `catalog.json` `outsideAgents`; override the script with `OUTSIDE_AGENT_SH`). Agents are named `<runner>:<family>`; see [Outside agents](#outside-agents). No OAuth reuse, so no Antigravity ToS risk. Disable with `PI_WORKFLOW_DISABLE_OUTSIDE=1`.
+  - `langfuse-trace.ts` — Zero-dependency Langfuse exporter (every trace tagged `harness:pi`, plus `work_id`, `work_source`, `phase`, per-turn token/cache usage, tool spans, nested subagents, automatic gate scores, and deterministic efficiency scores: `turns_per_trace`, `tool_calls_per_trace`, `tool_success_rate`, `cache_hit_rate`; `/langfuse [status|ping|reload|on|off|capture|switch|score]`; opt-in `LANGFUSE_API_MODE=otel` sends OTLP/HTTP to `/api/public/otel/v1/traces`, and failed batches are spooled to `~/.pi/agent/langfuse-spool/<host>/` and re-sent on the next flush). Works identically with local Langfuse v2 (`http://localhost:3000`) and remote Langfuse v3 (`https://langfuse.example.com`).
 - **Lean 4-Step Workflow Prompts (`prompts/`)**
   1. `/intake <ref, URL, or topic>` — `scout` subagent gathers context from any source (Slack, Jira, GitHub, Confluence, Apidog, or pasted spec) + repo scan into a compact brief.
   2. `/plan [focus]` — `planner` subagent (stronger model, read-only) produces Design + TDD Test Plan.
@@ -60,6 +60,57 @@ git pull && python3 scripts/sync-host.py --apply
 ```
 Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts` also auto-applies updates on the next Pi startup.
 
+## Outside agents
+
+Canonical IDs are `<runner>:<family>`. Legacy names still work everywhere (`--agent`, `outside-agents.conf`).
+
+| Runner | Transport | IDs (legacy alias) | Tools | Default pool |
+|---|---|---|---|---|
+| `kiro-cli` | native `kiro-cli chat --no-interactive`, no daemon | `kiro-cli:claude` (`kiro-claude`), `kiro-cli:gpt` (`kiro-codex`) | per purpose: review `fs_read,grep,glob`; investigate adds `execute_bash`; delegate with `--allow-edits` adds `fs_write` | yes, tried first |
+| `kiro-gw` | `claude`/`codex` CLI through Docker gateway `:7788` | `kiro-gw:claude` (`claude-kiro`), `kiro-gw:gpt` (`codex-kiro`) | the CLI's own tools | yes |
+| `kiro-acp` | `claude`/`codex` CLI through ACP bridge `:7789` | `kiro-acp:claude` (`claude-kiro-acp`), `kiro-acp:gpt` (`codex-kiro-acp`) | none: read-only, edits are skipped | no, opt-in only |
+| `agy` | Antigravity CLI | `agy:gemini` (`agy`) | agy review allowlist | yes |
+| `direct` | official CLI login | `direct:claude` (`claude`), `direct:gpt` (`codex`) | the CLI's own tools | only if logged in |
+
+Ordering for one call: agents in a rate-limit cooldown are dropped. The rest are sorted by, in priority order: caller's own model family last (`review` and `investigate` only), agents with a recent auth failure last, transport tier (`kiro-cli`/`kiro-acp` before `kiro-gw`), then least recently used. Candidates are tried in that order until one succeeds.
+
+```bash
+outside-agent.sh run --purpose review --from gemini "..."                         # automatic
+outside-agent.sh run --purpose review --from gemini --runner kiro-cli --family gpt "..."
+outside-agent.sh run --purpose review --from gemini --runner kiro-acp "..."        # opt-in, read-only
+outside-agent.sh run --purpose delegate --from gemini --agent kiro-cli:claude --allow-edits "..."
+outside-agent.sh status | init [--force] | reset [agent|group]
+```
+
+`outside-agents.conf` is never rewritten by install or update. On a host upgraded from the old names, run `outside-agent.sh init --force` to pick up the `kiro-cli` runner.
+
+```mermaid
+flowchart LR
+  C[Caller: Pi, Claude, Codex, agy] -->|outside_agent / outside-agent.sh| R{order candidates}
+  R -->|tier 0| K[kiro-cli:* native]
+  R -->|tier 1| G[kiro-gw:* via :7788 Docker]
+  R -->|opt-in, read-only| A[kiro-acp:* via :7789]
+  R --> Y[agy:gemini]
+  R --> D[direct:*]
+  K --> KA[(Kiro backend)]
+  G --> KA
+  A --> KA
+  Pi[Pi /model kiro-claude/*] -->|interactive coding| G
+```
+
+## Kiro gateways: install, update, uninstall
+
+| | `:7788` gateway (`scripts/kiro-gateway/kiro-gateway.sh`) | `:7789` ACP bridge (`scripts/kiro-acp/kiro-acp.sh`) |
+|---|---|---|
+| Runs as | Docker container `kiro-gateway` | background `uv run main.py` in `~/.pi/agent/kiro-acp` |
+| Install | `init` | `install` (needs `uv`) |
+| Update | `update`; recreates the container when the image or `~/.env.kiro-gateway` changed | `update` (pulls before stopping) |
+| Stop / start | `stop` / `start` | `stop` / `start`, `status` |
+| Uninstall | `uninstall` | `uninstall` |
+| Left behind | proxy key in Keychain or `secret-tool`, shell aliases, `~/kiro-gateway-logs`, `~/.hermes/.env` key | proxy key in Keychain or `secret-tool` |
+
+`:7789` is not started at boot; start it when you want ACP A/B runs. Its tools are denied (`ACP_TRUST_TOOLS=false`), and every request opens a fresh session with the full transcript and no prompt cache, so use it for short read-only checks, not long interactive sessions.
+
 ## Local Langfuse Container & Switching to Remote
 
 Start a lightweight local Langfuse v2 stack (`langfuse-web` + `postgres:16-alpine` on `127.0.0.1:3000`) with auto-seeded project & API keys written to `~/.pi/agent/langfuse.env`:
@@ -72,7 +123,7 @@ bash scripts/langfuse-up.sh --down
 
 To switch to your remote Langfuse server (e.g. `https://langfuse.example.com`) once it is ready, edit `~/.pi/agent/langfuse.env` with the remote `LANGFUSE_HOST` and keys, then run `/langfuse reload` and `/langfuse ping` inside Pi — no restart or code changes needed.
 
-To also export outside CLI sessions (Claude Code, Codex CLI, and `agy`) into Langfuse idempotently with `turns_per_trace`, `tool_calls_per_trace`, `tool_success_rate`, and `cache_hit_rate` scores, run `python3 scripts/sync-cli-sessions.py` (or `--hook-bg claude|codex|agy` from a CLI Stop hook). `kiro-gateway` skips `pi,claude-cli,codex` by default (`LANGFUSE_SKIP_CLIENTS`) so proxy traces never double-count synced CLI spend.
+To also export outside CLI sessions (Claude Code, Codex CLI, `agy`, and native `kiro-cli` via `--agent kiro`) into Langfuse idempotently with `turns_per_trace`, `tool_calls_per_trace`, `tool_success_rate`, and `cache_hit_rate` scores, run `python3 scripts/sync-cli-sessions.py` (or `--hook-bg claude|codex|agy` from a CLI Stop hook). `kiro-gateway` skips `pi,claude-cli,codex` by default (`LANGFUSE_SKIP_CLIENTS`) so proxy traces never double-count synced CLI spend.
 
 ## Integrating with `agent-native`
 
