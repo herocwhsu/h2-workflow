@@ -32,7 +32,7 @@ def _repo_id(start: str) -> str:
 
 
 _KEYCHAIN_PREFIX = _repo_id(__file__)
-_FALLBACK_STORE = f"~/.{_KEYCHAIN_PREFIX}/credentials.json"
+_FALLBACK_STORE = os.path.join(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent", "credentials.json")
 
 
 def _slugify_url(url: str) -> str:

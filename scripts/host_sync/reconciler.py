@@ -31,6 +31,7 @@ from .profiles import (
     resolve_active_skill_paths,
     write_host_profiles,
 )
+from .runtime import reconcile_legacy_runtime, reconcile_runtime_venv
 from .shell_env import (
     WORKFLOW_ENV_FILENAME,
     detect_shell_rc,
@@ -243,7 +244,7 @@ def sync_host(
         try:
             lock_cm = sync_lock(agent_dir, timeout_s=lock_timeout_s)
             with lock_cm:
-                return _sync_host_locked(
+                result = _sync_host_locked(
                     resolved_repo=resolved_repo,
                     home=home,
                     agent_dir=agent_dir,
@@ -259,7 +260,14 @@ def sync_host(
                     with_rules=with_rules,
                     write_static_models=write_static_models,
                     profiles=profiles,
+                    run_venv=False,
                 )
+            # The SDK venv build can take minutes, so it runs after the lock is released.
+            _venv_result(
+                resolved_repo, agent_dir, True, install_packages,
+                result["changed"], result["unchanged"], result["skipped"], result["warnings"],
+            )
+            return result
         except SyncLockTimeout as exc:
             return {
                 "fingerprint": compute_fingerprint(resolved_repo),
@@ -295,6 +303,25 @@ def sync_host(
     )
 
 
+def _venv_result(
+    repo: pathlib.Path,
+    agent_dir: pathlib.Path,
+    apply: bool,
+    allow_network: bool,
+    changed: list[str],
+    unchanged: list[str],
+    skipped: list[str],
+    warnings: list[str],
+) -> None:
+    st = reconcile_runtime_venv(repo, agent_dir, apply, allow_network, warnings)
+    if st == "changed":
+        changed.append("runtime-venv")
+    elif st == "unchanged":
+        unchanged.append("runtime-venv")
+    else:
+        skipped.append("runtime-venv")
+
+
 def _sync_host_locked(
     resolved_repo: pathlib.Path,
     home: pathlib.Path,
@@ -311,6 +338,7 @@ def _sync_host_locked(
     with_rules: bool,
     write_static_models: bool,
     profiles: Optional[list[str]],
+    run_venv: bool = True,
 ) -> dict[str, Any]:
     cfg_path = resolved_repo / "host-config.json"
     host_cfg: dict[str, Any] = {}
@@ -483,6 +511,12 @@ def _sync_host_locked(
         unchanged.append("runtime-lib")
     else:
         skipped.append("runtime-lib")
+
+    legacy_st = reconcile_legacy_runtime(home, agent_dir, apply, warnings)
+    (changed if legacy_st == "changed" else unchanged).append("legacy-runtime")
+
+    if run_venv:
+        _venv_result(resolved_repo, agent_dir, apply, install_packages, changed, unchanged, skipped, warnings)
 
     profiles_cfg = host_cfg.get("profiles") if isinstance(host_cfg.get("profiles"), dict) else {}
     valid_profiles = {k for k in profiles_cfg.keys() if isinstance(k, str) and k != "common"}

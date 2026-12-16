@@ -56,6 +56,11 @@ pi remove <package-spec>                         # drop the Pi package itself
 Uninstall leaves a tombstone in `pi-workflow-sync-state.json` so Pi's startup auto-sync does not re-apply the host files. To use pi-workflow again, run `bash scripts/setup-host.sh` or `/workflow-sync apply`. Uninstall removes only hooks whose command points into a pi-workflow checkout, only symlinks that point at pi-workflow files, and `workflow-env.sh` only when it carries the pi-workflow header; anything else is kept and reported as a warning (exit code 1).
 `setup-host.sh` exits 3 and prints `PARTIAL` when `pi` is not installed, after the host files were already written.
 
+Runtime state lives under `~/.pi/agent` (`config.sh`, `outside-agents.conf`, `credentials.json`, `venv/`); Keychain entries keep the historical `agent-skills-setup:` prefix. Sync handles the rest of the setup:
+- `legacy-runtime` copies those three files from a retired `~/.agent-skills-setup` when missing. It never overwrites or deletes, so the old directory can be removed afterwards.
+- `runtime-venv` builds `~/.pi/agent/venv` from `requirements-runtime.txt` (the SDKs polish-input needs). It needs network, so it is skipped by Pi's startup auto-sync (`--no-install-packages`) and runs under `setup-host.sh`, `/workflow-sync apply` and `update-all.sh`. Set `PI_WORKFLOW_SKIP_RUNTIME_VENV=1` on offline hosts.
+- Outside agents are probed by `bash scripts/outside-agent.sh init`; `setup-host.sh` prints a hint when no `outside-agents.conf` exists.
+
 Update on any host anytime (just sync + restart Pi or `/reload` — no manual re-config):
 ```bash
 # If installed via `pi install git:...`:

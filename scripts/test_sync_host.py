@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parent / "sync-host.py"
 REPO_DIR = SCRIPT_PATH.parent.parent
@@ -28,6 +29,9 @@ def load_module():
 class TestSyncHost(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()
+        patcher = unittest.mock.patch.dict(os.environ, {"PI_WORKFLOW_SKIP_RUNTIME_VENV": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _make_fake_home(self, tmp: str) -> pathlib.Path:
         home = pathlib.Path(tmp) / "home"
@@ -647,6 +651,7 @@ class TestSyncHost(unittest.TestCase):
                 "SHELL": "/bin/zsh",
                 "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                 "PI_CODING_AGENT_DIR": str(home / ".pi" / "agent"),
+                "PI_WORKFLOW_SKIP_RUNTIME_VENV": "1",
             }
             proc = subprocess.run(
                 ["/bin/bash", str(REPO_DIR / "scripts" / "setup-host.sh")],
@@ -1369,6 +1374,287 @@ class TestSyncHost(unittest.TestCase):
             res = self.mod.sync_host(repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, apply=True, skip_packages=True, skip_hooks=True, skip_shell_rc=True)
             self.assertEqual((pi_dir / "settings.json").read_text(encoding="utf-8"), '["keep", "me"]')
             self.assertTrue(any("pi-compaction" in w for w in res["warnings"]))
+
+
+class TestLegacyRuntime(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+        patcher = unittest.mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("PI_WORKFLOW_SKIP_RUNTIME_VENV", None)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = pathlib.Path(self.tmp.name) / "home"
+        self.pi = self.home / ".pi" / "agent"
+        self.legacy = self.home / ".agent-skills-setup"
+        self.pi.mkdir(parents=True)
+
+    def _sync(self, **kw):
+        base = dict(
+            repo_dir=REPO_DIR, home_dir=self.home, pi_agent_dir=self.pi, apply=True,
+            skip_models=True, skip_env=True, skip_shell_rc=True, skip_hooks=True,
+            skip_packages=True, install_packages=False,
+        )
+        base.update(kw)
+        return self.mod.sync_host(**base)
+
+    def test_legacy_files_are_copied_once_and_never_overwrite_or_delete(self):
+        self.legacy.mkdir()
+        (self.legacy / "config.sh").write_text("GEMINI_USER=a\n")
+        (self.legacy / "outside-agents.conf").write_text("agy\n")
+        (self.legacy / "credentials.json").write_text("{}")
+        (self.legacy / "credentials.json").chmod(0o600)
+        (self.pi / "outside-agents.conf").write_text("claude\n")
+
+        res = self._sync()
+
+        self.assertIn("legacy-runtime", res["changed"])
+        self.assertEqual((self.pi / "config.sh").read_text(), "GEMINI_USER=a\n")
+        self.assertEqual((self.pi / "outside-agents.conf").read_text(), "claude\n")
+        self.assertEqual((self.pi / "credentials.json").stat().st_mode & 0o777, 0o600)
+        self.assertTrue((self.legacy / "config.sh").exists())
+        self.assertIn("legacy-runtime", self._sync()["unchanged"])
+
+    def test_check_mode_reports_but_copies_nothing(self):
+        self.legacy.mkdir()
+        (self.legacy / "config.sh").write_text("X=1\n")
+        res = self._sync(apply=False)
+        self.assertIn("legacy-runtime", res["changed"])
+        self.assertFalse((self.pi / "config.sh").exists())
+
+    def test_no_legacy_dir_is_a_noop(self):
+        res = self._sync()
+        self.assertIn("legacy-runtime", res["unchanged"])
+        self.assertFalse((self.pi / "config.sh").exists())
+
+    def test_runtime_venv_is_built_from_pinned_requirements_and_rebuilt_only_on_change(self):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if "venv" in cmd:
+                py = pathlib.Path(cmd[-1]) / "bin" / "python"
+                py.parent.mkdir(parents=True, exist_ok=True)
+                py.write_text("")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        import host_sync.runtime as rt
+        orig = rt.subprocess.run
+        rt.subprocess.run = fake_run
+        self.addCleanup(setattr, rt.subprocess, "run", orig)
+
+        res = self._sync(install_packages=True)
+        self.assertIn("runtime-venv", res["changed"])
+        self.assertTrue(any("-r" in c and str(REPO_DIR / "requirements-runtime.txt") in c for c in calls))
+        n = len(calls)
+        self.assertIn("runtime-venv", self._sync(install_packages=True)["unchanged"])
+        self.assertEqual(len(calls), n)
+
+    def test_runtime_venv_is_skipped_without_network_permission_and_in_check_mode(self):
+        res = self._sync(install_packages=False)
+        self.assertTrue(any(s.startswith("runtime-venv") for s in res["skipped"]))
+        res = self._sync(apply=False, install_packages=True)
+        self.assertIn("runtime-venv", res["changed"])
+        self.assertFalse((self.pi / "venv").exists())
+
+    def test_runtime_venv_failure_is_a_warning_not_a_crash(self):
+        import host_sync.runtime as rt
+        orig = rt.subprocess.run
+        rt.subprocess.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "boom")
+        self.addCleanup(setattr, rt.subprocess, "run", orig)
+        res = self._sync(install_packages=True)
+        self.assertNotIn("runtime-venv", res["changed"])
+        self.assertTrue(any("runtime-venv" in w and "boom" in w for w in res["warnings"]))
+
+    def test_credential_store_keeps_keychain_prefix_but_keeps_state_under_the_pi_agent_dir(self):
+        out = subprocess.check_output(
+            ["bash", "-c", f'source "{REPO_DIR}/scripts/credentials/_store.sh"; echo "$_KEYCHAIN_PREFIX|$_SKILLS_RUNTIME_DIR|$_FALLBACK_STORE"'],
+            env={"HOME": str(self.home), "PATH": os.environ["PATH"]},
+            text=True,
+        ).strip()
+        self.assertEqual(out, f"agent-skills-setup|{self.home}/.pi/agent|{self.home}/.pi/agent/credentials.json")
+
+    def test_runtime_venv_is_rebuilt_clean_when_requirements_change_or_python_is_gone(self):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if "venv" in cmd:
+                py = pathlib.Path(cmd[-1]) / "bin" / "python"
+                py.parent.mkdir(parents=True, exist_ok=True)
+                py.write_text("")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        import host_sync.runtime as rt
+        orig = rt.subprocess.run
+        rt.subprocess.run = fake_run
+        self.addCleanup(setattr, rt.subprocess, "run", orig)
+
+        self._sync(install_packages=True)
+        stamp = self.pi / "venv" / ".requirements.sha256"
+        stamp.write_text("stale\n")
+        calls.clear()
+        res = self._sync(install_packages=True)
+        self.assertIn("runtime-venv", res["changed"])
+        self.assertTrue(any("venv" in c and "--clear" in c for c in calls))
+        self.assertNotEqual(stamp.read_text().strip(), "stale")
+
+        (self.pi / "venv" / "bin" / "python").unlink()
+        (self.pi / "venv" / "bin" / "python").symlink_to(self.pi / "gone")
+        calls.clear()
+        self.assertIn("runtime-venv", self._sync(install_packages=True)["changed"])
+        self.assertTrue(any("--clear" in c for c in calls))
+
+    def test_skip_env_var_wins_in_check_mode_too_and_only_for_the_value_1(self):
+        os.environ["PI_WORKFLOW_SKIP_RUNTIME_VENV"] = "1"
+        res = self._sync(apply=False, install_packages=True)
+        self.assertNotIn("runtime-venv", res["changed"])
+        self.assertTrue(any(s.startswith("runtime-venv") for s in res["skipped"]))
+        os.environ["PI_WORKFLOW_SKIP_RUNTIME_VENV"] = "0"
+        self.assertIn("runtime-venv", self._sync(apply=False, install_packages=True)["changed"])
+
+    def test_legacy_copy_failure_is_a_warning_and_not_reported_as_changed(self):
+        self.legacy.mkdir()
+        (self.legacy / "config.sh").write_text("X=1\n")
+        import host_sync.runtime as rt
+        orig = rt._copy_private
+        def boom(*a, **k):
+            raise PermissionError("nope")
+        rt._copy_private = boom
+        self.addCleanup(setattr, rt, "_copy_private", orig)
+        res = self._sync()
+        self.assertNotIn("legacy-runtime", res["changed"])
+        self.assertTrue(any("legacy-runtime" in w and "nope" in w for w in res["warnings"]))
+
+    def test_runtime_dir_is_set_when_lib_sh_pre_exports_the_keychain_prefix_under_set_u(self):
+        out = subprocess.check_output(
+            ["bash", "-euo", "pipefail", "-c", f'source "{REPO_DIR}/lib/lib.sh"; echo "$_SKILLS_RUNTIME_DIR|$_FALLBACK_STORE"'],
+            env={"HOME": str(self.home), "PATH": os.environ["PATH"]},
+            text=True,
+        ).strip()
+        self.assertEqual(out, f"{self.home}/.pi/agent|{self.home}/.pi/agent/credentials.json")
+
+    def test_copied_secrets_are_0600_whatever_the_source_mode(self):
+        self.legacy.mkdir()
+        for n in ("credentials.json", "config.sh"):
+            (self.legacy / n).write_text("{}")
+            (self.legacy / n).chmod(0o644)
+        self._sync()
+        for n in ("credentials.json", "config.sh"):
+            self.assertEqual((self.pi / n).stat().st_mode & 0o777, 0o600)
+
+    def test_credentials_saved_before_the_first_sync_are_merged_not_orphaned(self):
+        self.legacy.mkdir()
+        (self.legacy / "credentials.json").write_text(json.dumps({"p:old": "1", "p:both": "legacy"}))
+        (self.pi / "credentials.json").write_text(json.dumps({"p:new": "2", "p:both": "kept"}))
+        (self.pi / "credentials.json").chmod(0o600)
+        res = self._sync()
+        self.assertIn("legacy-runtime", res["changed"])
+        merged = json.loads((self.pi / "credentials.json").read_text())
+        self.assertEqual(merged, {"p:new": "2", "p:both": "kept", "p:old": "1"})
+        self.assertEqual((self.pi / "credentials.json").stat().st_mode & 0o777, 0o600)
+        self.assertIn("legacy-runtime", self._sync()["unchanged"])
+
+    def _fake_pip(self, fail=False):
+        import host_sync.runtime as rt
+
+        def fake_run(cmd, **kw):
+            if "venv" in cmd:
+                py = pathlib.Path(cmd[-1]) / "bin" / "python"
+                py.parent.mkdir(parents=True, exist_ok=True)
+                py.write_text("")
+            elif fail:
+                return subprocess.CompletedProcess(cmd, 1, "", "offline")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        orig = rt.subprocess.run
+        rt.subprocess.run = fake_run
+        self.addCleanup(setattr, rt.subprocess, "run", orig)
+
+    def test_failed_rebuild_keeps_the_working_venv_and_leaves_no_staging_dir(self):
+        self._fake_pip()
+        self._sync(install_packages=True)
+        venv = self.pi / "venv"
+        (venv / "marker").write_text("keep")
+        (venv / ".requirements.sha256").write_text("stale\n")
+        self._fake_pip(fail=True)
+        res = self._sync(install_packages=True)
+        self.assertNotIn("runtime-venv", res["changed"])
+        self.assertEqual((venv / "marker").read_text(), "keep")
+        self.assertEqual([p.name for p in self.pi.iterdir() if p.name.startswith("venv.")], [])
+
+    def test_first_failed_build_leaves_no_half_built_venv(self):
+        self._fake_pip(fail=True)
+        self._sync(install_packages=True)
+        self.assertFalse((self.pi / "venv").exists())
+
+    def test_symlinked_venv_is_never_touched(self):
+        victim = self.home / "victim"
+        victim.mkdir()
+        (victim / "important.txt").write_text("x")
+        (self.pi / "venv").symlink_to(victim)
+        self._fake_pip()
+        res = self._sync(install_packages=True)
+        self.assertTrue(any("symlink" in w for w in res["warnings"]))
+        self.assertTrue((victim / "important.txt").exists())
+
+    def test_corrupt_stamp_is_treated_as_stale_not_a_crash(self):
+        self._fake_pip()
+        self._sync(install_packages=True)
+        (self.pi / "venv" / ".requirements.sha256").write_bytes(b"\xff\xfe\x00")
+        res = self._sync(install_packages=False)
+        self.assertTrue(any(s.startswith("runtime-venv") for s in res["skipped"]))
+
+    def test_check_and_apply_agree_once_everything_is_migrated_or_offline(self):
+        self.legacy.mkdir()
+        (self.legacy / "credentials.json").write_text(json.dumps({"k": "v"}))
+        self._sync()
+        res = self._sync(apply=False)
+        self.assertIn("legacy-runtime", res["unchanged"])
+        res = self._sync(apply=False, install_packages=False)
+        self.assertTrue(any(s.startswith("runtime-venv") for s in res["skipped"]))
+
+    def test_merge_ignores_a_preexisting_world_readable_tmp_file(self):
+        self.legacy.mkdir()
+        (self.legacy / "credentials.json").write_text(json.dumps({"a": "1"}))
+        (self.pi / "credentials.json").write_text(json.dumps({"b": "2"}))
+        (self.pi / "credentials.json").chmod(0o600)
+        (self.pi / "credentials.json.tmp").write_text("x")
+        (self.pi / "credentials.json.tmp").chmod(0o644)
+        self._sync()
+        self.assertEqual((self.pi / "credentials.json").stat().st_mode & 0o777, 0o600)
+
+    def test_unreadable_legacy_file_does_not_leave_an_empty_copy_that_blocks_retry(self):
+        self.legacy.mkdir()
+        (self.legacy / "config.sh").write_text("X=1\n")
+        (self.legacy / "config.sh").chmod(0)
+        self.addCleanup((self.legacy / "config.sh").chmod, 0o600)
+        if os.access(self.legacy / "config.sh", os.R_OK):
+            self.skipTest("running as a user that ignores file modes")
+        self._sync()
+        self.assertFalse((self.pi / "config.sh").exists())
+        (self.legacy / "config.sh").chmod(0o600)
+        self._sync()
+        self.assertEqual((self.pi / "config.sh").read_text(), "X=1\n")
+
+    def test_failed_swap_restores_the_previous_venv(self):
+        self._fake_pip()
+        self._sync(install_packages=True)
+        venv = self.pi / "venv"
+        (venv / "marker").write_text("keep")
+        (venv / ".requirements.sha256").write_text("stale\n")
+        import host_sync.runtime as rt
+        real = rt.os.replace
+        def flaky(src, dst):
+            if "venv.new-" in str(src):
+                raise OSError("swap failed")
+            return real(src, dst)
+        rt.os.replace = flaky
+        self.addCleanup(setattr, rt.os, "replace", real)
+        res = self._sync(install_packages=True)
+        self.assertTrue(any("swap failed" in w for w in res["warnings"]))
+        self.assertEqual((venv / "marker").read_text(), "keep")
 
 
 if __name__ == "__main__":

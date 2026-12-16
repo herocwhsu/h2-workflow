@@ -28,11 +28,14 @@ if [[ -z "${_KEYCHAIN_PREFIX:-}" ]]; then
     fi
   done
   readonly _KEYCHAIN_PREFIX="${_store_id:-agent-skills-setup}"
-  # Published for anything that sources this file: service.sh sources _store.sh
-  # and nothing else, so it has no other way to reach the derived path.
-  readonly _SKILLS_RUNTIME_DIR="$HOME/.${_KEYCHAIN_PREFIX}"
   unset _store_id _d
 fi
+
+# Published for anything that sources this file: service.sh sources _store.sh and
+# nothing else, so it has no other way to reach the path. The keychain prefix stays
+# historical; only the on-disk state moved to the Pi agent dir. Set outside the
+# prefix guard because lib.sh pre-exports _KEYCHAIN_PREFIX before sourcing this file.
+_SKILLS_RUNTIME_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 
 _svc_key() { echo "${_KEYCHAIN_PREFIX}:$1"; }
 

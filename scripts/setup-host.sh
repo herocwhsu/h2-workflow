@@ -55,6 +55,10 @@ if [[ "$CHECK_ONLY" -eq 1 || "$UNINSTALL" -eq 1 ]]; then
   exit 0
 fi
 
+if [[ ! -f "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/outside-agents.conf" ]]; then
+  echo "[setup-host] No outside-agents.conf yet. Detect usable outside agents with: bash $REPO_DIR/scripts/outside-agent.sh init"
+fi
+
 if ! command -v pi >/dev/null 2>&1; then
   echo "[setup-host] 'pi' binary not found on PATH."
   echo "  Install Pi first: curl -fsSL https://pi.dev/install.sh | sh"
