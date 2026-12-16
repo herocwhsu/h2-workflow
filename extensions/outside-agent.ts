@@ -7,7 +7,7 @@
  *
  * No OAuth tokens are reused: each outside agent runs as its own official CLI.
  *
- * Tool:    outside_agent { purpose, prompt, runner?, family?, agent?, model?, effort?, allowEdits?, allowExec?, timeout?, cwd?, rubric? }
+ * Tool:    outside_agent { purpose, prompt, runner?, family?, agent?, tier?, model?, effort?, allowEdits?, allowExec?, timeout?, cwd?, rubric? }
  * Command: /outside [status | delegate|review|investigate <prompt>]
  *
  * Env:
@@ -63,6 +63,7 @@ interface RunArgs {
 	runner?: string;
 	family?: string;
 	agent?: string;
+	tier?: "better" | "normal";
 	model?: string;
 	effort?: string;
 	allowEdits?: boolean;
@@ -80,6 +81,7 @@ export function buildArgv(a: RunArgs): string[] {
 	if (a.runner) argv.push("--runner", a.runner);
 	if (a.family) argv.push("--family", a.family);
 	if (a.agent) argv.push("--agent", a.agent);
+	if (a.tier) argv.push("--tier", a.tier);
 	if (a.model) argv.push("--model", a.model);
 	if (a.effort) argv.push("--effort", a.effort);
 	if (a.rubric) argv.push("--rubric");
@@ -170,6 +172,7 @@ export default function (pi: ExtensionAPI) {
 			runner: Type.Optional(Type.String({ description: "Filter by runner/transport (kiro-cli, kiro-gw, kiro-acp, agy, direct)" })),
 			family: Type.Optional(Type.String({ description: "Filter by model family (claude, gpt, gemini)" })),
 			agent: Type.Optional(Type.String({ description: "Force a specific agent (e.g. kiro-cli:claude, kiro-gw:gpt, or legacy alias)" })),
+			tier: Type.Optional(StringEnum(["better", "normal"] as const, { description: "Model tier override (better | normal). Default: review/investigate=better, delegate=normal" })),
 			model: Type.Optional(Type.String({ description: "agy model name; runs agy only" })),
 			effort: Type.Optional(StringEnum(["low", "medium", "high", "xhigh", "max"] as const, { description: "agy effort; needs model" })),
 			allowEdits: Type.Optional(Type.Boolean({ description: "Let a delegate edit files. Default false" })),
@@ -189,6 +192,7 @@ export default function (pi: ExtensionAPI) {
 					runner: params.runner,
 					family: params.family,
 					agent: params.agent,
+					tier: params.tier,
 					model: params.model,
 					effort: params.effort,
 					allowEdits: params.allowEdits,

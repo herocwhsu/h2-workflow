@@ -21,21 +21,34 @@ for a in "$@"; do
     --pi) PI_SELF=1 ;;
     --clis) CLIS=1 ;;
     --check) CHECK=1 ;;
-    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \?//'; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0" | sed -E 's/^# ?//'; exit 0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
 
 FAILED=()
 CLI_NAMES=(claude codex agy kiro-cli)
+
+run_timeout() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
 cli_versions() {
   local c
   for c in "${CLI_NAMES[@]}"; do
     if command -v "$c" >/dev/null 2>&1; then echo "   $c: $("$c" --version 2>&1 | head -n1)"; else echo "   $c: not installed"; fi
   done
 }
-semver() { grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n1; }
-npm_latest() { command -v npm >/dev/null 2>&1 && timeout 30 npm view "$1" version 2>/dev/null | semver; }
+
+semver() { grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n1; }
+npm_latest() { command -v npm >/dev/null 2>&1 && run_timeout 30 npm view "$1" version 2>/dev/null | semver; }
 version_row() {
   local name="$1" cur="$2" latest="$3" status
   if [[ -z "$cur" ]]; then cur="-"; latest="-"; status="not installed"
@@ -65,14 +78,16 @@ PY
   version_row claude "$(cli_current claude)" "$(npm_latest @anthropic-ai/claude-code)"
   version_row codex "$(cli_current codex)" "$(npm_latest @openai/codex)"
   version_row agy "$(cli_current agy)" ""
-  local kiro_out kiro_cur kiro_latest
+  local kiro_out kiro_cur kiro_latest=""
   kiro_cur="$(cli_current kiro-cli)"
   if [[ -n "$kiro_cur" ]]; then
-    kiro_out="$(timeout 60 kiro-cli update --check 2>&1 || true)"
-    if grep -qi "current version" <<<"$kiro_out"; then kiro_latest="$kiro_cur"
-    else kiro_latest="$(grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' <<<"$kiro_out" | grep -vx "$kiro_cur" | head -n1)"; fi
+    kiro_out="$(run_timeout 60 kiro-cli update --check 2>&1 || true)"
+    kiro_latest="$(grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' <<<"$kiro_out" | grep -vxF "$kiro_cur" | head -n1)"
+    if [[ -z "$kiro_latest" ]] && grep -qi "you are on the current version" <<<"$kiro_out"; then
+      kiro_latest="$kiro_cur"
+    fi
   fi
-  version_row kiro-cli "$kiro_cur" "${kiro_latest:-}"
+  version_row kiro-cli "$kiro_cur" "$kiro_latest"
   echo "   (agy has no way to query its latest version; run \`agy update\` to check)"
 }
 
@@ -102,8 +117,11 @@ if [[ $CHECK -eq 1 ]]; then
   echo "==> versions"; show_version_table
   echo "(preview only: Pi packages, kiro-gateway and kiro-acp were not touched)"
 else
-  [[ $BUMP -eq 1 ]] && step "bump external skills" python3 "$HERE/bump-external-skills.py"
   step "pull and sync host" python3 "$HERE/sync-host.py" --pull --apply
+  if [[ $BUMP -eq 1 ]]; then
+    step "bump external skills" python3 "$HERE/bump-external-skills.py"
+    step "sync bumped external skills" python3 "$HERE/sync-host.py" --apply
+  fi
   if command -v pi >/dev/null 2>&1; then
     if [[ $PI_SELF -eq 1 ]]; then
       step "update pi and packages" env PI_WORKFLOW_DISABLE_AUTO_SYNC=1 pi update --all
@@ -117,9 +135,9 @@ else
     echo "-- before:"; cli_versions
     step "update CLIs" update_clis
     echo "-- after:"; cli_versions
-    step "permission tests" bash -c "cd '$HERE' && python3 -m unittest test_outside_agent_permissions test_outside_agent_sandbox"
+    step "permission tests" bash -c 'cd "$1" && python3 -m unittest test_outside_agent_permissions test_outside_agent_sandbox' _ "$HERE"
   fi
-  if [[ -f "${KIRO_GATEWAY_STATE_FILE:-$AGENT_DIR/kiro-gateway.state}" ]]; then
+  if [[ -f "${KIRO_GATEWAY_STATE_FILE:-$AGENT_DIR/kiro-gateway.state}" || -f "$HOME/.agent-skills-setup/kiro-gateway.state" ]]; then
     step "update kiro-gateway" bash "$HERE/kiro-gateway/kiro-gateway.sh" update
   else
     echo "-- kiro-gateway not installed; skipping"

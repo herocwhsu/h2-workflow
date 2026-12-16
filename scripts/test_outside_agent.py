@@ -4,6 +4,7 @@
 import importlib.util
 import pathlib
 import unittest
+import unittest.mock
 from datetime import datetime, timezone
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("outside_agent.py")
@@ -117,6 +118,56 @@ class TestOutsideAgentTimeout(unittest.TestCase):
         self.assertEqual(self.mod.resolve_agent("kiro-codex"), "kiro-cli:gpt")
         self.assertEqual(self.mod.resolve_agent("agy"), "agy:gemini")
         self.assertEqual(self.mod.resolve_agent("kiro-cli:claude"), "kiro-cli:claude")
+
+    def test_tier_override_selects_requested_tier_model(self):
+        # delegate defaults to normal, review defaults to better
+        self.assertEqual(self.mod.model_for("kiro-cli:claude", "delegate"), "claude-sonnet-5.5")
+        self.assertEqual(self.mod.model_for("kiro-cli:claude", "delegate", tier="better"), "claude-opus-5.5")
+        self.assertEqual(self.mod.model_for("kiro-cli:claude", "review"), "claude-opus-5.5")
+        self.assertEqual(self.mod.model_for("kiro-cli:claude", "review", tier="normal"), "claude-sonnet-5.5")
+
+        up = self.mod.build_argv("kiro-cli:claude", "hard task", "delegate", allow_edits=True, tier="better")
+        self.assertIn("claude-opus-5.5", up)
+        down = self.mod.build_argv("kiro-cli:gpt", "quick check", "review", allow_edits=False, tier="normal")
+        self.assertIn("gpt-6-luna", down)
+
+    def test_tier_and_model_together_exit_2(self):
+        rc = self.mod.main([
+            "run", "--purpose", "delegate", "--from", "gemini",
+            "--tier", "better", "--model", "gemini-4-neon-medium", "hi",
+        ])
+        self.assertEqual(rc, 2)
+
+    def test_cmd_run_passes_tier_to_run_one_and_reports_it(self):
+        seen = {}
+
+        def fake_run_one(name, prompt, purpose, allow_edits, timeout, cwd, model=None, effort=None, allow_exec=False, tier=None):
+            seen["name"] = name
+            seen["tier"] = tier
+            seen["model"] = model
+            return "ok", "done"
+
+        logged = {}
+
+        def fake_log_run(**kw):
+            logged.update(kw)
+
+        with (
+            unittest.mock.patch.object(self.mod, "read_conf", return_value=["kiro-cli:claude"]),
+            unittest.mock.patch.object(self.mod, "precheck", return_value=None),
+            unittest.mock.patch.object(self.mod, "run_one", side_effect=fake_run_one),
+            unittest.mock.patch.object(self.mod, "load_state", return_value={"auth": {}, "last_used": {}, "rate_limit": {}}),
+            unittest.mock.patch.object(self.mod, "save_state"),
+            unittest.mock.patch.object(self.mod, "_log_attempt"),
+            unittest.mock.patch.object(self.mod, "_log_outside_run", side_effect=fake_log_run),
+        ):
+            rc = self.mod.main([
+                "run", "--purpose", "delegate", "--from", "gemini",
+                "--agent", "kiro-cli:claude", "--tier", "better", "hard task",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, {"name": "kiro-cli:claude", "tier": "better", "model": None})
+        self.assertEqual(logged.get("model"), "claude-opus-5.5")
 
 
 if __name__ == "__main__":

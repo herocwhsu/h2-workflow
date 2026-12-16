@@ -535,6 +535,7 @@ def model_family(model: str) -> str:
     return next((f for p, f in _MODEL_FAMILIES if model.startswith(p)), "unknown")
 
 
+TIERS = ("better", "normal")
 TIER_BY_PURPOSE = {"investigate": "better", "review": "better", "delegate": "normal"}
 
 
@@ -568,8 +569,8 @@ def load_models() -> dict[str, dict[str, str]]:
     return normalized
 
 
-def model_for(name: str, purpose: str) -> str | None:
-    return load_models().get(resolve_agent(name), {}).get(TIER_BY_PURPOSE[purpose])
+def model_for(name: str, purpose: str, tier: str | None = None) -> str | None:
+    return load_models().get(resolve_agent(name), {}).get(tier or TIER_BY_PURPOSE[purpose])
 
 
 def build_argv(
@@ -580,12 +581,13 @@ def build_argv(
     model: str | None = None,
     effort: str | None = None,
     allow_exec: bool = False,
+    tier: str | None = None,
 ) -> list[str]:
     name = resolve_agent(name)
     exec_ok = purpose == "investigate" or (purpose == "review" and allow_exec)
-    effective = model or model_for(name, purpose)
+    effective = model or model_for(name, purpose, tier)
     if effective is None:
-        raise ValueError(f"no model in table for {name} {purpose}")
+        raise ValueError(f"no model in table for {name} {tier or purpose}")
     # agy rejects an --effort that differs from the level a model name ends in, so a
     # model gets --effort only when one was asked for.
     chosen = ["--model", effective, *(["--effort", effort] if effort else [])]
@@ -868,6 +870,7 @@ def run_one(
     model: str | None = None,
     effort: str | None = None,
     allow_exec: bool = False,
+    tier: str | None = None,
 ) -> tuple[str, str]:
     env = dict(os.environ)
     env["OUTSIDE_AGENT_PURPOSE"] = purpose
@@ -881,7 +884,7 @@ def run_one(
     if KINDS[name].group not in ("kiro", "kiro-acp"):
         for k in STRIP_ENV:
             env.pop(k, None)
-    argv = build_argv(name, prompt, purpose, allow_edits, model, effort, allow_exec)
+    argv = build_argv(name, prompt, purpose, allow_edits, model, effort, allow_exec, tier)
     exec_run = purpose == "investigate" or (purpose == "review" and allow_exec)
     chain = _repo_chain(cwd) if exec_run else []
     repo = chain[0] if chain else _repo_root(cwd)
@@ -1208,6 +1211,10 @@ def cmd_run(a: argparse.Namespace) -> int:
     if a.effort and not a.model:
         _say("--effort needs --model")
         return 2
+    tier = getattr(a, "tier", None)
+    if tier and a.model:
+        _say("--tier cannot be used with --model")
+        return 2
     if a.model is not None and not MODEL_RE.match(a.model):
         _say(f"--model {a.model!r}: use a name from `agy models` (a-z, 0-9, '.', '-')")
         return 2
@@ -1286,21 +1293,22 @@ def cmd_run(a: argparse.Namespace) -> int:
                 model=model,
             )
             continue
-        if not model and model_for(name, a.purpose) is None:
-            no_model = f"no model in table for {a.purpose}"
+        resolved_model = model or model_for(name, a.purpose, tier)
+        if resolved_model is None:
+            no_model = f"no model in table for {tier or a.purpose}"
             notes.append(f"{name}({no_model})")
             _log_attempt(name, a.purpose, a.from_, "skipped", 0, no_model, cwd=a.cwd)
             continue
         why = precheck(name, env, purpose=a.purpose, allow_edits=a.allow_edits, allow_exec=getattr(a, "allow_exec", False), cwd=a.cwd)
         if why:
             notes.append(f"{name}(precheck: {why})")
-            _log_attempt(name, a.purpose, a.from_, "skipped", 0, why, cwd=a.cwd, model=model)
+            _log_attempt(name, a.purpose, a.from_, "skipped", 0, why, cwd=a.cwd, model=resolved_model)
             continue
         started = time.monotonic()
         try:
             cls, out = run_one(
                 name, prompt, a.purpose, a.allow_edits, a.timeout, a.cwd, model, a.effort,
-                getattr(a, "allow_exec", False),
+                getattr(a, "allow_exec", False), tier,
             )
         except BaseException:
             _log_attempt(
@@ -1310,7 +1318,7 @@ def cmd_run(a: argparse.Namespace) -> int:
                 "interrupted",
                 int((time.monotonic() - started) * 1000),
                 cwd=a.cwd,
-                model=model,
+                model=resolved_model,
             )
             raise
         elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -1327,7 +1335,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             elapsed_ms,
             error_reason(out) if result == "error" else None,
             cwd=a.cwd,
-            model=model,
+            model=resolved_model,
         )
         if cls == "ok":
             print(out)
@@ -1336,7 +1344,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             fresh["last_used"][name] = _now().astimezone(UTC).isoformat()
             save_state(fresh)
             used = (
-                f"used={name}{f' model={model}' if model else ''} skipped={','.join(notes) or '-'}"
+                f"used={name}{f' tier={tier}' if tier else ''}{f' model={model}' if model else ''} skipped={','.join(notes) or '-'}"
             )
             # Owner decision 2026-10-20: a fresh context makes a reviewer independent,
             # whatever its model family.
@@ -1348,7 +1356,7 @@ def cmd_run(a: argparse.Namespace) -> int:
                 exit_code=0,
                 independent=True,
                 cwd=a.cwd,
-                model=model,
+                model=resolved_model,
             )
             _say(used)
             return 0
@@ -1620,6 +1628,11 @@ def main(argv: list[str]) -> int:
         "--agent",
         choices=tuple(KINDS.keys()) + tuple(AGENT_ALIASES.keys()),
         help="run a specific agent (e.g. kiro-cli:claude, kiro-gw:gpt, or legacy alias)",
+    )
+    r.add_argument(
+        "--tier",
+        choices=TIERS,
+        help="model tier override (better | normal); defaults by purpose (review/investigate=better, delegate=normal)",
     )
     r.add_argument("--model", help="explicit model ID (defaults to agy:gemini if --runner omitted)")
     r.add_argument("--effort", choices=EFFORTS, help="effort level; needs --model")

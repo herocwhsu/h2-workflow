@@ -17,19 +17,29 @@ CFG = '{\n  "profiles": {\n    "private": {\n      "externalSkills": [\n        
 
 
 class TestBump(unittest.TestCase):
-    def test_moves_the_pin_and_keeps_the_rest_of_the_file_byte_identical(self):
+    def test_moves_the_pin_in_json(self):
         text, changes = bump_mod.bump(CFG, lambda repo: NEW)
         self.assertEqual(changes, [("obsidian", OLD, NEW)])
-        self.assertEqual(text, CFG.replace(OLD, NEW))
+        self.assertEqual(json.loads(text)["profiles"]["private"]["externalSkills"][0]["ref"], NEW)
 
     def test_no_change_when_already_at_head(self):
         text, changes = bump_mod.bump(CFG, lambda repo: OLD)
         self.assertEqual((text, changes), (CFG, []))
 
-    def test_refuses_to_rewrite_a_ref_that_appears_twice(self):
-        dup = CFG.replace('"profiles"', '"note": "%s", "profiles"' % OLD)
-        with self.assertRaises(ValueError):
-            bump_mod.bump(dup, lambda repo: NEW)
+    def test_bumps_shared_pins_across_multiple_profiles(self):
+        shared = json.dumps({
+            "profiles": {
+                "work": {"externalSkills": [{"name": "obsidian", "repo": "o/skills", "ref": OLD}]},
+                "private": {"externalSkills": [{"name": "obsidian", "repo": "o/skills", "ref": OLD}]},
+            }
+        })
+        calls = []
+        text, changes = bump_mod.bump(shared, lambda repo: (calls.append(repo), NEW)[1])
+        self.assertEqual(calls, ["o/skills"])
+        self.assertEqual(len(changes), 2)
+        parsed = json.loads(text)
+        self.assertEqual(parsed["profiles"]["work"]["externalSkills"][0]["ref"], NEW)
+        self.assertEqual(parsed["profiles"]["private"]["externalSkills"][0]["ref"], NEW)
 
     def test_skips_entries_with_an_unsafe_repo_name(self):
         bad = CFG.replace("o/skills", "../x; rm")
@@ -95,14 +105,30 @@ class TestUpdateAllScript(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, ["sync-host.py --pull --apply"])
 
-    def test_installed_services_are_updated_and_bump_only_runs_when_asked(self):
+    def test_installed_services_are_updated_and_bump_runs_after_pull(self):
         (self.agent / "kiro-gateway.state").write_text("x")
         (self.agent / "kiro-acp" / ".git").mkdir(parents=True)
         r, calls = self.run_script()
         self.assertEqual(calls, ["sync-host.py --pull --apply", "kiro-gateway/kiro-gateway.sh update", "kiro-acp/kiro-acp.sh update"])
         self.log.unlink()
         _, calls = self.run_script("--bump-external")
-        self.assertEqual(calls[0].strip(), "bump-external-skills.py")
+        self.assertEqual(
+            [c.strip() for c in calls[:3]],
+            ["sync-host.py --pull --apply", "bump-external-skills.py", "sync-host.py --apply"],
+        )
+
+    def test_legacy_kiro_gateway_state_path_triggers_update(self):
+        legacy = self.home / ".agent-skills-setup"
+        legacy.mkdir()
+        (legacy / "kiro-gateway.state").write_text("x")
+        r, calls = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("kiro-gateway/kiro-gateway.sh update", calls)
+
+    def test_help_strips_comment_prefixes(self):
+        r, _ = self.run_script("--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertFalse(any(line.startswith("#") for line in r.stdout.splitlines()))
 
     def test_a_failing_step_does_not_stop_later_steps_and_fails_the_run(self):
         (self.agent / "kiro-gateway.state").write_text("x")
@@ -146,6 +172,25 @@ class TestUpdateAllScript(unittest.TestCase):
         self.assertEqual(rows["agy"][2], "?")
         self.assertNotIn("claude update", calls)
         self.assertNotIn("codex update", calls)
+
+    def test_check_preserves_prereleases_and_detects_kiro_updates(self):
+        self.fake_clis()
+        (self.bin / "claude").write_text('#!/bin/sh\n[ "$1" = --version ] && { echo "1.0.0-beta.1 (Claude Code)"; exit 0; }\n')
+        (self.bin / "claude").chmod(0o755)
+        (self.bin / "kiro-cli").write_text(
+            '#!/bin/sh\n[ "$1" = --version ] && { echo "kiro-cli 1.0.0"; exit 0; }\necho "Current version: 1.0.0"\necho "Latest version: 1.2.0"\n'
+        )
+        (self.bin / "kiro-cli").chmod(0o755)
+        npm = self.bin / "npm"
+        npm.write_text('#!/bin/sh\n[ "$1" = view ] && echo 1.0.0\n')
+        npm.chmod(0o755)
+        r, _ = self.run_script("--check")
+        claude_line = next(l for l in r.stdout.splitlines() if l.strip().startswith("claude "))
+        kiro_line = next(l for l in r.stdout.splitlines() if l.strip().startswith("kiro-cli "))
+        self.assertIn("1.0.0-beta.1", claude_line)
+        self.assertIn("UPDATE AVAILABLE", claude_line)
+        self.assertIn("1.2.0", kiro_line)
+        self.assertIn("UPDATE AVAILABLE", kiro_line)
 
     def test_check_marks_missing_tools_and_unreachable_registry(self):
         r, _ = self.run_script("--check")

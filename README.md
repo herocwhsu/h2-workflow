@@ -128,6 +128,7 @@ outside-agent.sh run --purpose review --from gemini --runner kiro-cli --family g
 outside-agent.sh run --purpose review --allow-exec --from gemini "..."              # reviewer may run tests, repo write-protected
 outside-agent.sh run --purpose review --from gemini --runner kiro-acp "..."        # opt-in, read-only
 outside-agent.sh run --purpose delegate --from gemini --agent kiro-cli:claude --allow-edits "..."
+outside-agent.sh run --purpose delegate --from gemini --tier better --allow-edits "..." # override normal -> better tier
 outside-agent.sh status | init [--force] | reset [agent|group]
 ```
 
