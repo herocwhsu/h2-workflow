@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isInside, needsRepoSandbox, toolsWithoutSandbox } from "./sandbox.ts";
+import { effectiveTools, isInside, needsRepoSandbox, unsandboxedFallback } from "./sandbox.ts";
 
 test("bash without edit/write is sandboxed even when the field is missing or misspelled", () => {
 	assert.equal(needsRepoSandbox(["read", "bash"]), true);
@@ -8,17 +8,34 @@ test("bash without edit/write is sandboxed even when the field is missing or mis
 	assert.equal(needsRepoSandbox(["read", "bash"], "Readonly-Repo"), true);
 });
 
+test("globs and +/- modifiers are resolved the way pi resolves them", () => {
+	assert.equal(needsRepoSandbox(["read", "b*"]), true);
+	assert.equal(needsRepoSandbox(["read", "grep", "b*sh"]), true);
+	assert.equal(needsRepoSandbox(["*sh"]), true);
+	assert.equal(needsRepoSandbox(["-edit", "-write"]), true);
+	assert.equal(needsRepoSandbox(["+grep", "-edit", "-write"]), true);
+	assert.equal(needsRepoSandbox(["read", "*"]), false, "* includes edit and write");
+	assert.deepEqual(effectiveTools(["-edit", "-write"]), ["read", "bash"]);
+	assert.deepEqual(effectiveTools(["read", "b*"]), ["read", "bash"]);
+});
+
 test("agents that edit, or have no bash, are not sandboxed unless they ask", () => {
 	assert.equal(needsRepoSandbox(["read", "edit", "write", "bash"]), false);
 	assert.equal(needsRepoSandbox(["read", "grep", "find", "ls"]), false);
-	assert.equal(needsRepoSandbox(undefined), false);
 	assert.equal(needsRepoSandbox(["read"], "readonly-repo"), true);
 });
 
-test("without an OS sandbox a read-only agent loses bash but keeps its other tools", () => {
-	assert.deepEqual(toolsWithoutSandbox(["read", "bash", "ls"], false, true), ["read", "ls"]);
-	assert.deepEqual(toolsWithoutSandbox(["read", "bash"], true, true), ["read", "bash"]);
-	assert.deepEqual(toolsWithoutSandbox(["read", "edit", "bash"], false, false), ["read", "edit", "bash"]);
+test("no tools field means pi's defaults, which include edit and write, so no automatic sandbox", () => {
+	assert.deepEqual(effectiveTools(undefined), ["read", "bash", "edit", "write"]);
+	assert.equal(needsRepoSandbox(undefined), false);
+});
+
+test("without an OS sandbox a read-only agent loses bash and never falls back to pi's defaults", () => {
+	assert.deepEqual(unsandboxedFallback(["read", "bash", "ls"]), { tools: ["read", "ls"] });
+	assert.deepEqual(unsandboxedFallback(["bash"]), { noTools: true });
+	assert.deepEqual(unsandboxedFallback(["b*"]), { noTools: true });
+	assert.deepEqual(unsandboxedFallback(undefined), { tools: ["read"] });
+	assert.deepEqual(unsandboxedFallback(["-edit", "-write"]), { tools: ["read"] });
 });
 
 test("isInside matches path segments, not string prefixes", () => {

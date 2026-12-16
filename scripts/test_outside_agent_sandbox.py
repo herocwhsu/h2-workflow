@@ -97,7 +97,7 @@ class TestSandboxEnforced(unittest.TestCase):
     def test_run_one_discards_a_result_when_the_workspace_changed(self):
         mod = self.mod
         mod.sandbox_available = lambda: True
-        mod.sandbox_wrap = lambda argv, root: argv
+        mod.sandbox_wrap = lambda argv, root, chain=None: argv
         mod.build_argv = lambda *a, **k: ["sh", "-c", f"echo done; echo x > {self.repo}/leak.txt"]
         cls, out = mod.run_one("kiro-cli:claude", "p", "investigate", False, 30, str(self.repo))
         self.assertEqual(cls, "error")
@@ -144,6 +144,19 @@ class TestSandboxEscapes(unittest.TestCase):
         self.assertNotEqual(self.run_sb(self.main, "echo x > cache/.env.local", self.main), 0)
         self.assertNotEqual(self.run_sb(self.main, "echo x > cache/.git/config", self.main), 0)
 
+    def test_hook_and_agent_dirs_stay_protected_even_when_git_ignores_them(self):
+        for d in (".husky/_", ".pi/agents"):
+            (self.main / d).mkdir(parents=True)
+        (self.main / ".gitignore").write_text("target/\ncache/\n .sp/\n.env\n.husky/_/\n.pi/\n")
+        self.assertNotEqual(self.run_sb(self.main, "echo x > .husky/_/pre-commit", self.main), 0)
+        self.assertNotEqual(self.run_sb(self.main, "echo x > .pi/agents/scout.md", self.main), 0)
+
+    def test_profile_denies_git_config_files_that_can_run_code_unsandboxed(self):
+        prof = self.mod.sandbox_profile(self.main)
+        home = pathlib.Path(os.path.realpath(pathlib.Path.home()))
+        self.assertIn(f'(deny file-write* (subpath "{home / ".gitconfig"}"))', prof)
+        self.assertIn(f'(deny file-write* (subpath "{home / ".config" / "git"}"))', prof)
+
     def test_paths_are_read_with_nul_separators_without_stripping_spaces(self):
         (self.main / " .sp").mkdir()
         (self.main / " .sp" / "f").write_text("1")
@@ -163,7 +176,7 @@ class TestSandboxEscapes(unittest.TestCase):
     def test_timeout_still_checks_the_workspace(self):
         mod = self.mod
         mod.sandbox_available = lambda: True
-        mod.sandbox_wrap = lambda argv, root: argv
+        mod.sandbox_wrap = lambda argv, root, chain=None: argv
         mod.build_argv = lambda *a, **k: ["sh", "-c", f"echo x > {self.main}/leak.txt; sleep 30"]
         cls, out = mod.run_one("kiro-cli:claude", "p", "investigate", False, 1, str(self.main))
         self.assertEqual(cls, "error")
@@ -198,7 +211,62 @@ class TestSandboxEscapes(unittest.TestCase):
         argv = self.mod.sandbox_wrap(["sh", "-c", "echo x >> m.py"], pathlib.Path(self.mod._outermost_repo_root(str(inner))))
         self.assertNotEqual(subprocess.run(argv, cwd=self.main, capture_output=True).returncode, 0)
         r = subprocess.run([sys.executable, str(SCRIPT_PATH), "sandbox-profile", "--cwd", str(inner), "--print-root"], capture_output=True, text=True)
-        self.assertEqual(r.stdout.strip(), str(self.main))
+        self.assertEqual(r.stdout.split("\n"), [str(inner), str(self.main)])
+
+    def test_inner_repo_ignored_by_the_outer_one_keeps_its_tracked_files_protected(self):
+        (self.main / ".gitignore").write_text("target/\ncache/\n .sp/\n.env\nsib/\n")
+        sib = self.main / "sib"
+        sib.mkdir()
+        subprocess.run(["git", "init", "-q", str(sib)], check=True)
+        (sib / ".gitignore").write_text("build/\n")
+        (sib / "src.txt").write_text("1\n")
+        subprocess.run(["git", "-C", str(sib), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(sib), "-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "i"], check=True)
+        (sib / "build").mkdir()
+        chain = self.mod._repo_chain(str(sib))
+        self.assertEqual([os.path.realpath(c) for c in chain], [str(sib), str(self.main)])
+        def run(cmd):
+            return subprocess.run(self.mod.sandbox_wrap(["sh", "-c", cmd], sib, chain), cwd=sib, capture_output=True).returncode
+        self.assertNotEqual(run("echo x >> src.txt"), 0)
+        self.assertNotEqual(run("echo x > ../a-new-file"), 0)
+        self.assertEqual(run("echo x > build/o"), 0)
+        self.assertEqual(run("echo x > ../target/o"), 0)
+
+    def test_inner_repo_with_its_own_ignored_dirs_can_write_them_under_an_untracking_parent(self):
+        plain = self.main / "plain"
+        plain.mkdir()
+        subprocess.run(["git", "init", "-q", str(plain)], check=True)
+        (plain / ".gitignore").write_text("node_modules/\n")
+        (plain / "f.txt").write_text("1\n")
+        subprocess.run(["git", "-C", str(plain), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(plain), "-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "i"], check=True)
+        (plain / "node_modules").mkdir()
+        chain = self.mod._repo_chain(str(plain))
+        def run(cmd):
+            return subprocess.run(self.mod.sandbox_wrap(["sh", "-c", cmd], plain, chain), cwd=plain, capture_output=True).returncode
+        self.assertEqual(run("echo x > node_modules/o"), 0)
+        self.assertNotEqual(run("echo x >> f.txt"), 0)
+        before = self.mod._status_snapshot(chain[0])
+        (self.main / "unrelated.txt").write_text("sibling edit\n")
+        self.assertEqual(before, self.mod._status_snapshot(chain[0]), "an unrelated change in the parent must not look like a change in the inner repo")
+
+    def test_worktree_inside_another_repo_keeps_its_own_git_dir_protected(self):
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        main2 = make_repo(elsewhere)
+        wt = self.main / "wt"
+        subprocess.run(["git", "-C", str(main2), "worktree", "add", "-q", str(wt), "-b", "w2"], check=True)
+        chain = self.mod._repo_chain(str(wt))
+        argv = self.mod.sandbox_wrap(["sh", "-c", f"echo x > {main2}/.git/hooks/pre-commit"], wt, chain)
+        self.assertNotEqual(subprocess.run(argv, cwd=wt, capture_output=True).returncode, 0)
+
+    def test_a_repo_path_ending_in_a_space_is_protected_as_written(self):
+        spaced = self.base / "repo with space "
+        spaced.mkdir()
+        subprocess.run(["git", "init", "-q", str(spaced)], check=True)
+        self.assertEqual(self.mod._repo_root(str(spaced)), str(spaced))
+        argv = self.mod.sandbox_wrap(["sh", "-c", "echo x > f.txt"], spaced, self.mod._repo_chain(str(spaced)))
+        self.assertNotEqual(subprocess.run(argv, cwd=spaced, capture_output=True).returncode, 0)
 
     def test_pi_agents_and_extensions_dirs_are_write_protected(self):
         agent_dir = self.base / "pi-agent"

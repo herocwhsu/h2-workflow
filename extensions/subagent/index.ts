@@ -36,7 +36,7 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, type AgentSource, discoverAgents } from "./agents.ts";
-import { isInside, toolsWithoutSandbox } from "./sandbox.ts";
+import { isInside, unsandboxedFallback } from "./sandbox.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -285,11 +285,11 @@ async function mapWithConcurrencyLimit<TIn, TOut>(
 async function writePromptToTempFile(
 	agentName: string,
 	prompt: string,
-	avoidInside?: string,
+	avoidInside: string[] = [],
 ): Promise<{ dir: string; filePath: string }> {
 	let base = fs.realpathSync(os.tmpdir());
-	// A TMPDIR inside the protected repo would make this write modify it before the sandbox starts.
-	if (avoidInside && isInside(base, avoidInside)) base = fs.realpathSync("/tmp");
+	// A TMPDIR inside a protected repo would make this write modify it before the sandbox starts.
+	if (avoidInside.some((root) => isInside(base, root))) base = fs.realpathSync("/tmp");
 	const tmpDir = await fs.promises.mkdtemp(path.join(base, "pi-subagent-"));
 	const safeName = agentName.replace(/[^\w.-]+/g, "_");
 	const filePath = path.join(tmpDir, `prompt-${safeName}.md`);
@@ -343,9 +343,9 @@ export function readonlyRepoProfile(cwd: string): string {
 	return sandboxCommand(["--cwd", cwd]);
 }
 
-/** Real path of the repo that readonlyRepoProfile protects. */
-export function readonlyRepoRoot(cwd: string): string {
-	return sandboxCommand(["--cwd", cwd, "--print-root"]).trim();
+/** Real paths of the repos that readonlyRepoProfile protects, innermost first. Paths are not trimmed. */
+export function readonlyRepoRoots(cwd: string): string[] {
+	return sandboxCommand(["--cwd", cwd, "--print-root"]).split("\n").filter((line) => line.length > 0);
 }
 
 type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
@@ -467,8 +467,13 @@ async function runSingleAgent(
 	}
 	const sandboxed = agent.sandbox === "readonly-repo";
 	const sandboxAvailable = process.platform === "darwin";
-	const agentTools = agent.tools ? toolsWithoutSandbox(agent.tools, sandboxAvailable, sandboxed) : undefined;
-	if (agentTools && agentTools.length > 0) args.push("--tools", agentTools.join(","));
+	if (sandboxed && !sandboxAvailable) {
+		const fallback = unsandboxedFallback(agent.tools);
+		if (fallback.noTools) args.push("--no-tools");
+		else if (fallback.tools) args.push("--tools", fallback.tools.join(","));
+	} else if (agent.tools && agent.tools.length > 0) {
+		args.push("--tools", agent.tools.join(","));
+	}
 
 	let tmpPromptDir: string | null = null;
 	let tmpPromptPath: string | null = null;
@@ -493,10 +498,10 @@ async function runSingleAgent(
 	};
 
 	try {
-		let protectedRoot: string | undefined;
+		let protectedRoots: string[] = [];
 		if (sandboxed && sandboxAvailable) {
 			try {
-				protectedRoot = readonlyRepoRoot(effectiveCwd);
+				protectedRoots = readonlyRepoRoots(effectiveCwd);
 			} catch (error) {
 				currentResult.status = "failed";
 				currentResult.errorMessage = `Failed to spawn subagent: ${agent.name} needs a read-only sandbox: ${(error as Error).message}`;
@@ -504,7 +509,7 @@ async function runSingleAgent(
 			}
 		}
 		if (agent.systemPrompt.trim()) {
-			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt, protectedRoot);
+			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt, protectedRoots);
 			tmpPromptDir = tmp.dir;
 			tmpPromptPath = tmp.filePath;
 			args.push("--append-system-prompt", tmpPromptPath);
