@@ -781,7 +781,7 @@ def _sbpl_quote(path: str) -> str:
 
 
 def _sbpl_regex_escape(path: str) -> str:
-    return re.sub(r"([.^$*+?()\[\]{}|\\/])", r"\\\1", path).replace('"', '\\"')
+    return re.sub(r"([.^$*+?()\[\]{}|\\/])", r"\\\1", path)
 
 
 def sandbox_profile(root: Path) -> str:
@@ -806,6 +806,9 @@ def sandbox_wrap(argv: list[str], root: Path) -> list[str]:
     if real == home or real in home.parents:
         # Denying writes under HOME would also block the CLI's own state directories.
         raise ValueError(f"refusing to sandbox {real}: it contains your home directory")
+    if '"' in str(real):
+        # SBPL's #"..." regex literal has no escape for an embedded quote, so the profile would not parse.
+        raise ValueError(f"refusing to sandbox {real}: the path contains a double quote")
     return ["sandbox-exec", "-p", sandbox_profile(root), *argv]
 
 
@@ -813,7 +816,19 @@ def _status_snapshot(root: str | None) -> str | None:
     if not root:
         return None
     r = _git(root, "status", "--porcelain=v1", "-uall", "-z")
-    return r.stdout if r is not None and r.returncode == 0 else None
+    if r is None or r.returncode != 0:
+        return None
+    # status shows only a file's state, so a file that was already dirty could change again unseen.
+    # Size and mtime of every listed path catch that.
+    stamps = []
+    for entry in r.stdout.split("\0"):
+        if len(entry) > 3:
+            try:
+                st = os.lstat(os.path.join(root, entry[3:]))
+                stamps.append(f"{entry[3:]}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                stamps.append(f"{entry[3:]}:gone")
+    return r.stdout + "\n" + "\n".join(stamps)
 
 
 def exec_flag_error(a: argparse.Namespace) -> str | None:

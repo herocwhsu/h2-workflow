@@ -92,7 +92,7 @@ class TestSandboxEnforced(unittest.TestCase):
         self.assertEqual(self.sh(f"echo x > {self.scratch}/ok.txt"), 0)
         self.assertEqual(self.sh("git status --short && git log --oneline -n1 && python3 -c 'import m'"), 0)
         self.assertEqual((self.repo / "m.py").read_text(), "print(1)\n")
-        self.assertEqual(self.mod._status_snapshot(str(self.repo)), "")
+        self.assertEqual(self.mod._status_snapshot(str(self.repo)).strip(), "")
 
     def test_run_one_discards_a_result_when_the_workspace_changed(self):
         mod = self.mod
@@ -156,7 +156,7 @@ class TestSandboxEscapes(unittest.TestCase):
         os.environ["GIT_DIR"] = "/does-not-exist"
         try:
             self.assertEqual(os.path.realpath(self.mod._repo_root(str(self.main / "cache")) or ""), str(self.main))
-            self.assertEqual(self.mod._status_snapshot(str(self.main)), "")
+            self.assertEqual(self.mod._status_snapshot(str(self.main)).strip(), "")
         finally:
             del os.environ["GIT_DIR"]
 
@@ -168,6 +168,27 @@ class TestSandboxEscapes(unittest.TestCase):
         cls, out = mod.run_one("kiro-cli:claude", "p", "investigate", False, 1, str(self.main))
         self.assertEqual(cls, "error")
         self.assertIn("changed during investigate", out)
+
+    def test_snapshot_sees_a_second_edit_to_an_already_dirty_file(self):
+        (self.main / "m.py").write_text("print(2)\n")
+        before = self.mod._status_snapshot(str(self.main))
+        (self.main / "m.py").write_text("print(3333)\n")
+        self.assertNotEqual(before, self.mod._status_snapshot(str(self.main)))
+
+    def test_profile_with_awkward_but_legal_characters_parses(self):
+        odd = self.base / "we ird (x) [y] é+.z" / "repo"
+        odd.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(odd)], check=True)
+        rc = subprocess.run(["sandbox-exec", "-p", self.mod.sandbox_profile(odd), "true"], capture_output=True).returncode
+        self.assertEqual(rc, 0)
+
+    def test_a_path_with_a_double_quote_is_refused_clearly(self):
+        bad = self.base / 'q"uote' / "repo"
+        bad.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(bad)], check=True)
+        with self.assertRaises(ValueError) as cm:
+            self.mod.sandbox_wrap(["true"], bad)
+        self.assertIn("double quote", str(cm.exception))
 
     def test_unreadable_baseline_refuses_to_run(self):
         mod = self.mod
