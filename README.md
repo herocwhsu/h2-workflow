@@ -80,7 +80,7 @@ bash scripts/update-all.sh --pi              # also update pi itself and model c
 bash scripts/update-all.sh --clis            # also run `update` on claude, codex, agy and kiro-cli, then re-run the permission tests
 bash scripts/update-all.sh --check           # preview only: host-sync changes plus a current vs latest version table for pi, its npm packages, claude, codex, agy and kiro-cli
 ```
-The CLIs are only upgraded with `--clis`, because the outside-agent permission and sandbox behavior was verified against specific versions; the run ends with `test_outside_agent_permissions` and `test_outside_agent_sandbox`, and their failure makes the run exit 1.
+The CLIs are only upgraded with `--clis`, because the outside-agent permission and sandbox behavior was verified against specific versions; the run ends with `test_outside_agent_permissions` and `test_outside_agent_sandbox`, and their failure makes the run exit 1. The permission tests detect which of `claude`, `codex`, `agy` and `kiro-cli` are installed on the host, check that each one's `--help` still lists every flag pi-workflow passes it, and skip the CLIs that are absent. They need no extra Python packages.
 
 External skills stay pinned to a commit, so a plain update never pulls unreviewed upstream changes; `--bump-external` is the explicit opt-in. Pi packages declared in `host-config.json` are only installed by `sync-host.py` when missing; upgrades come from `pi update --extensions`, which `update-all.sh` runs.
 

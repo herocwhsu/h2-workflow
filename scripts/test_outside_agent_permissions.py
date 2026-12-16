@@ -75,17 +75,56 @@ class TestNonWritingPurposesAreReadOnly(unittest.TestCase):
         self.assertIn("workspace-write", flat(self.mod.build_argv("kiro-gw:gpt", "p", "delegate", True)))
 
 
+class TestInstalledCliFlags(unittest.TestCase):
+    """For each outside-agent CLI found on this host, its --help must still list every flag build_argv passes.
+
+    Hosts without a CLI skip that CLI; run this after upgrading CLIs (update-all.sh --clis does).
+    """
+
+    HELP = {
+        "claude": ["claude", "--help"],
+        "codex": ["codex", "exec", "--help"],
+        "agy": ["agy", "--help"],
+        "kiro-cli": ["kiro-cli", "chat", "--help"],
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+        cls.mod.load_models()
+        cls.flags = {b: set() for b in cls.HELP}
+        for name, kind in cls.mod.KINDS.items():
+            for purpose, edits, ex in (
+                ("review", False, False), ("review", False, True), ("delegate", False, False),
+                ("delegate", True, False), ("investigate", False, False),
+            ):
+                try:
+                    argv = cls.mod.build_argv(name, "p", purpose, edits, allow_exec=ex)
+                except ValueError:
+                    continue
+                if argv[0] in cls.flags:
+                    cls.flags[argv[0]] |= {a.split("=")[0] for a in argv if a.startswith("--")}
+
+    def test_every_installed_cli_still_accepts_the_flags_we_pass(self):
+        for binary, cmd in self.HELP.items():
+            with self.subTest(cli=binary):
+                if not shutil.which(binary):
+                    self.skipTest(f"{binary} is not installed on this host")
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                text = r.stdout + r.stderr
+                missing = sorted(f for f in self.flags[binary] if f not in text)
+                self.assertEqual(missing, [], f"`{' '.join(cmd)}` no longer lists {missing}")
+
+
 class TestPiSubagentDefinitions(unittest.TestCase):
     AGENTS = SCRIPT_PATH.parent.parent / "agents"
 
     @staticmethod
     def meta(path):
-        import yaml
-
         head = path.read_text(encoding="utf-8").split("---", 2)[1]
-        data = yaml.safe_load(head)
-        tools = data.get("tools", "")
-        data["tools"] = {x.strip() for x in (tools.split(",") if isinstance(tools, str) else tools)}
+        data = dict(line.split(":", 1) for line in head.splitlines() if ":" in line)
+        data = {k.strip(): v.strip() for k, v in data.items()}
+        data["tools"] = {x.strip() for x in data.get("tools", "").split(",") if x.strip()}
         return data
 
     def test_the_agent_files_are_found_and_parsed(self):
