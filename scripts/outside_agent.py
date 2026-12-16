@@ -28,24 +28,53 @@ class Kind(NamedTuple):
     name: str
     group: str
     family: str
+    runner: str
 
 
 KINDS: dict[str, Kind] = {
     k.name: k
     for k in (
-        Kind("kiro-claude", "kiro-cli", "claude"),
-        Kind("kiro-codex", "kiro-cli", "openai"),
-        Kind("claude-kiro", "kiro", "claude"),
-        Kind("codex-kiro", "kiro", "openai"),
-        Kind("claude-kiro-acp", "kiro-acp", "claude"),
-        Kind("codex-kiro-acp", "kiro-acp", "openai"),
-        Kind("agy", "agy", "gemini"),
-        Kind("claude", "claude", "claude"),
-        Kind("codex", "codex", "openai"),
+        Kind("kiro-cli:claude", "kiro-cli", "claude", "kiro-cli"),
+        Kind("kiro-cli:gpt", "kiro-cli", "openai", "kiro-cli"),
+        Kind("kiro-gw:claude", "kiro", "claude", "kiro-gw"),
+        Kind("kiro-gw:gpt", "kiro", "openai", "kiro-gw"),
+        Kind("kiro-acp:claude", "kiro-acp", "claude", "kiro-acp"),
+        Kind("kiro-acp:gpt", "kiro-acp", "openai", "kiro-acp"),
+        Kind("agy:gemini", "agy", "gemini", "agy"),
+        Kind("direct:claude", "claude", "claude", "direct"),
+        Kind("direct:gpt", "codex", "openai", "direct"),
     )
 }
-DEFAULT_ORDER = ["kiro-claude", "kiro-codex", "claude-kiro", "codex-kiro", "agy", "claude", "codex"]
+RUNNERS = ("kiro-cli", "kiro-gw", "kiro-acp", "agy", "direct")
+DEFAULT_ORDER = [
+    "kiro-cli:claude",
+    "kiro-cli:gpt",
+    "kiro-gw:claude",
+    "kiro-gw:gpt",
+    "agy:gemini",
+    "direct:claude",
+    "direct:gpt",
+]
 FAMILIES = ("claude", "openai", "gemini")
+FAMILY_CHOICES = ("claude", "gpt", "openai", "gemini")
+FAMILY_ALIASES = {"claude": "claude", "gpt": "openai", "openai": "openai", "gemini": "gemini"}
+AGENT_ALIASES: dict[str, str] = {
+    "kiro-claude": "kiro-cli:claude",
+    "kiro-codex": "kiro-cli:gpt",
+    "claude-kiro": "kiro-gw:claude",
+    "codex-kiro": "kiro-gw:gpt",
+    "claude-kiro-acp": "kiro-acp:claude",
+    "codex-kiro-acp": "kiro-acp:gpt",
+    "agy": "agy:gemini",
+    "claude": "direct:claude",
+    "codex": "direct:gpt",
+}
+_KIRO_GW_ALIAS = {"kiro-gw:claude": "claude-kiro", "kiro-gw:gpt": "codex-kiro"}
+_DIRECT_BIN = {"agy:gemini": "agy", "direct:claude": "claude", "direct:gpt": "codex"}
+
+
+def resolve_agent(name: str) -> str:
+    return AGENT_ALIASES.get(name, name)
 
 AUTH_RE = re.compile(r"not logged in|\b401\b|unauthorized|/login", re.I)
 RATE_RE = re.compile(r"usage limit|quota|limit reached", re.I)
@@ -302,6 +331,7 @@ def precheck(
     purpose: str = "review",
     allow_edits: bool = False,
 ) -> str | None:
+    name = resolve_agent(name)
     if KINDS[name].group == "kiro-cli":
         if not shutil.which("kiro-cli", path=env.get("PATH")):
             return "kiro-cli not on PATH"
@@ -311,7 +341,7 @@ def precheck(
             return "kiro-acp is read-only (ACP_TRUST_TOOLS=false)"
         if not _acp_gateway_up():
             return f"kiro-acp not answering on {_acp_gateway_url()}"
-        cli_bin = "claude" if name == "claude-kiro-acp" else "codex"
+        cli_bin = "claude" if KINDS[name].family == "claude" else "codex"
         if not shutil.which(cli_bin, path=env.get("PATH")):
             return f"{cli_bin} not on PATH"
         if not _read_kiro_proxy_key(env):
@@ -321,12 +351,13 @@ def precheck(
         # The HTTP probe takes milliseconds; check it before paying for an interactive shell.
         if not _gateway_up():
             return "kiro-gateway not answering"
+        gw_alias = _KIRO_GW_ALIAS[name]
         # stdin closed: an interactive zsh with no ~/.zshrc otherwise opens zsh-newuser-install.
         # Own session: zsh -i opens /dev/tty and calls tcsetpgrp(), which steals the foreground
         # pgrp from a parent TUI (e.g. agy) running Stop hooks and triggers SIGTTIN on its next read.
         try:
             rc = subprocess.run(
-                [_shell(), "-i", "-c", f"alias {name}"],
+                [_shell(), "-i", "-c", f"alias {gw_alias}"],
                 capture_output=True,
                 env=env,
                 timeout=10,
@@ -337,11 +368,12 @@ def precheck(
             return "alias check timed out"
         except OSError:
             return f"{_shell()} not available"
-        return None if rc == 0 else f"alias {name} not defined"
-    if not shutil.which(name, path=env.get("PATH")):
-        return f"{name} not on PATH"
+        return None if rc == 0 else f"alias {gw_alias} not defined"
+    cli_bin = _DIRECT_BIN.get(name, name)
+    if not shutil.which(cli_bin, path=env.get("PATH")):
+        return f"{cli_bin} not on PATH"
     if (
-        name == "claude"
+        name == "direct:claude"
         and not env.get("OUTSIDE_AGENT_SKIP_KEYCHAIN")
         and shutil.which("security", path=env.get("PATH"))
     ):
@@ -355,7 +387,7 @@ def precheck(
         except (subprocess.TimeoutExpired, OSError):
             return "keychain check failed"
         return None if r.returncode == 0 else "no Claude Code login"
-    if name == "codex" and not (Path(env.get("HOME", "")) / ".codex" / "auth.json").exists():
+    if name == "direct:gpt" and not (Path(env.get("HOME", "")) / ".codex" / "auth.json").exists():
         return "no ~/.codex/auth.json"
     return None
 
@@ -492,17 +524,19 @@ def load_models() -> dict[str, dict[str, str]]:
         raise ModelsError(f"{path}: model table must be a JSON object")
     if isinstance(data.get("outsideAgents"), dict):
         data = data["outsideAgents"]
+    normalized: dict[str, dict[str, str]] = {}
     for agent, tiers in data.items():
         if not isinstance(tiers, dict):
             raise ModelsError(f"{path}: {agent}: expected an object of tier to model")
         for tier, model in tiers.items():
             if not isinstance(model, str) or not MODEL_RE.match(model):
                 raise ModelsError(f"{path}: {agent}.{tier}: invalid model {model!r}")
-    return data
+        normalized[resolve_agent(agent)] = tiers
+    return normalized
 
 
 def model_for(name: str, purpose: str) -> str | None:
-    return load_models().get(name, {}).get(TIER_BY_PURPOSE[purpose])
+    return load_models().get(resolve_agent(name), {}).get(TIER_BY_PURPOSE[purpose])
 
 
 def build_argv(
@@ -513,13 +547,14 @@ def build_argv(
     model: str | None = None,
     effort: str | None = None,
 ) -> list[str]:
+    name = resolve_agent(name)
     effective = model or model_for(name, purpose)
     if effective is None:
         raise ValueError(f"no model in table for {name} {purpose}")
     # agy rejects an --effort that differs from the level a model name ends in, so a
     # model gets --effort only when one was asked for.
     chosen = ["--model", effective, *(["--effort", effort] if effort else [])]
-    if name in ("kiro-claude", "kiro-codex"):
+    if KINDS[name].runner == "kiro-cli":
         if purpose == "investigate":
             trust = "fs_read,grep,glob,execute_bash"
         elif purpose == "delegate" and allow_edits:
@@ -536,10 +571,11 @@ def build_argv(
             f"--trust-tools={trust}",
             prompt,
         ]
-    elif name == "claude-kiro":
+    elif name == "kiro-gw:claude":
+        gw_alias = _KIRO_GW_ALIAS[name]
         if purpose == "review":
             argv = [
-                name,
+                gw_alias,
                 "--model",
                 effective,
                 "--allowedTools",
@@ -552,7 +588,7 @@ def build_argv(
             ]
         elif purpose == "investigate":
             argv = [
-                name,
+                gw_alias,
                 "--model",
                 effective,
                 "--allowedTools",
@@ -561,10 +597,10 @@ def build_argv(
                 prompt,
             ]
         elif allow_edits:
-            argv = [name, "--model", effective, "-p", "--dangerously-skip-permissions", prompt]
+            argv = [gw_alias, "--model", effective, "-p", "--dangerously-skip-permissions", prompt]
         else:
             argv = [
-                name,
+                gw_alias,
                 "--model",
                 effective,
                 "--allowedTools",
@@ -572,13 +608,13 @@ def build_argv(
                 "-p",
                 prompt,
             ]
-    elif name == "claude-kiro-acp":
+    elif name == "kiro-acp:claude":
         if allow_edits:
-            raise ValueError("claude-kiro-acp is read-only (ACP_TRUST_TOOLS=false)")
+            raise ValueError("kiro-acp:claude is read-only (ACP_TRUST_TOOLS=false)")
         argv = ["claude", "--model", effective, "--permission-mode", "plan", "-p", prompt]
-    elif name == "codex-kiro-acp":
+    elif name == "kiro-acp:gpt":
         if allow_edits:
-            raise ValueError("codex-kiro-acp is read-only (ACP_TRUST_TOOLS=false)")
+            raise ValueError("kiro-acp:gpt is read-only (ACP_TRUST_TOOLS=false)")
         acp_url = _acp_gateway_url()
         argv = [
             "codex",
@@ -600,25 +636,26 @@ def build_argv(
             "read-only",
             prompt,
         ]
-    elif name == "claude":
+    elif name == "direct:claude":
         mode = "acceptEdits" if (purpose == "delegate" and allow_edits) else "plan"
-        argv = [name, "--model", effective, "-p", "--permission-mode", mode, prompt]
-    elif name == "codex-kiro":
+        argv = ["claude", "--model", effective, "-p", "--permission-mode", mode, prompt]
+    elif name == "kiro-gw:gpt":
+        gw_alias = _KIRO_GW_ALIAS[name]
         codex_head = ["exec", "--skip-git-repo-check", "-m", effective]
         if purpose == "investigate":
-            argv = [name, *codex_head, "-s", "danger-full-access", prompt]
+            argv = [gw_alias, *codex_head, "-s", "danger-full-access", prompt]
         elif purpose == "delegate" and allow_edits:
-            argv = [name, *codex_head, "-s", "workspace-write", prompt]
+            argv = [gw_alias, *codex_head, "-s", "workspace-write", prompt]
         else:
-            argv = [name, *codex_head, "-s", "read-only", prompt]
-    elif name == "codex":
+            argv = [gw_alias, *codex_head, "-s", "read-only", prompt]
+    elif name == "direct:gpt":
         codex_head = ["exec", "--skip-git-repo-check", "-m", effective]
         if purpose == "investigate":
-            argv = [name, *codex_head, "-s", "danger-full-access", prompt]
+            argv = ["codex", *codex_head, "-s", "danger-full-access", prompt]
         elif purpose == "delegate" and allow_edits:
-            argv = [name, *codex_head, "-s", "workspace-write", prompt]
+            argv = ["codex", *codex_head, "-s", "workspace-write", prompt]
         else:
-            argv = [name, *codex_head, "-s", "read-only", prompt]
+            argv = ["codex", *codex_head, "-s", "read-only", prompt]
     elif purpose == "review":
         # Headless agy refuses any tool outside the allowlist in its settings.json
         # (written by `outside-agent.sh allow-agy`) and then ends the run with no output, so the prompt steers it
@@ -746,11 +783,13 @@ def read_conf() -> list[str]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if line not in KINDS:
+        resolved = resolve_agent(line)
+        if resolved not in KINDS:
             raise ConfError(
                 f"unknown outside agent '{line}' in {p}; known: {' '.join(DEFAULT_ORDER)}"
             )
-        names.append(line)
+        if resolved not in names:
+            names.append(resolved)
     return names
 
 
@@ -932,19 +971,38 @@ def cmd_run(a: argparse.Namespace) -> int:
         _say(str(e))
         return 2
     if getattr(a, "agent", None):
-        if a.model and a.agent != "agy":
-            _say("--model needs --agent agy")
+        target = resolve_agent(a.agent)
+        if target not in KINDS:
+            _say(f"--agent {a.agent} is unknown; known: {' '.join(KINDS.keys())}")
             return 2
-        if a.agent not in conf and KINDS[a.agent].group != "kiro-acp":
-            _say(f"--agent {a.agent} is not enabled in {conf_path()}")
+        if target not in conf and KINDS[target].runner != "kiro-acp":
+            _say(f"--agent {target} is not enabled in {conf_path()}")
             return 2
-        conf = [a.agent]
-    if a.model:
-        # Only agy takes a model name; another agent would silently run its own default.
-        if "agy" not in conf:
-            _say(f"--model needs agy in {conf_path()}")
+        conf = [target]
+    runner = getattr(a, "runner", None)
+    family_raw = getattr(a, "family", None)
+    family = FAMILY_ALIASES[family_raw] if family_raw else None
+    if runner:
+        if runner == "kiro-acp":
+            pool = [k for k in KINDS if KINDS[k].runner == "kiro-acp"]
+        else:
+            pool = [c for c in conf if KINDS[c].runner == runner]
+        if not pool:
+            _say(f"--runner {runner} has no enabled candidates in {conf_path()}")
             return 2
-        conf = ["agy"]
+        conf = pool
+    if family:
+        pool = [c for c in conf if KINDS[c].family == family]
+        if not pool:
+            _say(f"--family {family_raw} has no matching candidates")
+            return 2
+        conf = pool
+    if a.model and not getattr(a, "agent", None) and not runner:
+        # Backward compatibility: bare --model without --runner/--agent targets agy.
+        if "agy:gemini" not in conf:
+            _say(f"--model needs agy:gemini in {conf_path()} (or pass --runner)")
+            return 2
+        conf = ["agy:gemini"]
     model = a.model
     if not model:
         try:
@@ -1138,7 +1196,7 @@ def parse_kiro_models(text: str) -> set[str]:
 def kiro_table_problems(table: dict[str, dict[str, str]], listed: set[str]) -> list[str]:
     return [
         f"{agent}.{tier} = {model} is not listed by kiro-cli"
-        for agent in ("claude-kiro", "codex-kiro")
+        for agent in ("kiro-cli:claude", "kiro-cli:gpt", "kiro-gw:claude", "kiro-gw:gpt")
         for tier, model in table.get(agent, {}).items()
         if model not in listed
     ]
@@ -1187,15 +1245,16 @@ def cmd_status(a: argparse.Namespace) -> int:
 
 
 def cmd_reset(a: argparse.Namespace) -> int:
-    if a.target and a.target not in KINDS and a.target not in {k.group for k in KINDS.values()}:
+    target = resolve_agent(a.target) if a.target else None
+    if target and target not in KINDS and target not in {k.group for k in KINDS.values()}:
         _say(f"unknown target '{a.target}'; known: {' '.join(DEFAULT_ORDER)} or a group")
         return 2
     st = load_state()
-    if a.target:
-        st["groups"].pop(a.target, None)
-        st["auth"].pop(a.target, None)
-        if a.target in KINDS:
-            st["groups"].pop(KINDS[a.target].group, None)
+    if target:
+        st["groups"].pop(target, None)
+        st["auth"].pop(target, None)
+        if target in KINDS:
+            st["groups"].pop(KINDS[target].group, None)
     else:
         st = {"groups": {}, "auth": {}}
     save_state(st)
@@ -1268,9 +1327,23 @@ def main(argv: list[str]) -> int:
     )
     r.add_argument("--cwd")
     r.add_argument("--allow-edits", action="store_true")
-    r.add_argument("--agent", choices=tuple(KINDS.keys()), help="run a specific configured agent (e.g. codex-kiro)")
-    r.add_argument("--model", help="agy model from `agy models`; runs agy only")
-    r.add_argument("--effort", choices=EFFORTS, help="agy effort; needs --model")
+    r.add_argument(
+        "--runner",
+        choices=RUNNERS,
+        help="filter by runner/transport (kiro-cli, kiro-gw, kiro-acp, agy, direct)",
+    )
+    r.add_argument(
+        "--family",
+        choices=FAMILY_CHOICES,
+        help="filter by model family (claude, gpt/openai, gemini)",
+    )
+    r.add_argument(
+        "--agent",
+        choices=tuple(KINDS.keys()) + tuple(AGENT_ALIASES.keys()),
+        help="run a specific agent (e.g. kiro-cli:claude, kiro-gw:gpt, or legacy alias)",
+    )
+    r.add_argument("--model", help="explicit model ID (defaults to agy:gemini if --runner omitted)")
+    r.add_argument("--effort", choices=EFFORTS, help="effort level; needs --model")
     r.add_argument(
         "--rubric",
         action="store_true",

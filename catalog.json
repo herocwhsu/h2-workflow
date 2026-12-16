@@ -99,39 +99,39 @@
     }
   ],
   "outsideAgents": {
-    "kiro-claude": {
+    "kiro-cli:claude": {
       "better": "claude-opus-5.5",
       "normal": "claude-sonnet-5.5"
     },
-    "kiro-codex": {
+    "kiro-cli:gpt": {
       "better": "gpt-5.6-terra",
       "normal": "gpt-6-luna"
     },
-    "claude-kiro": {
+    "kiro-gw:claude": {
       "better": "claude-opus-5.5",
       "normal": "claude-sonnet-5.5"
     },
-    "claude-kiro-acp": {
+    "kiro-gw:gpt": {
+      "better": "gpt-5.6-terra",
+      "normal": "gpt-6-luna"
+    },
+    "kiro-acp:claude": {
       "better": "claude-opus-5.5",
       "normal": "claude-sonnet-5.5"
     },
-    "codex-kiro": {
+    "kiro-acp:gpt": {
       "better": "gpt-5.6-terra",
       "normal": "gpt-6-luna"
     },
-    "codex-kiro-acp": {
-      "better": "gpt-5.6-terra",
-      "normal": "gpt-6-luna"
-    },
-    "claude": {
+    "direct:claude": {
       "better": "opus",
       "normal": "sonnet"
     },
-    "codex": {
+    "direct:gpt": {
       "better": "gpt-5.6-terra",
       "normal": "gpt-5.6-luna"
     },
-    "agy": {
+    "agy:gemini": {
       "better": "gemini-4-neon-medium",
       "normal": "gemini-4-hydrogen-medium"
     }

@@ -60,6 +60,8 @@ interface RunArgs {
 	purpose: Purpose;
 	prompt: string;
 	from: Family;
+	runner?: string;
+	family?: string;
 	agent?: string;
 	model?: string;
 	effort?: string;
@@ -73,6 +75,8 @@ export function buildArgv(a: RunArgs): string[] {
 	const argv = ["run", "--purpose", a.purpose, "--from", a.from, "--cwd", a.cwd];
 	if (a.timeout !== undefined) argv.push("--timeout", String(effectiveTimeout(a.purpose, a.timeout)));
 	if (a.allowEdits) argv.push("--allow-edits");
+	if (a.runner) argv.push("--runner", a.runner);
+	if (a.family) argv.push("--family", a.family);
 	if (a.agent) argv.push("--agent", a.agent);
 	if (a.model) argv.push("--model", a.model);
 	if (a.effort) argv.push("--effort", a.effort);
@@ -161,7 +165,9 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({
 			purpose: StringEnum(PURPOSES, { description: "delegate | review | investigate" }),
 			prompt: Type.String({ description: "Self-contained prompt: request, acceptance checks, diff/test output as needed" }),
-			agent: Type.Optional(Type.String({ description: "Force a specific configured agent (e.g. claude-kiro, codex-kiro, agy)" })),
+			runner: Type.Optional(Type.String({ description: "Filter by runner/transport (kiro-cli, kiro-gw, kiro-acp, agy, direct)" })),
+			family: Type.Optional(Type.String({ description: "Filter by model family (claude, gpt, gemini)" })),
+			agent: Type.Optional(Type.String({ description: "Force a specific agent (e.g. kiro-cli:claude, kiro-gw:gpt, or legacy alias)" })),
 			model: Type.Optional(Type.String({ description: "agy model name; runs agy only" })),
 			effort: Type.Optional(StringEnum(["low", "medium", "high", "xhigh", "max"] as const, { description: "agy effort; needs model" })),
 			allowEdits: Type.Optional(Type.Boolean({ description: "Let a delegate edit files. Default false" })),
