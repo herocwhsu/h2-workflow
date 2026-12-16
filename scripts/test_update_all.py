@@ -64,8 +64,22 @@ class TestUpdateAllScript(unittest.TestCase):
             f.write_text(f"#!/usr/bin/env bash\necho \"{rel} $*\" >> {self.log}\nexit {rc}\n")
         f.chmod(0o755)
 
+    def fake_clis(self, failing=()):
+        self.bin = self.home / "bin"
+        self.bin.mkdir(exist_ok=True)
+        for c in ("claude", "codex", "agy", "kiro-cli"):
+            f = self.bin / c
+            rc = 1 if c in failing else 0
+            f.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && {{ echo {c} 1.0; exit 0; }}\necho \"{c} $*\" >> {self.log}\nexit {rc}\n")
+            f.chmod(0o755)
+        for m in ("test_outside_agent_permissions", "test_outside_agent_sandbox"):
+            (self.scripts / f"{m}.py").write_text(
+                f"import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        open({str(self.log)!r}, 'a').write('{m}\\n')\nif __name__ == '__main__':\n    unittest.main()\n"
+            )
+
     def run_script(self, *args):
-        env = dict(os.environ, HOME=str(self.home), PI_CODING_AGENT_DIR=str(self.agent), PATH="/usr/bin:/bin")
+        path = f"{self.bin}:/usr/bin:/bin" if hasattr(self, "bin") else "/usr/bin:/bin"
+        env = dict(os.environ, HOME=str(self.home), PI_CODING_AGENT_DIR=str(self.agent), PATH=path)
         r = subprocess.run(["bash", str(self.scripts / "update-all.sh"), *args], capture_output=True, text=True, env=env, timeout=60)
         calls = self.log.read_text().splitlines() if self.log.exists() else []
         return r, calls
@@ -98,6 +112,33 @@ class TestUpdateAllScript(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("kiro-acp/kiro-acp.sh update", calls)
         self.assertIn("FAILED: update kiro-gateway", r.stderr)
+
+    def test_clis_flag_upgrades_each_cli_then_runs_the_permission_tests(self):
+        self.fake_clis()
+        r, calls = self.run_script("--clis")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(calls[1:6], ["claude update", "codex update", "agy update", "kiro-cli update", "test_outside_agent_permissions"])
+        self.assertIn("claude: claude 1.0", r.stdout)
+
+    def test_clis_are_untouched_without_the_flag(self):
+        self.fake_clis()
+        _, calls = self.run_script()
+        self.assertEqual(calls, ["sync-host.py --pull --apply"])
+
+    def test_one_failing_cli_does_not_skip_the_others_or_the_tests(self):
+        self.fake_clis(failing=("codex",))
+        r, calls = self.run_script("--clis")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("agy update", calls)
+        self.assertIn("test_outside_agent_sandbox", calls)
+        self.assertIn("update CLIs", r.stderr)
+
+    def test_check_with_clis_only_reports_versions(self):
+        self.fake_clis()
+        r, calls = self.run_script("--check", "--clis")
+        self.assertIn("kiro-cli: kiro-cli 1.0", r.stdout)
+        self.assertNotIn("claude update", calls)
+        self.assertIn("kiro-cli update --check", calls)
 
     def test_unknown_option_exits_2(self):
         self.assertEqual(self.run_script("--nope")[0].returncode, 2)

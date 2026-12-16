@@ -72,8 +72,11 @@ One command for everything (pull, host sync, Pi packages, and kiro-gateway / kir
 bash scripts/update-all.sh                   # each step runs even if one fails; exit 1 if any failed
 bash scripts/update-all.sh --bump-external   # first move pinned external skills to upstream HEAD (edits host-config.json; review the diff)
 bash scripts/update-all.sh --pi              # also update pi itself and model catalogs
-bash scripts/update-all.sh --check           # preview only
+bash scripts/update-all.sh --clis            # also run `update` on claude, codex, agy and kiro-cli, then re-run the permission tests
+bash scripts/update-all.sh --check           # preview only (with --clis: print versions and `kiro-cli update --check`)
 ```
+The CLIs are only upgraded with `--clis`, because the outside-agent permission and sandbox behavior was verified against specific versions; the run ends with `test_outside_agent_permissions` and `test_outside_agent_sandbox`, and their failure makes the run exit 1.
+
 External skills stay pinned to a commit, so a plain update never pulls unreviewed upstream changes; `--bump-external` is the explicit opt-in. Pi packages declared in `host-config.json` are only installed by `sync-host.py` when missing; upgrades come from `pi update --extensions`, which `update-all.sh` runs.
 
 Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts` also auto-applies updates on the next Pi startup.
