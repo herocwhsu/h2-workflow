@@ -69,8 +69,8 @@ Canonical IDs are `<runner>:<family>`. Legacy names still work everywhere (`--ag
 | `kiro-cli` | native `kiro-cli chat --no-interactive`, no daemon | `kiro-cli:claude` (`kiro-claude`), `kiro-cli:gpt` (`kiro-codex`) | per purpose: review `fs_read,grep,glob`; investigate adds `execute_bash`; delegate with `--allow-edits` adds `fs_write` | yes, tried first |
 | `kiro-gw` | `claude`/`codex` CLI through Docker gateway `:7788` | `kiro-gw:claude` (`claude-kiro`), `kiro-gw:gpt` (`codex-kiro`) | the CLI's own tools | yes |
 | `kiro-acp` | `claude`/`codex` CLI through ACP bridge `:7789` | `kiro-acp:claude` (`claude-kiro-acp`), `kiro-acp:gpt` (`codex-kiro-acp`) | none: read-only, edits are skipped | no, opt-in only |
-| `agy` | Antigravity CLI | `agy:gemini` (`agy`) | agy review allowlist | yes |
-| `direct` | official CLI login | `direct:claude` (`claude`), `direct:gpt` (`codex`) | the CLI's own tools | only if logged in |
+| `agy` | Antigravity CLI | `agy:gemini` (`agy`) | agy's own tools | yes |
+| `direct` | official CLI login | `direct:claude` (`claude`), `direct:gpt` (`codex`) | the CLI's own tools | yes, if the CLI is installed |
 
 Ordering for one call: agents in a rate-limit cooldown are dropped. The rest are sorted by, in priority order: caller's own model family last (`review` and `investigate` only), agents with a recent auth failure last, transport tier (`kiro-cli`/`kiro-acp` before `kiro-gw`), then least recently used. Candidates are tried in that order until one succeeds.
 
