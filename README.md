@@ -128,6 +128,24 @@ flowchart LR
   Pi[Pi /model kiro-claude/*] -->|interactive coding| G
 ```
 
+How a call is confined (macOS; the same profile guards Pi subagents):
+
+```mermaid
+flowchart TD
+  P{purpose} -->|review, delegate| RO[read-only argv per runner<br/>permission-mode default, trust-tools, codex read-only, agy plan + session allowlist]
+  P -->|review --allow-exec| X
+  P -->|investigate| X
+  P -->|delegate --allow-edits| W[write-capable argv, no sandbox<br/>repo files may change]
+  X[exec argv: Bash, execute_bash, codex danger-full-access] --> S{sandbox-exec and git repo?}
+  S -->|no, review| E1[refuse]
+  S -->|no, investigate| E2[warn, run unrestricted]
+  S -->|yes| B[snapshot git status] --> SB[run under profile:<br/>repo read-only, ignored dirs writable,<br/>.env* and .git denied, git dirs denied]
+  SB --> C{status changed or unreadable?}
+  C -->|yes| E3[error, result discarded]
+  C -->|no| OK[return result]
+  SA[Pi subagent with sandbox: readonly-repo<br/>scout, reviewer-claude, reviewer-codex] --> SB
+```
+
 ## Kiro gateways: install, update, uninstall
 
 | | `:7788` gateway (`scripts/kiro-gateway/kiro-gateway.sh`) | `:7789` ACP bridge (`scripts/kiro-acp/kiro-acp.sh`) |
