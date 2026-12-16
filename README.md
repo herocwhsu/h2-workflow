@@ -118,7 +118,7 @@ flowchart LR
 | Uninstall | `uninstall` | `uninstall` |
 | Left behind | proxy key in Keychain or `secret-tool`, shell aliases, `~/kiro-gateway-logs`, `~/.hermes/.env` key | proxy key in Keychain or `secret-tool` |
 
-`:7789` is not started at boot; start it when you want ACP A/B runs. Its tools are denied (`ACP_TRUST_TOOLS=false`), and every request opens a fresh session with the full transcript and no prompt cache, so use it for short read-only checks, not long interactive sessions.
+`kiro-acp` is experimental and kept only for A/B comparison (`bridge:acp` vs `bridge:http-gateway` in Langfuse). The bridge drops the Claude Code or Codex tools, skills and MCP definitions that the client sends, so a `kiro-acp` run behaves like `kiro-cli` with extra hops. For review and investigate use `kiro-cli:*`; for work that needs the full Claude Code harness use `kiro-gw:*`. Remove the path if the A/B shows no benefit. `:7789` is not started at boot; start it when you want ACP A/B runs. Its tools are denied (`ACP_TRUST_TOOLS=false`), and every request opens a fresh session with the full transcript and no prompt cache, so use it for short read-only checks, not long interactive sessions.
 
 ## Local Langfuse Container & Switching to Remote
 
