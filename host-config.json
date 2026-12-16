@@ -7,6 +7,29 @@
   "env": {
     "AGY_CLI_AUTO_COMPACT_OVERRIDE": "40%"
   },
+  "piCompaction": {
+    "enabled": true,
+    "reserveTokens": 24000,
+    "keepRecentTokens": 40000,
+    "modelOverrides": {
+      "antigravity/gemini-4-neon": {
+        "reserveTokens": 700000,
+        "keepRecentTokens": 40000
+      },
+      "antigravity/gemini-4-hydrogen": {
+        "reserveTokens": 700000,
+        "keepRecentTokens": 40000
+      },
+      "kiro-claude/claude-sonnet-5.5": {
+        "reserveTokens": 700000,
+        "keepRecentTokens": 40000
+      },
+      "kiro-claude/claude-opus-5.5": {
+        "reserveTokens": 700000,
+        "keepRecentTokens": 40000
+      }
+    }
+  },
   "profiles": {
     "common": {
       "skillDir": "skills/common"

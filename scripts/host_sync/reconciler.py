@@ -526,6 +526,42 @@ def _sync_host_locked(
     unchanged.extend(cli_sk_unchanged)
     skipped.extend(cli_sk_skipped)
 
+    # 6b. Pi auto-compaction defaults in ~/.pi/agent/settings.json (non-destructive merge)
+    desired_comp = host_cfg.get("piCompaction")
+    if isinstance(desired_comp, dict) and desired_comp:
+        settings_path = agent_dir / "settings.json"
+        try:
+            current_settings = (
+                json.loads(settings_path.read_text(encoding="utf-8"))
+                if settings_path.is_file()
+                else {}
+            )
+            if not isinstance(current_settings, dict):
+                current_settings = {}
+            cur_comp = current_settings.get("compaction")
+            merged_comp = dict(cur_comp) if isinstance(cur_comp, dict) else {}
+            for k in ("enabled", "reserveTokens", "keepRecentTokens"):
+                if k in desired_comp and k not in merged_comp:
+                    merged_comp[k] = desired_comp[k]
+            desired_ov = desired_comp.get("modelOverrides")
+            if isinstance(desired_ov, dict) and desired_ov:
+                cur_ov = merged_comp.get("modelOverrides")
+                merged_ov = dict(cur_ov) if isinstance(cur_ov, dict) else {}
+                for model_key, ov_val in desired_ov.items():
+                    if model_key not in merged_ov and isinstance(ov_val, dict):
+                        merged_ov[model_key] = ov_val
+                merged_comp["modelOverrides"] = merged_ov
+            updated_settings = dict(current_settings)
+            updated_settings["compaction"] = merged_comp
+            if updated_settings != current_settings:
+                if apply:
+                    atomic_write(settings_path, json.dumps(updated_settings, indent=2) + "\n")
+                changed.append("pi-compaction")
+            else:
+                unchanged.append("pi-compaction")
+        except (OSError, ValueError) as exc:
+            warnings.append(f"pi-compaction: failed to read/update {settings_path}: {exc}")
+
     # 7. Optional AGENTS.md rules symlink (--with-rules) across Pi + installed CLIs
     if with_rules:
         rules_src = pathlib.Path(
@@ -554,7 +590,7 @@ def _sync_host_locked(
             warnings.append(f"rules: source not found at {rules_src}")
 
     needs_reload = any(
-        c in ("models", "workflow-env", "profiles")
+        c in ("models", "workflow-env", "profiles", "pi-compaction")
         or c.startswith("package:")
         or c.startswith("external-skill:")
         for c in changed

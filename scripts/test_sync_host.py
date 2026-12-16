@@ -1169,6 +1169,57 @@ class TestSyncHost(unittest.TestCase):
             self.assertFalse((home / ".claude" / "CLAUDE.md").is_symlink())
             self.assertEqual((home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8"), "# user rules\n")
 
+    def test_pi_compaction_merges_non_destructively_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            settings_path = pi_dir / "settings.json"
+            settings_path.write_text(
+                json.dumps(
+                    {
+                        "packages": ["npm:pi-agy-provider"],
+                        "compaction": {
+                            "modelOverrides": {
+                                "antigravity/gemini-4-neon": {"reserveTokens": 650000, "keepRecentTokens": 30000}
+                            }
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res1 = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_packages=True,
+                skip_hooks=True,
+                skip_shell_rc=True,
+            )
+            self.assertIn("pi-compaction", res1["changed"])
+            updated = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["packages"], ["npm:pi-agy-provider"])
+            # User override preserved
+            self.assertEqual(updated["compaction"]["modelOverrides"]["antigravity/gemini-4-neon"]["reserveTokens"], 650000)
+            # Missing default override added
+            self.assertEqual(updated["compaction"]["modelOverrides"]["kiro-claude/claude-sonnet-5.5"]["reserveTokens"], 700000)
+            self.assertTrue(updated["compaction"]["enabled"])
+
+            res2 = self.mod.sync_host(
+                repo_dir=REPO_DIR,
+                home_dir=home,
+                pi_agent_dir=pi_dir,
+                apply=True,
+                skip_packages=True,
+                skip_hooks=True,
+                skip_shell_rc=True,
+            )
+            self.assertNotIn("pi-compaction", res2["changed"])
+            self.assertIn("pi-compaction", res2["unchanged"])
+
 
 if __name__ == "__main__":
     unittest.main()
