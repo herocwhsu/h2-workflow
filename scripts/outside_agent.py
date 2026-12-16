@@ -337,14 +337,30 @@ def _read_kiro_proxy_key(env: dict[str, str]) -> str:
     return ""
 
 
+def _agy_trusted(cwd: str | None) -> bool:
+    try:
+        d = json.loads((Path.home() / ".gemini" / "antigravity-cli" / "settings.json").read_text(encoding="utf-8"))
+        trusted = [os.path.realpath(p) for p in d.get("trustedWorkspaces", []) if isinstance(p, str)]
+    except (OSError, ValueError, AttributeError):
+        return False
+    here = os.path.realpath(cwd or os.getcwd())
+    return any(here == t or here.startswith(t + os.sep) for t in trusted)
+
+
 def precheck(
     name: str,
     env: dict[str, str],
     purpose: str = "review",
     allow_edits: bool = False,
     allow_exec: bool = False,
+    cwd: str | None = None,
 ) -> str | None:
     name = resolve_agent(name)
+    if name == "agy:gemini" and purpose in ("review", "delegate") and not allow_edits and not _agy_trusted(cwd):
+        # agy applies its session allowlist and plan mode only in workspaces it trusts (probed 2026-12-16).
+        return "agy only enforces its read-only allowlist in trustedWorkspaces; add this directory to settings.json or use another runner"
+    if purpose == "investigate" and KINDS[name].group == "kiro-acp":
+        return "kiro-acp cannot run commands (ACP_TRUST_TOOLS=false); codex read-only cannot nest in the sandbox either"
     if allow_exec and purpose == "review" and KINDS[name].group == "kiro-acp":
         return "kiro-acp cannot run commands (ACP_TRUST_TOOLS=false is global)"
     if allow_exec and purpose == "review" and not sandbox_available():
@@ -700,25 +716,61 @@ def sandbox_available() -> bool:
     return sys.platform == "darwin" and shutil.which("sandbox-exec") is not None
 
 
-def _writable_ignored_dirs(root: Path) -> list[str]:
-    """Git-ignored directories (build output, caches) that stay writable; never .env* or files."""
+_GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+)
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Environment for the harness's own git calls: ambient GIT_DIR and friends must not redirect them."""
+    return {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+
+
+def _git(root: str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str] | None:
     try:
-        r = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"],
+        return subprocess.run(
+            ["git", "-C", root, *args],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=timeout,
             check=False,
+            env=_clean_git_env(),
         )
     except (subprocess.SubprocessError, OSError):
+        return None
+
+
+def _git_dirs(root: Path) -> list[str]:
+    """Real paths of the git dir and common dir; in a linked worktree or submodule they sit outside the root."""
+    dirs: list[str] = []
+    for flag in ("--absolute-git-dir", "--git-common-dir"):
+        r = _git(str(root), "rev-parse", flag)
+        if r is not None and r.returncode == 0 and r.stdout.strip():
+            raw = r.stdout.strip()
+            path = Path(raw) if os.path.isabs(raw) else Path(root) / raw
+            real = os.path.realpath(path)
+            if real not in dirs:
+                dirs.append(real)
+    return dirs
+
+
+def _writable_ignored_dirs(root: Path) -> list[str]:
+    """Git-ignored directories (build output, caches) that stay writable; never .env* or .git paths."""
+    r = _git(str(root), "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", timeout=15)
+    if r is None or r.returncode != 0:
         return []
     out = []
-    for line in r.stdout.splitlines():
-        rel = line.strip()
+    for rel in r.stdout.split("\0"):
         if not rel.endswith("/"):
             continue
         parts = rel.rstrip("/").split("/")
-        if any(p.startswith(".env") or p in SANDBOX_SKIP_NAMES for p in parts):
+        if any(p.startswith(".env") or p == ".git" for p in parts):
             continue
         out.append(rel.rstrip("/"))
     return out
@@ -728,12 +780,23 @@ def _sbpl_quote(path: str) -> str:
     return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _sbpl_regex_escape(path: str) -> str:
+    return re.sub(r"([.^$*+?()\[\]{}|\\/])", r"\\\1", path).replace('"', '\\"')
+
+
 def sandbox_profile(root: Path) -> str:
-    """macOS profile: the repo is read-only except git-ignored directories; everything else is writable."""
+    """macOS profile: the repo is read-only except git-ignored directories; everything else is writable.
+
+    Later rules win in SBPL, so the .env*/.git denies come after the allows and also cover files
+    that do not exist yet. Git's own dirs are denied too: in a linked worktree they live outside root."""
     real = Path(os.path.realpath(root))
     rules = ["(version 1)", "(allow default)", f"(deny file-write* (subpath {_sbpl_quote(str(real))}))"]
     for rel in _writable_ignored_dirs(real):
         rules.append(f"(allow file-write* (subpath {_sbpl_quote(str(real / rel))}))")
+    esc = _sbpl_regex_escape(str(real))
+    rules.append(f'(deny file-write* (regex #"^{esc}/(.*/)?(\\.env[^/]*|\\.git)(/.*)?$"))')
+    for gd in _git_dirs(real):
+        rules.append(f"(deny file-write* (subpath {_sbpl_quote(gd)}))")
     return "".join(rules)
 
 
@@ -749,17 +812,14 @@ def sandbox_wrap(argv: list[str], root: Path) -> list[str]:
 def _status_snapshot(root: str | None) -> str | None:
     if not root:
         return None
-    try:
-        r = subprocess.run(
-            ["git", "-C", root, "status", "--porcelain=v1", "-uall"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except (subprocess.SubprocessError, OSError):
-        return None
-    return r.stdout if r.returncode == 0 else None
+    r = _git(root, "status", "--porcelain=v1", "-uall", "-z")
+    return r.stdout if r is not None and r.returncode == 0 else None
+
+
+def exec_flag_error(a: argparse.Namespace) -> str | None:
+    if getattr(a, "allow_exec", False) and a.purpose != "review":
+        return "--allow-exec applies to --purpose review only (investigate already runs commands)"
+    return None
 
 
 def run_one(
@@ -795,11 +855,15 @@ def run_one(
                 return "error", "--allow-exec needs sandbox-exec (macOS); not available on this host"
             print("[outside-agent] warning: no OS sandbox on this host; investigate runs unrestricted", file=sys.stderr)
         else:
+            if repo is None:
+                return "error", f"{cwd or os.getcwd()} is not inside a git repository; refusing to run commands unprotected"
             try:
-                argv = sandbox_wrap(argv, Path(repo or cwd or os.getcwd()))
+                argv = sandbox_wrap(argv, Path(repo))
             except ValueError as e:
                 return "error", str(e)
             before = _status_snapshot(repo)
+            if before is None:
+                return "error", f"cannot read git status for {repo}; refusing to run commands without a baseline"
     # Own session so a timeout can kill grandchildren that would otherwise hold the pipes open.
     try:
         proc = subprocess.Popen(
@@ -836,6 +900,8 @@ def run_one(
     except subprocess.TimeoutExpired:
         kill_group()
         proc.communicate()
+        if before is not None and _status_snapshot(repo) != before:
+            return "error", f"workspace {repo} changed during {purpose} (timed out after {timeout}s)"
         return "transient", f"timed out after {timeout}s"
     except BaseException:
         if proc.poll() is None:
@@ -844,8 +910,12 @@ def run_one(
     finally:
         for signum, h in prev.items():
             signal.signal(signum, h)
-    if before is not None and _status_snapshot(repo) != before:
-        return "error", f"workspace {repo} changed during {purpose}; discarding the result"
+    if before is not None:
+        after = _status_snapshot(repo)
+        if after is None:
+            return "error", f"cannot re-read git status for {repo}; discarding the result"
+        if after != before:
+            return "error", f"workspace {repo} changed during {purpose}; discarding the result"
     if proc.returncode == 0 and not (stdout or "").strip() and (stderr or "").strip():
         # A headless agy that hit a refused tool exits 0 and names the permission on stderr.
         return "error", ESC_RE.sub("", stderr).strip()
@@ -961,8 +1031,9 @@ def _repo_root(cwd: str | None) -> str | None:
             ["git", "-C", str(target_dir), "rev-parse", "--show-toplevel"],
             capture_output=True,
             text=True,
-            timeout=2,
+            timeout=10,
             check=False,
+            env=_clean_git_env(),
         )
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
@@ -1128,6 +1199,10 @@ def cmd_run(a: argparse.Namespace) -> int:
         reset = _earliest_reset(state, now) or "n/a"
         _say(f"no candidate available; skipped={','.join(notes)}; earliest reset {reset}")
         return 2
+    bad = exec_flag_error(a)
+    if bad:
+        _say(bad)
+        return 2
     prompt = apply_rubric(a.prompt) if getattr(a, "rubric", False) else a.prompt
     env = dict(os.environ)
     limited: set[str] = set()
@@ -1150,7 +1225,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             notes.append(f"{name}({no_model})")
             _log_attempt(name, a.purpose, a.from_, "skipped", 0, no_model, cwd=a.cwd)
             continue
-        why = precheck(name, env, purpose=a.purpose, allow_edits=a.allow_edits, allow_exec=getattr(a, "allow_exec", False))
+        why = precheck(name, env, purpose=a.purpose, allow_edits=a.allow_edits, allow_exec=getattr(a, "allow_exec", False), cwd=a.cwd)
         if why:
             notes.append(f"{name}(precheck: {why})")
             _log_attempt(name, a.purpose, a.from_, "skipped", 0, why, cwd=a.cwd, model=model)

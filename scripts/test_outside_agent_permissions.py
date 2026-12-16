@@ -26,9 +26,6 @@ def load_module():
 
 
 def flat(argv):
-    out = []
-    for a in argv:
-        out.extend(a.split(" ") if a.startswith(("zsh", "-i")) else [a])
     return " ".join(argv)
 
 
@@ -66,6 +63,11 @@ class TestNonWritingPurposesAreReadOnly(unittest.TestCase):
             settings = json.loads(argv[argv.index("--settings") + 1])
             self.assertEqual(settings["permissions"]["allow"], list(self.mod.AGY_REVIEW_ALLOW))
             self.assertNotIn("--dangerously-skip-permissions", argv)
+
+    def test_agy_review_is_refused_outside_a_trusted_workspace(self):
+        why = self.mod.precheck("agy:gemini", {}, purpose="review", cwd="/private/var/folders/x/T/untrusted")
+        self.assertIn("trustedWorkspaces", why or "")
+        self.assertIsNone(self.mod.precheck("agy:gemini", {}, purpose="investigate", cwd="/private/var/folders/x/T/untrusted"))
 
     def test_edits_still_get_write_capable_flags_when_asked(self):
         self.assertIn("--dangerously-skip-permissions", self.mod.build_argv("kiro-gw:claude", "p", "delegate", True)[-1])

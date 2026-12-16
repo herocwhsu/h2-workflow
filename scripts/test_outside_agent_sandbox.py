@@ -49,7 +49,10 @@ class TestProfile(unittest.TestCase):
         self.assertFalse(any(d.startswith(".env") or d.startswith(".git") for d in dirs), dirs)
         profile = self.mod.sandbox_profile(self.repo)
         self.assertIn(f'(deny file-write* (subpath "{self.repo}"))', profile)
-        self.assertNotIn(".env", profile.split("(deny", 1)[1].split("(allow file-write*", 1)[-1])
+        allows = [r for r in profile.split("(") if r.startswith("allow file-write*")]
+        self.assertTrue(allows)
+        self.assertFalse(any(".env" in r or "/.git" in r for r in allows), allows)
+        self.assertLess(profile.index("(allow file-write*"), profile.rindex("(deny file-write* (regex"))
 
     def test_profile_quotes_awkward_paths(self):
         q = self.mod._sbpl_quote('/a "b"\\c')
@@ -109,6 +112,84 @@ class TestSandboxEnforced(unittest.TestCase):
         self.assertIsNotNone(mod.precheck("kiro-cli:claude", {}, purpose="review", allow_exec=True))
 
 
+@unittest.skipUnless(sys.platform == "darwin", "sandbox-exec is macOS only")
+class TestSandboxEscapes(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+        self.tmp = tempfile.TemporaryDirectory(dir=str(pathlib.Path.home()))
+        self.base = pathlib.Path(os.path.realpath(self.tmp.name))
+        self.main = make_repo(self.base)
+        (self.main / ".gitignore").write_text("target/\ncache/\n .sp/\n.env\n")
+        subprocess.run(["git", "-C", str(self.main), "-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qam", "ign"], check=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_sb(self, root, cmd, cwd):
+        return subprocess.run(self.mod.sandbox_wrap(["sh", "-c", cmd], root), cwd=cwd, capture_output=True, text=True).returncode
+
+    def test_linked_worktree_cannot_write_its_git_dir_or_the_common_hooks(self):
+        wt = self.base / "wt"
+        subprocess.run(["git", "-C", str(self.main), "worktree", "add", "-q", str(wt), "-b", "w"], check=True)
+        self.assertNotEqual(self.run_sb(wt, "git -c user.email=a@b -c user.name=t commit --allow-empty -qm x", wt), 0)
+        self.assertNotEqual(self.run_sb(wt, 'echo evil > "$(git rev-parse --git-common-dir)/hooks/pre-commit"', wt), 0)
+        self.assertNotEqual(self.run_sb(wt, 'git config core.hooksPath /tmp/h', wt), 0)
+
+    def test_env_and_git_inside_a_writable_ignored_dir_stay_protected(self):
+        cache = self.main / "cache"
+        (cache / ".git").mkdir(parents=True)
+        (cache / ".env.production").write_text("S=1\n")
+        self.assertEqual(self.run_sb(self.main, "echo x > cache/ok.txt", self.main), 0)
+        self.assertNotEqual(self.run_sb(self.main, "echo x >> cache/.env.production", self.main), 0)
+        self.assertNotEqual(self.run_sb(self.main, "echo x > cache/.env.local", self.main), 0)
+        self.assertNotEqual(self.run_sb(self.main, "echo x > cache/.git/config", self.main), 0)
+
+    def test_paths_are_read_with_nul_separators_without_stripping_spaces(self):
+        (self.main / " .sp").mkdir()
+        (self.main / " .sp" / "f").write_text("1")
+        dirs = self.mod._writable_ignored_dirs(self.main)
+        self.assertIn(" .sp", dirs)
+        self.assertNotIn(".sp", dirs)
+
+    def test_ambient_git_variables_do_not_change_root_detection(self):
+        (self.main / "cache").mkdir()
+        os.environ["GIT_DIR"] = "/does-not-exist"
+        try:
+            self.assertEqual(os.path.realpath(self.mod._repo_root(str(self.main / "cache")) or ""), str(self.main))
+            self.assertEqual(self.mod._status_snapshot(str(self.main)), "")
+        finally:
+            del os.environ["GIT_DIR"]
+
+    def test_timeout_still_checks_the_workspace(self):
+        mod = self.mod
+        mod.sandbox_available = lambda: True
+        mod.sandbox_wrap = lambda argv, root: argv
+        mod.build_argv = lambda *a, **k: ["sh", "-c", f"echo x > {self.main}/leak.txt; sleep 30"]
+        cls, out = mod.run_one("kiro-cli:claude", "p", "investigate", False, 1, str(self.main))
+        self.assertEqual(cls, "error")
+        self.assertIn("changed during investigate", out)
+
+    def test_unreadable_baseline_refuses_to_run(self):
+        mod = self.mod
+        mod.sandbox_available = lambda: True
+        mod._status_snapshot = lambda root: None
+        ran = []
+        mod.build_argv = lambda *a, **k: ran.append(1) or ["true"]
+        cls, out = mod.run_one("kiro-cli:claude", "p", "review", False, 5, str(self.main), None, None, True)
+        self.assertEqual(cls, "error")
+        self.assertIn("status", out)
+        self.assertEqual(os.path.realpath(self.mod._repo_root(str(self.main))), str(self.main))
+
+    def test_exec_outside_a_repo_is_refused_instead_of_sandboxing_only_cwd(self):
+        mod = self.mod
+        mod.sandbox_available = lambda: True
+        plain = self.base / "plain"
+        plain.mkdir()
+        cls, out = mod.run_one("kiro-cli:claude", "p", "investigate", False, 5, str(plain))
+        self.assertEqual(cls, "error")
+        self.assertIn("git repository", out)
+
+
 class TestExecArgv(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()
@@ -127,6 +208,16 @@ class TestExecArgv(unittest.TestCase):
         self.assertIn("--permission-mode default", self.flat("kiro-gw:claude", "review", True))
         self.assertIn("regex:^.*$", self.flat("agy:gemini", "review", True))
         self.assertNotIn("regex:^.*$", self.flat("agy:gemini", "review", False))
+
+    def test_acp_refuses_investigate_and_allow_exec(self):
+        self.assertIn("cannot run commands", self.mod.precheck("kiro-acp:gpt", {}, purpose="investigate") or "")
+        self.assertIsNotNone(self.mod.precheck("kiro-acp:claude", {}, purpose="investigate"))
+
+    def test_allow_exec_is_rejected_outside_review(self):
+        import argparse
+        a = argparse.Namespace(purpose="delegate", allow_exec=True)
+        self.assertIsNotNone(self.mod.exec_flag_error(a))
+        self.assertIsNone(self.mod.exec_flag_error(argparse.Namespace(purpose="review", allow_exec=True)))
 
     def test_acp_refuses_allow_exec(self):
         why = self.mod.precheck("kiro-acp:claude", {}, purpose="review", allow_exec=True)
