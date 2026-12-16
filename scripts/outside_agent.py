@@ -1483,8 +1483,10 @@ def _kiro_models_status(table: dict[str, dict[str, str]]) -> list[str]:
 
 def cmd_status(a: argparse.Namespace) -> int:
     now = _now()
+    listed: list[str] | None = None
     try:
-        print("conf: " + " ".join(read_conf()))
+        listed = read_conf()
+        print("conf: " + " ".join(listed))
     except ConfError as e:
         print(f"conf: {e}")
     st = load_state()
@@ -1496,6 +1498,8 @@ def cmd_status(a: argparse.Namespace) -> int:
         u = _active(v, now)
         if u:
             print(f"{n}: auth failure, demoted until {u:%Y-%m-%d %H:%M}")
+    if listed is not None and not any(KINDS[n].runner.startswith("kiro") for n in listed):
+        return 0
     try:
         lines = _kiro_models_status(load_models())
     except ModelsError as e:

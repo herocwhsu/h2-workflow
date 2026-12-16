@@ -170,5 +170,31 @@ class TestOutsideAgentTimeout(unittest.TestCase):
         self.assertEqual(logged.get("model"), "claude-opus-5.5")
 
 
+class TestStatusKiroModels(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+
+    def _status(self, conf):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with unittest.mock.patch.object(self.mod, "read_conf", return_value=conf), \
+             unittest.mock.patch.object(self.mod, "load_state", return_value={"groups": {}, "auth": {}, "last_used": {}}), \
+             unittest.mock.patch.object(self.mod, "_kiro_models_status", return_value=["models: ok"]) as kiro, \
+             contextlib.redirect_stdout(buf):
+            self.mod.cmd_status(None)
+        return buf.getvalue(), kiro
+
+    def test_hosts_without_kiro_agents_do_not_probe_or_report_kiro_models(self):
+        out, kiro = self._status(["agy:gemini", "direct:claude"])
+        kiro.assert_not_called()
+        self.assertNotIn("models:", out)
+
+    def test_hosts_with_a_kiro_agent_still_check_the_model_table(self):
+        out, kiro = self._status(["direct:claude", "kiro-gw:claude"])
+        kiro.assert_called_once()
+        self.assertIn("models: ok", out)
+
+
 if __name__ == "__main__":
     unittest.main()
