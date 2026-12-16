@@ -437,14 +437,21 @@ def _load_hook_json(cfg_path: pathlib.Path, label: str, warnings: list[str]) -> 
     return data
 
 
+def _owned(match_fn: Callable[[Any], bool], owner_roots: tuple[str, ...]) -> Callable[[Any], bool]:
+    """Match only commands that also reference a pi-workflow checkout, so a user's own
+    script with the same file name is never removed."""
+    return lambda cmd: bool(match_fn(cmd)) and any(root in cmd for root in owner_roots)
+
+
 def remove_grouped_cli_hooks(
     cfg_path: pathlib.Path,
     events: tuple[str, ...],
     agent: str,
     apply: bool,
     warnings: list[str],
+    owner_roots: tuple[str, ...],
 ) -> str:
-    """Remove every pi-workflow-managed hook (sync, polish, safety) for a grouped-hook CLI."""
+    """Remove the pi-workflow-managed hooks (sync, polish, safety) for a grouped-hook CLI."""
     data = _load_hook_json(cfg_path, f"{agent}-hooks", warnings)
     if data is None:
         return "absent"
@@ -455,11 +462,11 @@ def remove_grouped_cli_hooks(
     root = updated["hooks"]
     removed = False
     for ev in events:
-        removed |= _remove_grouped_hook_matches(root, ev, lambda c, a=agent: is_sync_hook_cmd(c, a))
-    removed |= _remove_grouped_hook_matches(root, "UserPromptSubmit", is_polish_hook_cmd)
-    removed |= _remove_grouped_hook_matches(root, "PostToolUse", lambda c, a=agent: is_global_hook_cmd(c, a, "edit"))
-    removed |= _remove_grouped_hook_matches(root, "Stop", lambda c, a=agent: is_global_hook_cmd(c, a, "stop"))
-    removed |= _remove_grouped_hook_matches(root, "SessionStart", lambda c, a=agent: is_global_hook_cmd(c, a, "start"))
+        removed |= _remove_grouped_hook_matches(root, ev, _owned(lambda c, a=agent: is_sync_hook_cmd(c, a), owner_roots))
+    removed |= _remove_grouped_hook_matches(root, "UserPromptSubmit", _owned(is_polish_hook_cmd, owner_roots))
+    removed |= _remove_grouped_hook_matches(root, "PostToolUse", _owned(lambda c, a=agent: is_global_hook_cmd(c, a, "edit"), owner_roots))
+    removed |= _remove_grouped_hook_matches(root, "Stop", _owned(lambda c, a=agent: is_global_hook_cmd(c, a, "stop"), owner_roots))
+    removed |= _remove_grouped_hook_matches(root, "SessionStart", _owned(lambda c, a=agent: is_global_hook_cmd(c, a, "start"), owner_roots))
     if not removed:
         return "unchanged"
     if apply:
@@ -471,17 +478,17 @@ def remove_grouped_cli_hooks(
     return "changed"
 
 
-def remove_agy_hooks(cfg_path: pathlib.Path, apply: bool, warnings: list[str]) -> str:
+def remove_agy_hooks(cfg_path: pathlib.Path, apply: bool, warnings: list[str], owner_roots: tuple[str, ...]) -> str:
     data = _load_hook_json(cfg_path, "agy-hooks", warnings)
     if data is None:
         return "absent"
     updated = json.loads(json.dumps(data))
-    _strip_agy_matches(updated, "", lambda c: is_sync_hook_cmd(c, "agy"))
-    _strip_agy_matches(updated, "", is_polish_hook_cmd)
+    _strip_agy_matches(updated, "", _owned(lambda c: is_sync_hook_cmd(c, "agy"), owner_roots))
+    _strip_agy_matches(updated, "", _owned(is_polish_hook_cmd, owner_roots))
     _strip_agy_matches(
         updated,
         "",
-        lambda c: is_global_hook_cmd(c, "agy", "edit") or is_global_hook_cmd(c, "agy", "stop"),
+        _owned(lambda c: is_global_hook_cmd(c, "agy", "edit") or is_global_hook_cmd(c, "agy", "stop"), owner_roots),
     )
     if updated == data:
         return "unchanged"

@@ -62,6 +62,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.uninstall:
+        conflicting = [
+            flag for flag, on in (
+                ("--pull", args.pull), ("--profile", args.profile is not None), ("--with-rules", args.with_rules),
+                ("--skip-models", args.skip_models), ("--skip-env", args.skip_env), ("--skip-shell-rc", args.skip_shell_rc),
+                ("--skip-hooks", args.skip_hooks), ("--skip-packages", args.skip_packages),
+                ("--write-static-models", args.write_static_models), ("--no-install-packages", args.no_install_packages),
+            ) if on
+        ]
+        if conflicting:
+            parser.error(f"--uninstall cannot be combined with {', '.join(conflicting)}")
         res = uninstall_host(
             repo_dir=args.repo_dir,
             home_dir=args.home,
@@ -78,7 +88,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"[sync-host] Kept: {k}")
             for w in res["warnings"]:
                 print(f"[sync-host] WARN: {w}", file=sys.stderr)
-        return 0
+        return 1 if res["warnings"] else 0
 
     pull_info: Optional[dict[str, Any]] = None
     if args.pull:

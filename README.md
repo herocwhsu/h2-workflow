@@ -53,6 +53,7 @@ bash scripts/setup-host.sh --uninstall --check   # preview
 bash scripts/setup-host.sh --uninstall
 pi remove <package-spec>                         # drop the Pi package itself
 ```
+Uninstall leaves a tombstone in `pi-workflow-sync-state.json` so Pi's startup auto-sync does not re-apply the host files. To use pi-workflow again, run `bash scripts/setup-host.sh` or `/workflow-sync apply`. Uninstall removes only hooks whose command points into a pi-workflow checkout, only symlinks that point at pi-workflow files, and `workflow-env.sh` only when it carries the pi-workflow header; anything else is kept and reported as a warning (exit code 1).
 `setup-host.sh` exits 3 and prints `PARTIAL` when `pi` is not installed, after the host files were already written.
 
 Update on any host anytime (just sync + restart Pi or `/reload` — no manual re-config):

@@ -530,6 +530,7 @@ def _sync_host_locked(
     # A value is written when missing, or when it still equals what a previous sync wrote
     # (so host-config.json changes propagate, while user edits are never overwritten).
     desired_comp = host_cfg.get("piCompaction")
+    comp_state: Optional[dict[str, Any]] = None
     if isinstance(desired_comp, dict) and desired_comp:
         settings_path = agent_dir / "settings.json"
         prev_applied: dict[str, Any] = {}
@@ -553,6 +554,8 @@ def _sync_host_locked(
             if not isinstance(current_settings, dict):
                 raise ValueError("settings.json is not a JSON object; leaving it untouched")
             cur_comp = current_settings.get("compaction")
+            if cur_comp is not None and not isinstance(cur_comp, dict):
+                raise ValueError("'compaction' is not a JSON object; leaving it untouched")
             merged_comp = dict(cur_comp) if isinstance(cur_comp, dict) else {}
             for k in ("enabled", "reserveTokens", "keepRecentTokens"):
                 if k in desired_comp:
@@ -560,6 +563,8 @@ def _sync_host_locked(
             desired_ov = desired_comp.get("modelOverrides")
             if isinstance(desired_ov, dict) and desired_ov:
                 cur_ov = merged_comp.get("modelOverrides")
+                if cur_ov is not None and not isinstance(cur_ov, dict):
+                    raise ValueError("'compaction.modelOverrides' is not a JSON object; leaving it untouched")
                 merged_ov = dict(cur_ov) if isinstance(cur_ov, dict) else {}
                 prev_ov = prev_applied.get("modelOverrides") if isinstance(prev_applied.get("modelOverrides"), dict) else {}
                 for model_key, ov_val in desired_ov.items():
@@ -574,8 +579,10 @@ def _sync_host_locked(
                 changed.append("pi-compaction")
             else:
                 unchanged.append("pi-compaction")
+            comp_state = desired_comp
         except (OSError, ValueError) as exc:
             warnings.append(f"pi-compaction: failed to read/update {settings_path}: {exc}")
+            comp_state = prev_applied or None
 
     # 7. Optional AGENTS.md rules symlink (--with-rules) across Pi + installed CLIs
     if with_rules:
@@ -624,8 +631,8 @@ def _sync_host_locked(
             "missingPackages": missing_packages,
             "warnings": warnings,
         }
-        if isinstance(desired_comp, dict) and desired_comp:
-            state["piCompaction"] = desired_comp
+        if comp_state:
+            state["piCompaction"] = comp_state
         try:
             atomic_write(state_path, json.dumps(state, indent=2) + "\n", default_mode=0o644)
         except DanglingSymlinkError as exc:

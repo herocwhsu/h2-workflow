@@ -40,7 +40,7 @@ case "${1:-}" in
     fi
     "${COMPOSE[@]}" down -v
     rm -f "$ENV_FILE"
-    if [[ -f "$PI_LANGFUSE_ENV" ]] && grep -Eq '^LANGFUSE_HOST=https?://(localhost|127\.0\.0\.1)' "$PI_LANGFUSE_ENV"; then
+    if [[ -f "$PI_LANGFUSE_ENV" ]] && grep -Eq '^LANGFUSE_HOST=https?://(localhost|127\.0\.0\.1)(:[0-9]+)?/?[[:space:]]*$' "$PI_LANGFUSE_ENV"; then
       rm -f "$PI_LANGFUSE_ENV"
       echo "[langfuse] Removed $PI_LANGFUSE_ENV (it pointed at the local stack)."
     fi

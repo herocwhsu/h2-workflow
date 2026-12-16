@@ -57,6 +57,7 @@ interface HostConfig {
 interface SyncState {
 	schemaVersion?: number;
 	fingerprint?: string;
+	uninstalled?: boolean;
 	repoDir?: string;
 	syncedAt?: string;
 	lastChanged?: string[];
@@ -299,6 +300,7 @@ export default function (pi: ExtensionAPI) {
 		const agentDir = path.resolve(getAgentDir());
 		const currentFp = computeFingerprint(pkgRoot);
 		const prev = readSyncState(agentDir);
+		if (prev?.uninstalled) return;
 		if (prev?.fingerprint === currentFp) return;
 
 		autoSyncRunning = true;

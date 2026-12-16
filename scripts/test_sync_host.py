@@ -686,10 +686,61 @@ class TestSyncHost(unittest.TestCase):
             self.assertFalse((pi_dir / "workflow-env.sh").exists())
             self.assertFalse((pi_dir / "lib.sh").exists())
             self.assertFalse((pi_dir / "AGENTS.md").exists())
-            self.assertFalse((pi_dir / self.mod.STATE_FILENAME).exists())
+            tomb = json.loads((pi_dir / self.mod.STATE_FILENAME).read_text(encoding="utf-8"))
+            self.assertTrue(tomb["uninstalled"], "state must be a tombstone so Pi's auto-sync does not undo the uninstall")
 
             again = self.mod.uninstall_host(repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, shell_rc=zshrc)
             self.assertEqual(again["changed"], [])
+
+    def test_uninstall_keeps_look_alike_user_hooks_links_and_env_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            pi_dir.mkdir(parents=True, exist_ok=True)
+            user_hook = "python3 /home/me/bin/sync-cli-sessions.py --hook-bg claude"
+            user_polish = "python3 /home/me/tools/scripts/polish/polish.py"
+            (home / ".claude" / "settings.json").write_text(json.dumps({"hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": user_hook}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": user_polish}]}],
+            }}), encoding="utf-8")
+            (pi_dir / "workflow-env.sh").write_text("export PRIVATE_TOOL=1\n", encoding="utf-8")
+            mine = pathlib.Path(tmp) / "my-rules.md"
+            mine.write_text("mine", encoding="utf-8")
+            (home / ".codex").mkdir(exist_ok=True)
+            (home / ".codex" / "AGENTS.md").symlink_to(mine)
+            dev_file = REPO_DIR / "AGENTS.md"
+            link_to_repo_file = home / ".claude" / "CLAUDE.md"
+            link_to_repo_file.symlink_to(dev_file if dev_file.exists() else REPO_DIR / "README.md")
+
+            res = self.mod.uninstall_host(repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, shell_rc=home / ".zshrc")
+            cfg = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["hooks"]["Stop"][0]["hooks"][0]["command"], user_hook)
+            self.assertEqual(cfg["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], user_polish)
+            self.assertEqual((pi_dir / "workflow-env.sh").read_text(encoding="utf-8"), "export PRIVATE_TOOL=1\n")
+            self.assertTrue((home / ".codex" / "AGENTS.md").is_symlink())
+            self.assertTrue(link_to_repo_file.is_symlink())
+            self.assertTrue(any("workflow-env" in w for w in res["warnings"]))
+
+    def test_uninstall_after_sync_from_another_checkout_still_removes_its_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            other = pathlib.Path(tmp) / "other-checkout"
+            shutil.copytree(REPO_DIR, other, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+            self.mod.sync_host(repo_dir=other, home_dir=home, pi_agent_dir=pi_dir, shell_rc=home / ".zshrc", key_mode="env", apply=True, install_packages=False, with_rules=True)
+            self.assertTrue((pi_dir / "lib.sh").is_symlink())
+            self.mod.uninstall_host(repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, shell_rc=home / ".zshrc")
+            self.assertFalse((pi_dir / "lib.sh").is_symlink())
+            self.assertFalse((pi_dir / "AGENTS.md").is_symlink())
+            self.assertNotIn("sync-cli-sessions.py", (home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+
+    def test_uninstall_cli_rejects_flags_that_would_be_ignored(self):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--uninstall", "--skip-hooks", "--check"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--skip-hooks", proc.stderr)
 
     def test_dangling_symlink_is_rejected_and_lock_times_out_cleanly(self):
         import fcntl
@@ -1282,6 +1333,32 @@ class TestSyncHost(unittest.TestCase):
             cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
             self.mod.sync_host(**kw)
             self.assertEqual(json.loads(settings.read_text())["compaction"]["keepRecentTokens"], 12345)
+
+    def test_pi_compaction_state_is_not_advanced_when_merge_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            repo = pathlib.Path(tmp) / "repo"
+            shutil.copytree(REPO_DIR, repo, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+            cfg_path = repo / "host-config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["piCompaction"] = {"reserveTokens": 24000}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            kw = dict(repo_dir=repo, home_dir=home, pi_agent_dir=pi_dir, apply=True, skip_packages=True, skip_hooks=True, skip_shell_rc=True)
+            self.mod.sync_host(**kw)
+            settings = pi_dir / "settings.json"
+            good = settings.read_text(encoding="utf-8")
+
+            settings.write_text('{"compaction": false}', encoding="utf-8")
+            cfg["piCompaction"]["reserveTokens"] = 30000
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            res = self.mod.sync_host(**kw)
+            self.assertEqual(settings.read_text(encoding="utf-8"), '{"compaction": false}')
+            self.assertTrue(any("pi-compaction" in w for w in res["warnings"]))
+
+            settings.write_text(good, encoding="utf-8")
+            self.mod.sync_host(**kw)
+            self.assertEqual(json.loads(settings.read_text())["compaction"]["reserveTokens"], 30000)
 
     def test_pi_compaction_leaves_non_object_settings_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:

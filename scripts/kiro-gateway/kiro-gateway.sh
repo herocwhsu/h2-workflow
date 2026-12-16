@@ -115,11 +115,14 @@ store_proxy_key() {
     echo '$(secret-tool lookup service "agent-skills-setup:kiro-gateway" username "proxy-key" 2>/dev/null)'
   else
     if [[ "$do_store" == "1" ]]; then
-      local key_file="$HOME/.kiro-gateway-proxy-key.sh"
-      ( umask 077; printf 'export KIRO_PROXY_KEY=%q\n' "$proxy_key" > "$key_file" )
-      chmod 600 "$key_file"
-      local rc="$HOME/.zshrc.local"
-      grep -qF "source \"$key_file\"" "$rc" 2>/dev/null || printf '[ -f "%s" ] && source "%s"\n' "$key_file" "$key_file" >> "$rc"
+      local key_file="$HOME/.kiro-gateway-proxy-key.sh" key_tmp
+      key_tmp="$(umask 077; mktemp "$HOME/.kiro-gateway-proxy-key.XXXXXX")"
+      printf 'export KIRO_PROXY_KEY=%q\n' "$proxy_key" > "$key_tmp"
+      chmod 600 "$key_tmp"
+      mv -f "$key_tmp" "$key_file"
+      local rc="$HOME/.zshrc.local" src_line
+      src_line="$(printf '[ -f %q ] && source %q' "$key_file" "$key_file")"
+      grep -qxF "$src_line" "$rc" 2>/dev/null || printf '%s\n' "$src_line" >> "$rc"
       echo "  Note: no keychain available — key written to $key_file (chmod 600) and sourced from ~/.zshrc.local (headless fallback)" >&2
     fi
     echo "\${KIRO_PROXY_KEY}"
@@ -357,7 +360,7 @@ start_container() {
   local sha="$1"
   local data_dir; data_dir=$(kiro_data_dir)
   [[ -d "$data_dir" ]] || die "kiro data dir not found: $data_dir. Run Kiro CLI once, then retry."
-  prepare_logs_dir "$sha"
+  prepare_logs_dir "$sha" || return 1
   docker run -d \
     --name "$CONTAINER_NAME" \
     --restart unless-stopped \
@@ -367,7 +370,7 @@ start_container() {
     -v "${data_dir}:${CONTAINER_KIRO_DIR}:ro" \
     -v "$HOME/kiro-gateway-logs:/app/debug_logs" \
     "kiro-gateway:$sha" \
-    python main.py
+    python main.py || return 1
   echo "Started $CONTAINER_NAME (kiro-gateway:$sha)"
 }
 
@@ -582,7 +585,10 @@ cmd_uninstall() {
     docker stop "$CONTAINER_NAME" >/dev/null 2>&1 || true
     docker rm "$CONTAINER_NAME" >/dev/null
   fi
-  docker images --format '{{.Repository}}:{{.Tag}}' | grep '^kiro-gateway:' | xargs -r docker rmi 2>/dev/null || true
+  local image
+  while IFS= read -r image; do
+    [[ -n "$image" ]] && { docker rmi "$image" >/dev/null 2>&1 || true; }
+  done < <(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^kiro-gateway:' || true)
   rm -f "$HOME/.env.kiro-gateway" "$STATE_FILE" "$HOME/.kiro-gateway-proxy-key.sh"
   echo "Removed container, images, env file and state."
   echo "Kept (remove manually if unwanted): macOS Keychain/secret-tool item agent-skills-setup:kiro-gateway,"
@@ -595,7 +601,12 @@ cmd_update() {
   local repo; repo="$(build_path)"
   git -C "$repo" pull --ff-only >&2 || die "git pull failed in $repo"
   fix_guard
-  local env_before=""; [[ -f "$HOME/.env.kiro-gateway" ]] && env_before="$(cksum < "$HOME/.env.kiro-gateway")"
+  local env_before="" env_backup=""
+  if [[ -f "$HOME/.env.kiro-gateway" ]]; then
+    env_before="$(cksum < "$HOME/.env.kiro-gateway")"
+    env_backup="$(mktemp "${TMPDIR:-/tmp}/kiro-env.XXXXXX")"
+    cp -p "$HOME/.env.kiro-gateway" "$env_backup"
+  fi
   render_env_file
   local env_after; env_after="$(cksum < "$HOME/.env.kiro-gateway")"
   local new_sha; new_sha="$(build_image)"
@@ -613,10 +624,13 @@ cmd_update() {
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
     if [[ -n "${current:-}" ]] && image_exists "$current"; then
       echo "Update to kiro-gateway:$new_sha failed; restoring kiro-gateway:$current" >&2
-      start_container "$current" >&2 || true
+      [[ -n "$env_backup" ]] && cp -p "$env_backup" "$HOME/.env.kiro-gateway"
+      start_container "$current" >&2 || echo "WARNING: could not restart kiro-gateway:$current" >&2
     fi
+    [[ -n "$env_backup" ]] && rm -f "$env_backup"
     die "update failed; state left at ${current:-<none>}"
   fi
+  [[ -n "$env_backup" ]] && rm -f "$env_backup"
   write_state "$new_sha" "${current:-}"
 }
 

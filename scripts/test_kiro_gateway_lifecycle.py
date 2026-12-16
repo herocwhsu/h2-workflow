@@ -117,6 +117,64 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         self.assertIn("start old", self.docker_calls())
         self.assertEqual(state.read_text(), "current=old\n")
 
+    def test_failed_docker_run_is_detected_and_previous_image_and_env_are_restored(self):
+        env_file = self.home / ".env.kiro-gateway"
+        env_file.write_text("A=old\n")
+        r = self.run_bash(
+            """
+            render_env_file() { echo "A=new" > "$HOME/.env.kiro-gateway"; }
+            build_image() { echo new; }
+            read_state() { echo old; }
+            write_state() { echo "WROTE $1" >> "$DOCKER_CALLS"; }
+            kiro_data_dir() { echo "$HOME"; }
+            prepare_logs_dir() { :; }
+            docker() {
+              echo "$*" >> "$DOCKER_CALLS"
+              if [[ "$1" == "run" && "$*" == *"kiro-gateway:new"* ]]; then return 125; fi
+              return 0
+            }
+            cmd_update
+            """
+        )
+        self.assertNotEqual(r.returncode, 0)
+        calls = self.docker_calls()
+        self.assertFalse(any(c.startswith("WROTE") for c in calls), "state must not advance on failure")
+        self.assertTrue(any(c.startswith("run") and "kiro-gateway:old" in c for c in calls), "old image restarted")
+        self.assertEqual(env_file.read_text(), "A=old\n", "old env restored")
+
+    def test_uninstall_removes_every_kiro_gateway_image_without_xargs(self):
+        r = self.run_bash(
+            """
+            docker() {
+              echo "$*" >> "$DOCKER_CALLS"
+              if [[ "$1" == "images" ]]; then printf 'kiro-gateway:aaa\\nkiro-gateway:bbb\\nother:1\\n'; fi
+              return 0
+            }
+            cmd_uninstall
+            """
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.docker_calls()
+        self.assertIn("rmi kiro-gateway:aaa", calls)
+        self.assertIn("rmi kiro-gateway:bbb", calls)
+        self.assertNotIn("rmi other:1", calls)
+
+    def test_key_file_is_not_written_through_a_symlink_and_source_line_survives_odd_home(self):
+        victim = self.root / "victim.rc"
+        victim.write_text("keep me\n")
+        (self.home / ".kiro-gateway-proxy-key.sh").symlink_to(victim)
+        body = """
+        command() { if [[ "$2" == "security" || "$2" == "secret-tool" ]]; then return 1; fi; builtin command "$@"; }
+        export KIRO_PROXY_KEY=secret
+        store_proxy_key >/dev/null 2>&1
+        """
+        r = self.run_bash(body)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(victim.read_text(), "keep me\n")
+        key_file = self.home / ".kiro-gateway-proxy-key.sh"
+        self.assertFalse(key_file.is_symlink())
+        self.assertIn("secret", key_file.read_text())
+
     def test_logs_dir_is_private_when_container_can_write(self):
         r = self.run_bash('prepare_logs_dir sha1; stat -f %Lp "$HOME/kiro-gateway-logs" 2>/dev/null || stat -c %a "$HOME/kiro-gateway-logs"')
         self.assertEqual(r.returncode, 0, r.stderr)
