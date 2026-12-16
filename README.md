@@ -67,6 +67,15 @@ git pull && python3 scripts/sync-host.py --apply
 # Or from inside Pi:
 /workflow-sync pull
 ```
+One command for everything (pull, host sync, Pi packages, and kiro-gateway / kiro-acp when installed):
+```bash
+bash scripts/update-all.sh                   # each step runs even if one fails; exit 1 if any failed
+bash scripts/update-all.sh --bump-external   # first move pinned external skills to upstream HEAD (edits host-config.json; review the diff)
+bash scripts/update-all.sh --pi              # also update pi itself and model catalogs
+bash scripts/update-all.sh --check           # preview only
+```
+External skills stay pinned to a commit, so a plain update never pulls unreviewed upstream changes; `--bump-external` is the explicit opt-in. Pi packages declared in `host-config.json` are only installed by `sync-host.py` when missing; upgrades come from `pi update --extensions`, which `update-all.sh` runs.
+
 Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts` also auto-applies updates on the next Pi startup.
 
 ## Outside agents

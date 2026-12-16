@@ -1,0 +1,107 @@
+import importlib.util
+import json
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("bump", HERE / "bump-external-skills.py")
+bump_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bump_mod)
+
+OLD = "a" * 40
+NEW = "b" * 40
+CFG = '{\n  "profiles": {\n    "private": {\n      "externalSkills": [\n        {"name": "obsidian", "repo": "o/skills", "ref": "%s"}\n      ]\n    }\n  }\n}\n' % OLD
+
+
+class TestBump(unittest.TestCase):
+    def test_moves_the_pin_and_keeps_the_rest_of_the_file_byte_identical(self):
+        text, changes = bump_mod.bump(CFG, lambda repo: NEW)
+        self.assertEqual(changes, [("obsidian", OLD, NEW)])
+        self.assertEqual(text, CFG.replace(OLD, NEW))
+
+    def test_no_change_when_already_at_head(self):
+        text, changes = bump_mod.bump(CFG, lambda repo: OLD)
+        self.assertEqual((text, changes), (CFG, []))
+
+    def test_refuses_to_rewrite_a_ref_that_appears_twice(self):
+        dup = CFG.replace('"profiles"', '"note": "%s", "profiles"' % OLD)
+        with self.assertRaises(ValueError):
+            bump_mod.bump(dup, lambda repo: NEW)
+
+    def test_skips_entries_with_an_unsafe_repo_name(self):
+        bad = CFG.replace("o/skills", "../x; rm")
+        _, changes = bump_mod.bump(bad, lambda repo: self.fail("must not resolve"))
+        self.assertEqual(changes, [])
+
+
+class TestUpdateAllScript(unittest.TestCase):
+    """Runs a copy of update-all.sh next to stub steps, so nothing real is pulled, installed or restarted."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = pathlib.Path(self.tmp.name)
+        self.scripts = self.home / "scripts"
+        (self.scripts / "kiro-gateway").mkdir(parents=True)
+        (self.scripts / "kiro-acp").mkdir()
+        (self.scripts / "update-all.sh").write_text((HERE / "update-all.sh").read_text())
+        self.log = self.home / "calls.log"
+        for rel, rc in (("sync-host.py", 0), ("bump-external-skills.py", 0), ("kiro-gateway/kiro-gateway.sh", 0), ("kiro-acp/kiro-acp.sh", 0)):
+            self.stub(rel, rc)
+        self.agent = self.home / ".pi" / "agent"
+        self.agent.mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def stub(self, rel, rc):
+        f = self.scripts / rel
+        if rel.endswith(".py"):
+            f.write_text(f"import sys\nopen({str(self.log)!r}, 'a').write({rel!r} + ' ' + ' '.join(sys.argv[1:]) + '\\n')\nsys.exit({rc})\n")
+        else:
+            f.write_text(f"#!/usr/bin/env bash\necho \"{rel} $*\" >> {self.log}\nexit {rc}\n")
+        f.chmod(0o755)
+
+    def run_script(self, *args):
+        env = dict(os.environ, HOME=str(self.home), PI_CODING_AGENT_DIR=str(self.agent), PATH="/usr/bin:/bin")
+        r = subprocess.run(["bash", str(self.scripts / "update-all.sh"), *args], capture_output=True, text=True, env=env, timeout=60)
+        calls = self.log.read_text().splitlines() if self.log.exists() else []
+        return r, calls
+
+    def test_check_mode_only_previews_and_touches_no_service(self):
+        r, calls = self.run_script("--check", "--bump-external")
+        self.assertIn("preview only", r.stdout)
+        self.assertEqual([c.split()[0] for c in calls], ["sync-host.py", "bump-external-skills.py"])
+        self.assertTrue(all("--check" in c for c in calls))
+
+    def test_absent_gateway_and_acp_are_skipped_not_failed(self):
+        r, calls = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, ["sync-host.py --pull --apply"])
+
+    def test_installed_services_are_updated_and_bump_only_runs_when_asked(self):
+        (self.agent / "kiro-gateway.state").write_text("x")
+        (self.agent / "kiro-acp" / ".git").mkdir(parents=True)
+        r, calls = self.run_script()
+        self.assertEqual(calls, ["sync-host.py --pull --apply", "kiro-gateway/kiro-gateway.sh update", "kiro-acp/kiro-acp.sh update"])
+        self.log.unlink()
+        _, calls = self.run_script("--bump-external")
+        self.assertEqual(calls[0].strip(), "bump-external-skills.py")
+
+    def test_a_failing_step_does_not_stop_later_steps_and_fails_the_run(self):
+        (self.agent / "kiro-gateway.state").write_text("x")
+        (self.agent / "kiro-acp" / ".git").mkdir(parents=True)
+        self.stub("kiro-gateway/kiro-gateway.sh", 1)
+        r, calls = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("kiro-acp/kiro-acp.sh update", calls)
+        self.assertIn("FAILED: update kiro-gateway", r.stderr)
+
+    def test_unknown_option_exits_2(self):
+        self.assertEqual(self.run_script("--nope")[0].returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
