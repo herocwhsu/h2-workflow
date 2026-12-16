@@ -421,3 +421,74 @@ def reconcile_agy_hooks(
             warnings.append(f"agy-hooks: {exc}")
             return "skipped"
     return "changed"
+
+
+def _load_hook_json(cfg_path: pathlib.Path, label: str, warnings: list[str]) -> Optional[dict[str, Any]]:
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        warnings.append(f"{label}: invalid JSON in {cfg_path} ({exc}); skipping")
+        return None
+    if not isinstance(data, dict):
+        warnings.append(f"{label}: {cfg_path} is not a JSON object; skipping")
+        return None
+    return data
+
+
+def remove_grouped_cli_hooks(
+    cfg_path: pathlib.Path,
+    events: tuple[str, ...],
+    agent: str,
+    apply: bool,
+    warnings: list[str],
+) -> str:
+    """Remove every pi-workflow-managed hook (sync, polish, safety) for a grouped-hook CLI."""
+    data = _load_hook_json(cfg_path, f"{agent}-hooks", warnings)
+    if data is None:
+        return "absent"
+    hooks_root = data.get("hooks")
+    if not isinstance(hooks_root, dict):
+        return "unchanged"
+    updated = json.loads(json.dumps(data))
+    root = updated["hooks"]
+    removed = False
+    for ev in events:
+        removed |= _remove_grouped_hook_matches(root, ev, lambda c, a=agent: is_sync_hook_cmd(c, a))
+    removed |= _remove_grouped_hook_matches(root, "UserPromptSubmit", is_polish_hook_cmd)
+    removed |= _remove_grouped_hook_matches(root, "PostToolUse", lambda c, a=agent: is_global_hook_cmd(c, a, "edit"))
+    removed |= _remove_grouped_hook_matches(root, "Stop", lambda c, a=agent: is_global_hook_cmd(c, a, "stop"))
+    removed |= _remove_grouped_hook_matches(root, "SessionStart", lambda c, a=agent: is_global_hook_cmd(c, a, "start"))
+    if not removed:
+        return "unchanged"
+    if apply:
+        try:
+            atomic_write(cfg_path, json.dumps(updated, indent=2) + "\n", default_mode=0o644)
+        except DanglingSymlinkError as exc:
+            warnings.append(f"{agent}-hooks: {exc}")
+            return "skipped"
+    return "changed"
+
+
+def remove_agy_hooks(cfg_path: pathlib.Path, apply: bool, warnings: list[str]) -> str:
+    data = _load_hook_json(cfg_path, "agy-hooks", warnings)
+    if data is None:
+        return "absent"
+    updated = json.loads(json.dumps(data))
+    _strip_agy_matches(updated, "", lambda c: is_sync_hook_cmd(c, "agy"))
+    _strip_agy_matches(updated, "", is_polish_hook_cmd)
+    _strip_agy_matches(
+        updated,
+        "",
+        lambda c: is_global_hook_cmd(c, "agy", "edit") or is_global_hook_cmd(c, "agy", "stop"),
+    )
+    if updated == data:
+        return "unchanged"
+    if apply:
+        try:
+            atomic_write(cfg_path, json.dumps(updated, indent=2) + "\n", default_mode=0o644)
+        except DanglingSymlinkError as exc:
+            warnings.append(f"agy-hooks: {exc}")
+            return "skipped"
+    return "changed"

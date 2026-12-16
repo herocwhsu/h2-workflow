@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -658,6 +659,38 @@ class TestSyncHost(unittest.TestCase):
             self.assertIn("stub-pi install", proc.stdout)
             self.assertTrue((home / ".pi" / "agent" / "workflow-env.sh").is_file())
 
+    def test_uninstall_reverses_sync_and_keeps_user_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            zshrc = home / ".zshrc"
+            claude_before = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            zshrc_before = zshrc.read_text(encoding="utf-8")
+
+            self.mod.sync_host(
+                repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, shell_rc=zshrc,
+                key_mode="env", apply=True, install_packages=False, with_rules=True,
+            )
+            self.assertIn("pi-workflow env", zshrc.read_text(encoding="utf-8"))
+            self.assertIn("sync-cli-sessions.py", (home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+
+            preview = self.mod.uninstall_host(repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, shell_rc=zshrc, apply=False)
+            self.assertTrue(preview["changed"])
+            self.assertIn("pi-workflow env", zshrc.read_text(encoding="utf-8"), "--check must not modify")
+
+            res = self.mod.uninstall_host(repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, shell_rc=zshrc)
+            self.assertIn("workflow-env", res["changed"])
+            self.assertEqual(zshrc.read_text(encoding="utf-8"), zshrc_before)
+            self.assertEqual(json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8")), claude_before)
+            self.assertNotIn("sync-cli-sessions.py", (home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertFalse((pi_dir / "workflow-env.sh").exists())
+            self.assertFalse((pi_dir / "lib.sh").exists())
+            self.assertFalse((pi_dir / "AGENTS.md").exists())
+            self.assertFalse((pi_dir / self.mod.STATE_FILENAME).exists())
+
+            again = self.mod.uninstall_host(repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, shell_rc=zshrc)
+            self.assertEqual(again["changed"], [])
+
     def test_dangling_symlink_is_rejected_and_lock_times_out_cleanly(self):
         import fcntl
 
@@ -1219,6 +1252,46 @@ class TestSyncHost(unittest.TestCase):
             )
             self.assertNotIn("pi-compaction", res2["changed"])
             self.assertIn("pi-compaction", res2["unchanged"])
+
+    def test_pi_compaction_propagates_changed_defaults_but_keeps_user_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            repo = pathlib.Path(tmp) / "repo"
+            shutil.copytree(REPO_DIR, repo, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+            cfg_path = repo / "host-config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["piCompaction"] = {"reserveTokens": 24000, "keepRecentTokens": 40000}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            kw = dict(repo_dir=repo, home_dir=home, pi_agent_dir=pi_dir, apply=True, skip_packages=True, skip_hooks=True, skip_shell_rc=True)
+
+            self.mod.sync_host(**kw)
+            settings = pi_dir / "settings.json"
+            self.assertEqual(json.loads(settings.read_text())["compaction"]["reserveTokens"], 24000)
+
+            cfg["piCompaction"]["reserveTokens"] = 30000
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            res = self.mod.sync_host(**kw)
+            self.assertIn("pi-compaction", res["changed"])
+            self.assertEqual(json.loads(settings.read_text())["compaction"]["reserveTokens"], 30000)
+
+            data = json.loads(settings.read_text())
+            data["compaction"]["keepRecentTokens"] = 12345
+            settings.write_text(json.dumps(data), encoding="utf-8")
+            cfg["piCompaction"]["keepRecentTokens"] = 50000
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            self.mod.sync_host(**kw)
+            self.assertEqual(json.loads(settings.read_text())["compaction"]["keepRecentTokens"], 12345)
+
+    def test_pi_compaction_leaves_non_object_settings_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            pi_dir.mkdir(parents=True, exist_ok=True)
+            (pi_dir / "settings.json").write_text('["keep", "me"]', encoding="utf-8")
+            res = self.mod.sync_host(repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, apply=True, skip_packages=True, skip_hooks=True, skip_shell_rc=True)
+            self.assertEqual((pi_dir / "settings.json").read_text(encoding="utf-8"), '["keep", "me"]')
+            self.assertTrue(any("pi-compaction" in w for w in res["warnings"]))
 
 
 if __name__ == "__main__":

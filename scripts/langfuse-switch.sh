@@ -76,11 +76,17 @@ cmd_test() {
     cf_args=(-H "CF-Access-Client-Id: $cf_id" -H "CF-Access-Client-Secret: $cf_sec")
   fi
 
-  local health_code auth_code
+  local health_code auth_code otel_code="" mode
+  mode="$(read_val "$ACTIVE" LANGFUSE_API_MODE || true)"
   health_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 ${cf_args[@]+"${cf_args[@]}"} "$host/api/public/health" || echo 000)"
   auth_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 -X POST -H "Content-Type: application/json" -d '{"batch":[]}' -u "$pk:$sk" ${cf_args[@]+"${cf_args[@]}"} "$host/api/public/ingestion" || echo 000)"
-  echo "Langfuse test ($host): health=HTTP $health_code | ingest-auth=HTTP $auth_code | cf-access=$([[ -n "$cf_id" ]] && echo on || echo off)"
-  [[ "$health_code" =~ ^2 ]] && [[ "$auth_code" =~ ^2 ]]
+  local otel_part=""
+  if [[ "$mode" == "otel" || "$mode" == "v4" ]]; then
+    otel_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 -X POST -H "Content-Type: application/json" -H "x-langfuse-ingestion-version: 4" -d '{"resourceSpans":[]}' -u "$pk:$sk" ${cf_args[@]+"${cf_args[@]}"} "$host/api/public/otel/v1/traces" || echo 000)"
+    otel_part=" | otlp=HTTP $otel_code"
+  fi
+  echo "Langfuse test ($host, mode=${mode:-ingestion}): health=HTTP $health_code | ingest-auth=HTTP $auth_code${otel_part} | cf-access=$([[ -n "$cf_id" ]] && echo on || echo off)"
+  [[ "$health_code" =~ ^2 ]] && [[ "$auth_code" =~ ^2 ]] && { [[ -z "$otel_code" ]] || [[ "$otel_code" =~ ^2 ]]; }
 }
 
 cmd_switch() {

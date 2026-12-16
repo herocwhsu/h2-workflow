@@ -144,3 +144,39 @@ def reconcile_shell_rc(
     if apply:
         atomic_write(rc_path, new_text, default_mode=0o644)
     return "changed"
+
+
+def remove_shell_rc_fence(rc_path: pathlib.Path, apply: bool, warnings: list[str]) -> str:
+    """Remove every pi-workflow source fence from rc_path, leaving all other lines untouched."""
+    if not rc_path.is_file():
+        return "absent"
+    lines = rc_path.read_text(encoding="utf-8").splitlines()
+    kept: list[str] = []
+    inside = False
+    removed = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped == FENCE_START:
+            if inside:
+                warnings.append(f"shell-rc ({rc_path}): nested start marker; skipping edit")
+                return "skipped"
+            inside = True
+            removed = True
+        elif stripped == FENCE_END:
+            if not inside:
+                warnings.append(f"shell-rc ({rc_path}): stray end marker; skipping edit")
+                return "skipped"
+            inside = False
+        elif not inside:
+            kept.append(line)
+    if inside:
+        warnings.append(f"shell-rc ({rc_path}): unclosed start marker; skipping edit")
+        return "skipped"
+    if not removed:
+        return "unchanged"
+    if rc_path.is_symlink():
+        warnings.append(f"shell-rc ({rc_path}): symlink to {rc_path.resolve()}; remove the pi-workflow fence manually")
+        return "skipped"
+    if apply:
+        atomic_write(rc_path, ("\n".join(kept) + "\n") if kept else "", default_mode=0o644)
+    return "changed"

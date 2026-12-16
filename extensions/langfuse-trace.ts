@@ -329,6 +329,37 @@ function spoolDirForHost(host: string): string {
 	return path.join(getAgentDir(), "langfuse-spool", slug);
 }
 
+const SPOOL_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+
+/** Drop spooled batches older than 14 days in every host's spool, including hosts no longer active. */
+let lastSpoolPrune = 0;
+function pruneStaleSpools(): void {
+	if (Date.now() - lastSpoolPrune < 60 * 60 * 1000) return;
+	lastSpoolPrune = Date.now();
+	const root = path.join(getAgentDir(), "langfuse-spool");
+	try {
+		for (const slug of fs.readdirSync(root)) {
+			const dir = path.join(root, slug);
+			let names: string[];
+			try {
+				names = fs.readdirSync(dir);
+			} catch {
+				continue;
+			}
+			for (const name of names) {
+				const full = path.join(dir, name);
+				try {
+					if (Date.now() - fs.statSync(full).mtimeMs > SPOOL_MAX_AGE_MS) fs.unlinkSync(full);
+				} catch {
+					// Ignore concurrent unlink
+				}
+			}
+		}
+	} catch {
+		// No spool yet
+	}
+}
+
 function appendSpool(host: string, batch: IngestionEvent[]): void {
 	if (batch.length === 0) return;
 	const dir = spoolDirForHost(host);
@@ -539,6 +570,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const drainSpool = async (): Promise<void> => {
+		pruneStaleSpools();
 		const dir = spoolDirForHost(config.host);
 		if (!fs.existsSync(dir)) return;
 		let files: string[];

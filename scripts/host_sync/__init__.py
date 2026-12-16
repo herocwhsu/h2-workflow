@@ -20,6 +20,7 @@ from .profiles import (
     write_host_profiles,
 )
 from .reconciler import compute_fingerprint, pull_latest, reconcile_models, sync_host
+from .uninstall import uninstall_host
 from .shell_env import (
     FENCE_END,
     FENCE_START,
@@ -60,5 +61,6 @@ __all__ = [
     "resolve_active_skill_paths",
     "sync_host",
     "sync_lock",
+    "uninstall_host",
     "write_host_profiles",
 ]

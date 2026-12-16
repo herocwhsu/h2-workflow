@@ -33,6 +33,7 @@ from host_sync import (  # noqa: E402
     resolve_active_skill_paths,
     sync_host,
     sync_lock as _sync_lock,
+    uninstall_host,
 )
 
 
@@ -41,6 +42,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--apply", action="store_true", help="Apply updates idempotently (default)")
     mode_group.add_argument("--check", action="store_true", help="Dry-run; report pending changes only")
+    parser.add_argument("--uninstall", action="store_true", help="Remove the shell fence, workflow-env.sh, CLI hooks, and managed symlinks (add --check to preview)")
     parser.add_argument("--pull", action="store_true", help="Pull latest pi-workflow before applying")
     parser.add_argument("--repo-dir", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parent.parent)
     parser.add_argument("--home", type=pathlib.Path, default=None)
@@ -58,6 +60,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--with-rules", action="store_true")
     parser.add_argument("--json", action="store_true", help="Emit JSON summary")
     args = parser.parse_args(argv)
+
+    if args.uninstall:
+        res = uninstall_host(
+            repo_dir=args.repo_dir,
+            home_dir=args.home,
+            pi_agent_dir=args.pi_agent_dir,
+            shell_rc=args.shell_rc,
+            apply=not args.check,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            verb = "Would remove" if args.check else "Removed"
+            print(f"[sync-host] {verb}: {', '.join(res['changed']) or 'nothing (already clean)'}")
+            for k in res["kept"]:
+                print(f"[sync-host] Kept: {k}")
+            for w in res["warnings"]:
+                print(f"[sync-host] WARN: {w}", file=sys.stderr)
+        return 0
 
     pull_info: Optional[dict[str, Any]] = None
     if args.pull:

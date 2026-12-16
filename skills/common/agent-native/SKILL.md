@@ -25,7 +25,7 @@ Assuming `AGENT_NATIVE_DIR="${AGENT_NATIVE_DIR:-$HOME/Project/agent-native}"`:
 python3 "$AGENT_NATIVE_DIR/scripts/generate-agents-config.py" \
   --backend kiro \
   --out /tmp/agents-kiro.json
-# Backends: kiro (claude-kiro + codex-kiro), agy, or direct (claude + codex)
+# Backends: kiro (kiro-gw:claude + kiro-gw:gpt), agy (agy:gemini), or direct (direct:claude + direct:gpt)
 ```
 
 ### 2. Start `agent-native-server` (with `kiro-gateway` env vars for `--backend kiro`)

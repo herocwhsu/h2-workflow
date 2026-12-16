@@ -526,10 +526,24 @@ def _sync_host_locked(
     unchanged.extend(cli_sk_unchanged)
     skipped.extend(cli_sk_skipped)
 
-    # 6b. Pi auto-compaction defaults in ~/.pi/agent/settings.json (non-destructive merge)
+    # 6b. Pi auto-compaction defaults in ~/.pi/agent/settings.json.
+    # A value is written when missing, or when it still equals what a previous sync wrote
+    # (so host-config.json changes propagate, while user edits are never overwritten).
     desired_comp = host_cfg.get("piCompaction")
     if isinstance(desired_comp, dict) and desired_comp:
         settings_path = agent_dir / "settings.json"
+        prev_applied: dict[str, Any] = {}
+        try:
+            prev_state = json.loads((agent_dir / STATE_FILENAME).read_text(encoding="utf-8"))
+            if isinstance(prev_state, dict) and isinstance(prev_state.get("piCompaction"), dict):
+                prev_applied = prev_state["piCompaction"]
+        except (OSError, ValueError):
+            prev_applied = {}
+
+        def _take(cur: dict[str, Any], key: str, want: Any, prev: Any) -> None:
+            if key not in cur or (prev is not None and cur[key] == prev):
+                cur[key] = want
+
         try:
             current_settings = (
                 json.loads(settings_path.read_text(encoding="utf-8"))
@@ -537,19 +551,20 @@ def _sync_host_locked(
                 else {}
             )
             if not isinstance(current_settings, dict):
-                current_settings = {}
+                raise ValueError("settings.json is not a JSON object; leaving it untouched")
             cur_comp = current_settings.get("compaction")
             merged_comp = dict(cur_comp) if isinstance(cur_comp, dict) else {}
             for k in ("enabled", "reserveTokens", "keepRecentTokens"):
-                if k in desired_comp and k not in merged_comp:
-                    merged_comp[k] = desired_comp[k]
+                if k in desired_comp:
+                    _take(merged_comp, k, desired_comp[k], prev_applied.get(k))
             desired_ov = desired_comp.get("modelOverrides")
             if isinstance(desired_ov, dict) and desired_ov:
                 cur_ov = merged_comp.get("modelOverrides")
                 merged_ov = dict(cur_ov) if isinstance(cur_ov, dict) else {}
+                prev_ov = prev_applied.get("modelOverrides") if isinstance(prev_applied.get("modelOverrides"), dict) else {}
                 for model_key, ov_val in desired_ov.items():
-                    if model_key not in merged_ov and isinstance(ov_val, dict):
-                        merged_ov[model_key] = ov_val
+                    if isinstance(ov_val, dict):
+                        _take(merged_ov, model_key, ov_val, prev_ov.get(model_key))
                 merged_comp["modelOverrides"] = merged_ov
             updated_settings = dict(current_settings)
             updated_settings["compaction"] = merged_comp
@@ -609,6 +624,8 @@ def _sync_host_locked(
             "missingPackages": missing_packages,
             "warnings": warnings,
         }
+        if isinstance(desired_comp, dict) and desired_comp:
+            state["piCompaction"] = desired_comp
         try:
             atomic_write(state_path, json.dumps(state, indent=2) + "\n", default_mode=0o644)
         except DanglingSymlinkError as exc:

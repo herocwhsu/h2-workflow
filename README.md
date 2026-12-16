@@ -47,6 +47,14 @@ Or without `kiro-gateway` models:
 pi install git:github.com/<user>/pi-workflow
 ```
 
+Remove pi-workflow's host changes (shell fence, `workflow-env.sh`, Claude/Codex/agy hooks, managed symlinks, sync state). User-owned files such as `settings.json`, `langfuse.env`, and `host-local.json` are kept and listed:
+```bash
+bash scripts/setup-host.sh --uninstall --check   # preview
+bash scripts/setup-host.sh --uninstall
+pi remove <package-spec>                         # drop the Pi package itself
+```
+`setup-host.sh` exits 3 and prints `PARTIAL` when `pi` is not installed, after the host files were already written.
+
 Update on any host anytime (just sync + restart Pi or `/reload` — no manual re-config):
 ```bash
 # If installed via `pi install git:...`:
@@ -116,14 +124,36 @@ flowchart LR
 Start a lightweight local Langfuse v2 stack (`langfuse-web` + `postgres:16-alpine` on `127.0.0.1:3000`) with auto-seeded project & API keys written to `~/.pi/agent/langfuse.env`:
 
 ```bash
-bash scripts/langfuse-up.sh
-# Stop later:
-bash scripts/langfuse-up.sh --down
+bash scripts/langfuse-up.sh              # start
+bash scripts/langfuse-up.sh --update     # pull newer images and recreate
+bash scripts/langfuse-up.sh --down       # stop; keeps data volumes and credentials
+bash scripts/langfuse-up.sh --uninstall  # delete data volumes and generated env files (asks first)
 ```
 
 To switch to your remote Langfuse server (e.g. `https://langfuse.example.com`) once it is ready, edit `~/.pi/agent/langfuse.env` with the remote `LANGFUSE_HOST` and keys, then run `/langfuse reload` and `/langfuse ping` inside Pi — no restart or code changes needed.
 
 To also export outside CLI sessions (Claude Code, Codex CLI, `agy`, and native `kiro-cli` via `--agent kiro`) into Langfuse idempotently with `turns_per_trace`, `tool_calls_per_trace`, `tool_success_rate`, and `cache_hit_rate` scores, run `python3 scripts/sync-cli-sessions.py` (or `--hook-bg claude|codex|agy` from a CLI Stop hook). `kiro-gateway` skips `pi,claude-cli,codex` by default (`LANGFUSE_SKIP_CLIENTS`) so proxy traces never double-count synced CLI spend.
+
+### Where traces come from
+
+```mermaid
+flowchart LR
+  Pi[Pi: langfuse-trace.ts<br/>harness:pi] --> L
+  H[Claude / Codex / agy Stop hook<br/>sync-cli-sessions.py<br/>harness:claude-cli, codex, agy] --> L
+  K[native kiro-cli sessions<br/>sync-cli-sessions.py --agent kiro<br/>harness:kiro-cli] --> L
+  G[kiro-gateway :7788<br/>telemetry.py<br/>harness:client] --> L
+  AN[agent-native export-langfuse.py<br/>harness:agent-native] --> L
+  L{LANGFUSE_API_MODE}
+  L -->|default| I[/api/public/ingestion/]
+  L -->|otel or v4| O[/api/public/otel/v1/traces + ingestion for scores/]
+  I --> S[(Langfuse)]
+  O --> S
+  I -. send failed .-> SP[(~/.pi/agent/langfuse-spool/host/)]
+  O -. send failed .-> SP
+  SP -. drained on next flush; files older than 14 days pruned .-> S
+```
+
+Filter by harness with the `harness:*` tag, and by bridge (`bridge:http-gateway`, `bridge:acp`, `bridge:kiro-cli`) to compare transports. `langfuse-switch.sh test` also checks the OTLP endpoint when `LANGFUSE_API_MODE` is `otel` or `v4`.
 
 ## Integrating with `agent-native`
 

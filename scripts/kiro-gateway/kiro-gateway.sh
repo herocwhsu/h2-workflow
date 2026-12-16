@@ -115,8 +115,12 @@ store_proxy_key() {
     echo '$(secret-tool lookup service "agent-skills-setup:kiro-gateway" username "proxy-key" 2>/dev/null)'
   else
     if [[ "$do_store" == "1" ]]; then
-      echo "export KIRO_PROXY_KEY=${proxy_key}" >> "$HOME/.zshrc.local"
-      echo "  Note: no keychain available — token written to ~/.zshrc.local (headless fallback)" >&2
+      local key_file="$HOME/.kiro-gateway-proxy-key.sh"
+      ( umask 077; printf 'export KIRO_PROXY_KEY=%q\n' "$proxy_key" > "$key_file" )
+      chmod 600 "$key_file"
+      local rc="$HOME/.zshrc.local"
+      grep -qF "source \"$key_file\"" "$rc" 2>/dev/null || printf '[ -f "%s" ] && source "%s"\n' "$key_file" "$key_file" >> "$rc"
+      echo "  Note: no keychain available — key written to $key_file (chmod 600) and sourced from ~/.zshrc.local (headless fallback)" >&2
     fi
     echo "\${KIRO_PROXY_KEY}"
   fi
@@ -337,12 +341,23 @@ build_image() {
   echo "$sha"
 }
 
+# Non-root container user (uid 999) writes usage.jsonl and debug logs here. Keep the
+# directory private (0700); widen it only when the daemon does not map ownership
+# (native Linux Docker) and the probe shows the container user cannot write.
+prepare_logs_dir() {
+  local sha="$1" dir="$HOME/kiro-gateway-logs"
+  mkdir -p "$dir"; chmod 700 "$dir"
+  if ! docker run --rm -v "$dir:/probe" --entrypoint sh "kiro-gateway:$sha" -c 'touch /probe/.w && rm -f /probe/.w' >/dev/null 2>&1; then
+    chmod 777 "$dir"
+    echo "  Note: container user cannot write to a private $dir on this Docker host; widened to 0777." >&2
+  fi
+}
+
 start_container() {
   local sha="$1"
   local data_dir; data_dir=$(kiro_data_dir)
   [[ -d "$data_dir" ]] || die "kiro data dir not found: $data_dir. Run Kiro CLI once, then retry."
-  # Non-root container user (uid 999) writes usage.jsonl and debug logs here.
-  mkdir -p "$HOME/kiro-gateway-logs"; chmod 777 "$HOME/kiro-gateway-logs"
+  prepare_logs_dir "$sha"
   docker run -d \
     --name "$CONTAINER_NAME" \
     --restart unless-stopped \
@@ -365,6 +380,8 @@ read_proxy_key() {
     security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w 2>/dev/null
   elif command -v secret-tool &>/dev/null; then
     secret-tool lookup service "agent-skills-setup:kiro-gateway" username "proxy-key" 2>/dev/null
+  elif [[ -n "${KIRO_PROXY_KEY:-}" ]]; then
+    printf '%s' "$KIRO_PROXY_KEY"
   fi
 }
 
@@ -566,7 +583,7 @@ cmd_uninstall() {
     docker rm "$CONTAINER_NAME" >/dev/null
   fi
   docker images --format '{{.Repository}}:{{.Tag}}' | grep '^kiro-gateway:' | xargs -r docker rmi 2>/dev/null || true
-  rm -f "$HOME/.env.kiro-gateway" "$STATE_FILE"
+  rm -f "$HOME/.env.kiro-gateway" "$STATE_FILE" "$HOME/.kiro-gateway-proxy-key.sh"
   echo "Removed container, images, env file and state."
   echo "Kept (remove manually if unwanted): macOS Keychain/secret-tool item agent-skills-setup:kiro-gateway,"
   echo "  shell aliases (claude-kiro/codex-kiro/hermes-kiro), ~/kiro-gateway-logs, ~/.hermes/.env key."
@@ -591,9 +608,16 @@ cmd_update() {
   if [[ "$(container_status)" != "absent" ]]; then
     docker stop "$CONTAINER_NAME"; docker rm "$CONTAINER_NAME"
   fi
-  start_container "$new_sha"
+  # The subshell keeps die() from exiting the script, so a failed start or probe can restore the old gateway.
+  if ! ( start_container "$new_sha" && { [[ "${SKIP_HEALTH_PROBE:-0}" == "1" ]] || health_probe; } ); then
+    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    if [[ -n "${current:-}" ]] && image_exists "$current"; then
+      echo "Update to kiro-gateway:$new_sha failed; restoring kiro-gateway:$current" >&2
+      start_container "$current" >&2 || true
+    fi
+    die "update failed; state left at ${current:-<none>}"
+  fi
   write_state "$new_sha" "${current:-}"
-  [[ "${SKIP_HEALTH_PROBE:-0}" == "1" ]] || health_probe
 }
 
 cmd_setup_alias() {
@@ -656,21 +680,23 @@ cmd_rollback() {
 # dispatch
 # ---------------------------------------------------------------------------
 
-case "${1:-}" in
-  init)          cmd_init ;;
-  update)        cmd_update ;;
-  rollback)      cmd_rollback ;;
-  status)        cmd_status ;;
-  stop)          require_docker; docker stop "$CONTAINER_NAME" ;;
-  start)         require_docker; docker start "$CONTAINER_NAME" ;;
-  uninstall)     cmd_uninstall ;;
-  setup-alias)   cmd_setup_alias ;;
-  setup-codex)   cmd_setup_codex ;;
-  remove-codex)  cmd_remove_codex ;;
-  __resolve_build_path) resolve_build_path ;;
-  __fix_guard)   fix_guard ;;
-  __render_env)  render_env_file ;;
-  __health_probe) health_probe ;;
-  *)             die "Unknown subcommand: '${1:-}'. Use: init | update | rollback | status | setup-alias | setup-codex | remove-codex" ;;
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "${1:-}" in
+    init)          cmd_init ;;
+    update)        cmd_update ;;
+    rollback)      cmd_rollback ;;
+    status)        cmd_status ;;
+    stop)          require_docker; docker stop "$CONTAINER_NAME" ;;
+    start)         require_docker; docker start "$CONTAINER_NAME" ;;
+    uninstall)     cmd_uninstall ;;
+    setup-alias)   cmd_setup_alias ;;
+    setup-codex)   cmd_setup_codex ;;
+    remove-codex)  cmd_remove_codex ;;
+    __resolve_build_path) resolve_build_path ;;
+    __fix_guard)   fix_guard ;;
+    __render_env)  render_env_file ;;
+    __health_probe) health_probe ;;
+    *)             die "Unknown subcommand: '${1:-}'. Use: init | update | rollback | status | start | stop | uninstall | setup-alias | setup-codex | remove-codex" ;;
 
-esac
+  esac
+fi

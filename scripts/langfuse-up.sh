@@ -5,8 +5,10 @@
 #   Edit ~/.pi/agent/langfuse.env (LANGFUSE_HOST + keys), then run `/langfuse reload` in Pi.
 #
 # Usage:
-#   bash scripts/langfuse-up.sh
-#   bash scripts/langfuse-up.sh --down
+#   bash scripts/langfuse-up.sh               # start (idempotent)
+#   bash scripts/langfuse-up.sh --update      # pull newer images, then recreate
+#   bash scripts/langfuse-up.sh --down        # stop containers; keeps data volumes and credentials
+#   bash scripts/langfuse-up.sh --uninstall   # stop, delete data volumes and generated env files (asks first; --yes skips)
 
 set -euo pipefail
 
@@ -16,11 +18,35 @@ ENV_FILE="$COMPOSE_DIR/.env"
 PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 PI_LANGFUSE_ENV="$PI_AGENT_DIR/langfuse.env"
 
-if [[ "${1:-}" == "--down" || "${1:-}" == "down" ]]; then
-  echo "[langfuse] Stopping local Langfuse stack..."
-  docker compose -f "$COMPOSE_DIR/docker-compose.yml" --env-file "$ENV_FILE" down
-  exit 0
-fi
+COMPOSE=(docker compose -f "$COMPOSE_DIR/docker-compose.yml")
+[[ -f "$ENV_FILE" ]] && COMPOSE+=(--env-file "$ENV_FILE")
+
+case "${1:-}" in
+  --down|down)
+    echo "[langfuse] Stopping local Langfuse stack (data volumes and credentials are kept)..."
+    "${COMPOSE[@]}" down
+    exit 0 ;;
+  --update|update)
+    echo "[langfuse] Pulling newer images..."
+    "${COMPOSE[@]}" pull
+    shift ;;
+  --uninstall|uninstall)
+    if [[ "${2:-}" != "--yes" ]]; then
+      echo "This deletes the local Langfuse database volumes and these files:"
+      echo "  $ENV_FILE"
+      echo "  $PI_LANGFUSE_ENV (only if it points at localhost)"
+      read -rp "Type 'delete' to continue: " ans || ans=""
+      [[ "$ans" == "delete" ]] || { echo "Aborted."; exit 1; }
+    fi
+    "${COMPOSE[@]}" down -v
+    rm -f "$ENV_FILE"
+    if [[ -f "$PI_LANGFUSE_ENV" ]] && grep -Eq '^LANGFUSE_HOST=https?://(localhost|127\.0\.0\.1)' "$PI_LANGFUSE_ENV"; then
+      rm -f "$PI_LANGFUSE_ENV"
+      echo "[langfuse] Removed $PI_LANGFUSE_ENV (it pointed at the local stack)."
+    fi
+    echo "[langfuse] Uninstalled."
+    exit 0 ;;
+esac
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "[langfuse] docker not found on PATH." >&2
