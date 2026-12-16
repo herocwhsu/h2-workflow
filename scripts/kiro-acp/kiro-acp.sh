@@ -3,11 +3,12 @@
 # for A/B comparison against the primary HTTP gateway on 127.0.0.1:7788.
 #
 # Usage:
-#   kiro-acp.sh init      # clone repo, sync env via uv/venv, render ~/.env.kiro-acp (chmod 600), start
-#   kiro-acp.sh start     # start background server on 127.0.0.1:7789
-#   kiro-acp.sh stop      # stop background server
-#   kiro-acp.sh status    # show PID and /health probe
-#   kiro-acp.sh update    # git pull + sync deps + restart
+#   kiro-acp.sh install|init  # clone repo, sync env via uv, render ~/.env.kiro-acp (chmod 600), start
+#   kiro-acp.sh start         # start background server on 127.0.0.1:7789
+#   kiro-acp.sh stop          # stop background server
+#   kiro-acp.sh status        # show PID and /health probe
+#   kiro-acp.sh update        # git pull + sync deps + restart
+#   kiro-acp.sh uninstall     # stop server and remove ~/.pi/agent/kiro-acp, ~/.env.kiro-acp, pid & log
 
 set -euo pipefail
 
@@ -110,6 +111,7 @@ cmd_stop() {
   if is_running; then
     local pid
     pid="$(cat "$PID_FILE")"
+    pkill -P "$pid" 2>/dev/null || true
     kill "$pid" 2>/dev/null || true
     rm -f "$PID_FILE"
     echo "Stopped kiro-acp (pid=$pid)"
@@ -117,6 +119,13 @@ cmd_stop() {
     rm -f "$PID_FILE"
     echo "kiro-acp not running"
   fi
+}
+
+cmd_uninstall() {
+  cmd_stop
+  rm -rf "$REPO_DIR"
+  rm -f "$ENV_FILE" "$PID_FILE" "$LOG_FILE"
+  echo "Uninstalled kiro-acp (removed $REPO_DIR, $ENV_FILE, $LOG_FILE)"
 }
 
 cmd_status() {
@@ -131,14 +140,15 @@ cmd_status() {
 }
 
 case "${1:-status}" in
-  init)
+  install|init)
     ensure_repo
     render_env
     cmd_start
     ;;
-  start)  cmd_start ;;
-  stop)   cmd_stop ;;
-  status) cmd_status ;;
+  start)     cmd_start ;;
+  stop)      cmd_stop ;;
+  status)    cmd_status ;;
+  uninstall) cmd_uninstall ;;
   update)
     cmd_stop
     (cd "$REPO_DIR" && git pull --ff-only)
@@ -147,10 +157,10 @@ case "${1:-status}" in
     cmd_start
     ;;
   -h|--help|help)
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
     ;;
   *)
-    echo "Usage: kiro-acp.sh {init|start|stop|status|update}" >&2
+    echo "Usage: kiro-acp.sh {install|init|start|stop|status|update|uninstall}" >&2
     exit 2
     ;;
 esac
