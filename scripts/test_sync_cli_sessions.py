@@ -861,6 +861,55 @@ class TestSyncCliSessions(unittest.TestCase):
         self.assertEqual(gen_attrs["langfuse.observation.type"]["stringValue"], "generation")
         self.assertEqual(gen_attrs["langfuse.observation.model.name"]["stringValue"], "kiro-claude/claude-sonnet-5.5")
 
+    def test_parse_kiro_session_emits_harness_tag_and_credits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = pathlib.Path(tmp) / "sess_test123"
+            sdir.mkdir()
+            (sdir / "session.json").write_text(
+                json.dumps(
+                    {
+                        "id": "sess_test123",
+                        "workspacePaths": ["/Users/dev/my-repo"],
+                        "modelId": "claude-opus-5.5",
+                        "createdAt": "2026-12-16T02:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            msg_file = sdir / "messages.jsonl"
+            msg_file.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"timestamp": "2026-12-16T02:00:01Z", "payload": {"type": "user", "content": "Review diff"}}),
+                        json.dumps({"timestamp": "2026-12-16T02:00:04Z", "payload": {"type": "assistant", "content": "LGTM"}}),
+                        json.dumps(
+                            {
+                                "timestamp": "2026-12-16T02:00:05Z",
+                                "payload": {
+                                    "type": "usage_summary",
+                                    "elapsedTime": 4000,
+                                    "status": "success",
+                                    "promptTurnSummaries": [{"unit": "credit", "usage": 0.15}],
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            events = self.mod.parse_kiro_session(msg_file, capture="sanitized")
+            traces = [e for e in events if e["type"] == "trace-create"]
+            gens = [e for e in events if e["type"] == "generation-create"]
+            self.assertEqual(len(traces), 1)
+            self.assertEqual(len(gens), 1)
+            tags = traces[0]["body"]["tags"]
+            self.assertIn("harness:kiro-cli", tags)
+            self.assertIn("agent:kiro-cli:claude", tags)
+            self.assertIn("project:my-repo", tags)
+            self.assertEqual(traces[0]["body"]["metadata"]["credits"], 0.15)
+            self.assertEqual(gens[0]["body"]["model"], "kiro-cli/claude-opus-5.5")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -474,7 +474,7 @@ def parse_claude_session(main_jsonl: pathlib.Path, capture: str = "sanitized") -
                     },
                 })
 
-        tags = ["cli-sync", f"agent:{agent_tag}", f"project:{project}", f"provider:{provider_prefix}"]
+        tags = ["cli-sync", "harness:claude-cli", f"agent:{agent_tag}", f"project:{project}", f"provider:{provider_prefix}"]
         if bridge_tag:
             tags.append(bridge_tag)
         branch = turn["git_branch"]
@@ -888,7 +888,7 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
                 },
             })
 
-        tags = ["cli-sync", f"agent:{agent_tag}", f"project:{project}", f"provider:{model_provider}"]
+        tags = ["cli-sync", "harness:codex", f"agent:{agent_tag}", f"project:{project}", f"provider:{model_provider}"]
         events.append({
             "id": det_uuid(f"ev:codex:trace:{session_id}:{tid}"),
             "type": "trace-create",
@@ -1174,7 +1174,7 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
         ]
         total_cost = round(sum(gen_costs), 8)
 
-        tags = ["cli-sync", f"agent:{agent_tag}", f"project:{project}", f"provider:{provider}"]
+        tags = ["cli-sync", "harness:agy", f"agent:{agent_tag}", f"project:{project}", f"provider:{provider}"]
         if parent_id:
             tags.append("agy:subagent")
         events.append({
@@ -1281,6 +1281,159 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
                 tool_total=tool_total,
                 total_in=sum(g["input"] for g in turn["gens"]),
                 total_cache_r=sum(g["cache_read"] for g in turn["gens"]),
+                total_cache_w=0,
+            )
+        )
+
+    return events
+
+
+def parse_kiro_session(path: pathlib.Path, capture: str = "sanitized") -> list[dict]:
+    """Parse a native kiro-cli session (~/.kiro/sessions/<hash>/sess_<id>/messages.jsonl)."""
+    meta_file = path.with_name("session.json")
+    session_meta: dict[str, Any] = {}
+    if meta_file.is_file():
+        try:
+            session_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            session_meta = {}
+
+    sess_id = str(session_meta.get("id") or path.parent.name)
+    workspaces = session_meta.get("workspacePaths") or session_meta.get("rootPaths") or []
+    cwd = str(workspaces[0]) if isinstance(workspaces, list) and workspaces else ""
+    project = pathlib.Path(cwd).name if cwd else "workspace"
+    default_model = str(session_meta.get("modelId") or "unknown")
+    session_id = f"kiro-cli:{sess_id}"
+
+    turns: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    for idx, line in enumerate(raw_lines):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        payload = rec.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        ptype = payload.get("type")
+        ts = str(rec.get("timestamp") or session_meta.get("createdAt") or now_iso())
+
+        if ptype == "user":
+            if cur is not None:
+                turns.append(cur)
+            content = str(payload.get("content") or "")
+            cur = {
+                "idx": len(turns) + 1,
+                "start_ts": ts,
+                "end_ts": ts,
+                "input": content,
+                "outputs": [],
+                "model": default_model,
+                "credits": 0.0,
+                "elapsed_ms": 0,
+                "status": "success",
+            }
+        elif ptype == "assistant" and cur is not None:
+            text = str(payload.get("content") or "")
+            if text:
+                cur["outputs"].append(text)
+            cur["end_ts"] = ts
+        elif ptype == "usage_summary" and cur is not None:
+            cur["end_ts"] = ts
+            cur["elapsed_ms"] = int(payload.get("elapsedTime") or cur["elapsed_ms"] or 0)
+            cur["status"] = str(payload.get("status") or cur["status"])
+            for s in payload.get("promptTurnSummaries") or []:
+                if isinstance(s, dict) and s.get("unit") == "credit":
+                    try:
+                        cur["credits"] += float(s.get("usage") or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+
+    if cur is not None:
+        turns.append(cur)
+
+    events: list[dict] = []
+    for t in turns:
+        if not t["outputs"] and not t["input"]:
+            continue
+        key = f"{sess_id}:{t['idx']}"
+        trace_id = det_uuid(f"kiro:trace:{key}")
+        model = t["model"] or default_model
+        family = "claude" if "claude" in model.lower() else ("gpt" if "gpt" in model.lower() else "other")
+        agent_tag = f"kiro-cli:{family}"
+        out_text = "\n".join(t["outputs"])
+        tags = [
+            "cli-sync",
+            "harness:kiro-cli",
+            f"agent:{agent_tag}",
+            f"project:{project}",
+            "provider:kiro-cli",
+            "bridge:kiro-cli",
+        ]
+        events.append({
+            "id": det_uuid(f"ev:kiro:trace:{key}"),
+            "type": "trace-create",
+            "timestamp": t["start_ts"],
+            "body": {
+                "id": trace_id,
+                "timestamp": t["start_ts"],
+                "name": f"{agent_tag}:{project}",
+                "sessionId": session_id,
+                "tags": tags,
+                "input": format_payload(t["input"], capture),
+                "output": format_payload(out_text, capture),
+                "metadata": {
+                    "source": "cli-sync",
+                    "harness": "kiro-cli",
+                    "agent": agent_tag,
+                    "model": f"kiro-cli/{model}",
+                    "provider": "kiro-cli",
+                    "project": project,
+                    "cwd": cwd,
+                    "turns": max(1, len(t["outputs"])),
+                    "credits": round(t["credits"], 6),
+                    "elapsed_ms": t["elapsed_ms"],
+                    "status": t["status"],
+                },
+            },
+        })
+        events.append({
+            "id": det_uuid(f"ev:kiro:gen:{key}"),
+            "type": "generation-create",
+            "timestamp": t["end_ts"],
+            "body": {
+                "id": det_uuid(f"kiro:gen:{key}"),
+                "traceId": trace_id,
+                "name": f"{agent_tag}:turn-{t['idx']}",
+                "model": f"kiro-cli/{model}",
+                "startTime": t["start_ts"],
+                "endTime": t["end_ts"],
+                "input": format_payload(t["input"], capture),
+                "output": format_payload(out_text, capture) if out_text else None,
+                "metadata": {
+                    "credits": round(t["credits"], 6),
+                    "elapsed_ms": t["elapsed_ms"],
+                    "status": t["status"],
+                },
+            },
+        })
+        events.extend(
+            _build_trace_scores(
+                "kiro",
+                key,
+                trace_id,
+                t["end_ts"],
+                turns=max(1, len(t["outputs"])),
+                tool_total=0,
+                total_in=0,
+                total_cache_r=0,
                 total_cache_w=0,
             )
         )
@@ -1643,6 +1796,12 @@ def discover_files(agent: str, since_hours: float) -> list[tuple[str, pathlib.Pa
                 mtime = max(p.stat().st_mtime, wal_mtime)
                 if mtime >= cutoff:
                     found.append(("agy", p))
+    if agent in ("all", "kiro"):
+        kiro_root = pathlib.Path.home() / ".kiro" / "sessions"
+        if kiro_root.is_dir():
+            for p in kiro_root.glob("*/sess_*/messages.jsonl"):
+                if p.stat().st_mtime >= cutoff:
+                    found.append(("kiro", p))
     found.sort(key=lambda item: item[1].stat().st_mtime)
     return found
 
@@ -1684,8 +1843,8 @@ def run_hook_background(agent: str) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Sync Claude Code, Codex CLI & agy sessions into Langfuse")
-    parser.add_argument("--agent", choices=("all", "claude", "codex", "agy"), default="all")
+    parser = argparse.ArgumentParser(description="Sync Claude Code, Codex CLI, agy & kiro-cli sessions into Langfuse")
+    parser.add_argument("--agent", choices=("all", "claude", "codex", "agy", "kiro"), default="all")
     parser.add_argument("--file", help="Sync a single session file (.jsonl, or agy .db)")
     parser.add_argument("--since-hours", type=float, default=24.0, help="Look back N hours (0 = all)")
     parser.add_argument("--force", action="store_true", help="Ignore incremental sync state")
@@ -1725,6 +1884,8 @@ def main() -> int:
             agent = args.agent
         elif target.suffix == ".db":
             agent = "agy"
+        elif ".kiro" in str(target):
+            agent = "kiro"
         else:
             agent = "codex" if ".codex" in str(target) else "claude"
         items = [(agent, target)] if target.is_file() else []
@@ -1740,7 +1901,12 @@ def main() -> int:
     for agent, path in items:
         if not args.force and not needs_sync(path, state):
             continue
-        parsers = {"claude": parse_claude_session, "codex": parse_codex_session, "agy": parse_agy_session}
+        parsers = {
+            "claude": parse_claude_session,
+            "codex": parse_codex_session,
+            "agy": parse_agy_session,
+            "kiro": parse_kiro_session,
+        }
         try:
             events = parsers[agent](path, capture=cfg["capture"])
         except AgySessionUnreadable as exc:

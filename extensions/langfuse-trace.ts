@@ -447,7 +447,7 @@ export default function (pi: ExtensionAPI) {
 
 	const buildTags = (project: string, skillName: string): string[] => {
 		const work = resolveWork();
-		const tags = ["pi", `project:${project}`, `skill:${skillName}`, `phase:${work.phase}`];
+		const tags = ["pi", "harness:pi", `project:${project}`, `skill:${skillName}`, `phase:${work.phase}`];
 		if (work.workId) tags.push(`work:${work.workId}`);
 		if (work.workSource) tags.push(`source:${work.workSource}`);
 		return tags;
