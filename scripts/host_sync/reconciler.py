@@ -104,7 +104,7 @@ def reconcile_models(
             return "unchanged"
 
         updated = json.loads(json.dumps(existing))
-        auto_key_expr = detect_key_expr("auto")
+        auto_key_expr = detect_key_expr("auto", pi_agent_dir)
         managed_key_exprs = {auto_key_expr, *LEGACY_KEY_EXPRS}
         removed_any = False
         for name, cfg in catalog_providers.items():
@@ -133,7 +133,7 @@ def reconcile_models(
         return "changed"
 
     # Legacy/explicit static models.json mode
-    key_expr = detect_key_expr(key_mode)
+    key_expr = detect_key_expr(key_mode, pi_agent_dir)
     if models_path.is_file():
         try:
             existing = json.loads(models_path.read_text(encoding="utf-8"))

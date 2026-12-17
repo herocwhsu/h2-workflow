@@ -7,7 +7,8 @@ import subprocess
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-ALLOWED = {"scripts/credentials/credstore.py", "scripts/host_sync/catalog.py", "extensions/kiro-provider.ts", "scripts/sync-host.py"}
+ALLOWED = {"scripts/credentials/credstore.py", "scripts/host_sync/catalog.py", "extensions/kiro-provider.ts", "scripts/sync-host.py",
+           "scripts/kiro-gateway/kiro-gateway.sh"}  # the last one only recognises legacy alias text to rewrite it
 BACKEND_CALL = re.compile(r"secret-tool\s+(lookup|store|clear|search)|(find|add|delete)-generic-password|\"secret-tool\"|\"security\"")
 OLD_NAMESPACE = re.compile(r"agent-skills-setup:")
 

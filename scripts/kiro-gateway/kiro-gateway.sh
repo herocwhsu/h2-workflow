@@ -105,6 +105,11 @@ store_proxy_key() {
   if [[ "$do_store" == "1" ]]; then
     printf '%s' "$proxy_key" | "$AGENT_CRED" put kiro-gateway proxy-key
   fi
+  # The alias reads the key through this stable path, so make sure it exists even before sync-host has run.
+  if [[ ! -e "$PI_AGENT_DIR/bin/agent-cred" ]]; then
+    mkdir -p "$PI_AGENT_DIR/bin"
+    ln -sfn "$AGENT_CRED" "$PI_AGENT_DIR/bin/agent-cred"
+  fi
   echo '$("${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/bin/agent-cred" get kiro-gateway proxy-key 2>/dev/null)'
 }
 
@@ -133,6 +138,17 @@ _write_block() {
   mv "$tmp" "$rc"
 }
 
+KEY_READ_CMD='$("${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/bin/agent-cred" get kiro-gateway proxy-key 2>/dev/null)'
+
+# Alias lines written before the neutral namespace read the key from the legacy keychain name; moving them
+# to the resolver keeps a rotated key in sync across every alias.
+_upgrade_key_reader() {
+  local l="$1"
+  l="${l//\$(security find-generic-password -s \"agent-skills-setup:kiro-gateway\" -a \"proxy-key\" -w 2>\/dev\/null)/$KEY_READ_CMD}"
+  l="${l//\$(secret-tool lookup service \"agent-skills-setup:kiro-gateway\" username \"proxy-key\" 2>\/dev\/null)/$KEY_READ_CMD}"
+  printf '%s' "$l"
+}
+
 # Insert or update one alias line (keyed by alias name) within the block.
 write_managed_line() {
   local rc="$1" key="$2" line="$3"
@@ -143,7 +159,7 @@ write_managed_line() {
   while IFS= read -r l; do
     [[ -z "$l" ]] && continue
     if [[ "$l" == *"alias $key="* ]]; then newbody+="$line"$'\n'; found=1
-    else newbody+="$l"$'\n'; fi
+    else newbody+="$(_upgrade_key_reader "$l")"$'\n'; fi
   done <<< "$body"
   [[ "$found" -eq 0 ]] && newbody+="$line"$'\n'
   _write_block "$rc" "${newbody%$'\n'}"
@@ -572,7 +588,7 @@ cmd_uninstall() {
   done < <(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^kiro-gateway:' || true)
   rm -f "$HOME/.env.kiro-gateway" "$STATE_FILE" "$HOME/.kiro-gateway-proxy-key.sh"
   echo "Removed container, images, env file and state."
-  echo "Kept (remove manually if unwanted): the credential kiro-gateway/proxy-key (`agent-cred delete kiro-gateway proxy-key`),"
+  echo "Kept (remove manually if unwanted): the credential kiro-gateway/proxy-key (remove it with: agent-cred delete kiro-gateway proxy-key),"
   echo "  shell aliases (claude-kiro/codex-kiro/hermes-kiro), ~/kiro-gateway-logs, ~/.hermes/.env key."
 }
 

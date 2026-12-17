@@ -4,7 +4,7 @@
   agent-cred put <slug> <account>       read the secret from stdin
   agent-cred delete <slug> <account>    remove it from every namespace and backend
   agent-cred list                       service names and accounts, never secrets
-  agent-cred migrate [--apply] [--include-keychain]
+  agent-cred migrate [--apply] [--include-keychain] [--item SLUG:ACCOUNT]
                                         copy legacy-namespace items to the primary namespace
 """
 
@@ -28,6 +28,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     m = sub.add_parser("migrate")
     m.add_argument("--apply", action="store_true")
     m.add_argument("--include-keychain", action="store_true")
+    m.add_argument("--item", action="append", default=[], metavar="SLUG:ACCOUNT",
+                   help="also migrate this item (for libsecret, which cannot be listed); repeatable")
     a = p.parse_args(argv)
 
     try:
@@ -50,7 +52,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             for svc, account in credstore.entries():
                 print(f"{svc}  [{account or '<no account>'}]")
             return 0
-        report = credstore.migrate(a.apply, a.include_keychain)
+        extra = tuple(tuple(i.split(':', 1)) for i in a.item if ':' in i)
+        report = credstore.migrate(a.apply, a.include_keychain, extra)
         for key in ("copied", "pending", "skipped", "errors"):
             for item in report[key]:
                 print(f"{key}: {item}")

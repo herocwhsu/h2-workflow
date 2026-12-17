@@ -392,7 +392,7 @@ class TestSyncHost(unittest.TestCase):
             self.assertIn("kiro-claude", json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))["providers"])
 
             # Default auto-mode kiro-claude IS cleanly pruned while keeping custom-local
-            models["providers"]["kiro-claude"]["apiKey"] = self.mod.detect_key_expr("auto")
+            models["providers"]["kiro-claude"]["apiKey"] = self.mod.detect_key_expr("auto", pi_dir.resolve())
             (pi_dir / "models.json").write_text(json.dumps(models), encoding="utf-8")
             res_prune = self.mod.sync_host(
                 repo_dir=REPO_DIR,
@@ -410,7 +410,7 @@ class TestSyncHost(unittest.TestCase):
             # Custom user kiro-claude baseUrl is NOT pruned
             models_after["providers"]["kiro-claude"] = {
                 "baseUrl": "http://my-custom-host:9999",
-                "apiKey": self.mod.detect_key_expr("auto"),
+                "apiKey": self.mod.detect_key_expr("auto", pi_dir.resolve()),
                 "models": [],
             }
             (pi_dir / "models.json").write_text(json.dumps(models_after), encoding="utf-8")
@@ -1395,6 +1395,40 @@ class TestSyncHost(unittest.TestCase):
             self.assertTrue(any("pi-compaction" in w for w in res["warnings"]))
 
 
+class TestKeyExpression(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.agent = pathlib.Path(self.tmp.name) / "my agent"
+        self.agent.mkdir()
+        empty = pathlib.Path(self.tmp.name) / "empty-path"
+        empty.mkdir()
+        patcher = unittest.mock.patch.dict(os.environ, {"PATH": str(empty), "PI_CODING_AGENT_DIR": str(self.agent)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_expression_quotes_an_agent_dir_with_spaces_and_runs(self):
+        expr = self.mod.detect_key_expr("keychain")
+        self.assertTrue(expr.startswith("!"))
+        bin_dir = self.agent / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "agent-cred"
+        stub.write_text('#!/bin/sh\nprintf "%s" "$*"\n')
+        stub.chmod(0o755)
+        out = subprocess.check_output(["/bin/sh", "-c", expr[1:]], text=True)
+        self.assertEqual(out, "get kiro-gateway proxy-key")
+
+    def test_auto_uses_the_resolver_on_a_host_with_no_keychain_tool_once_a_key_is_in_credentials_json(self):
+        self.assertEqual(self.mod.detect_key_expr("auto"), "$KIRO_PROXY_KEY")
+        (self.agent / "credentials.json").write_text("{}")
+        self.assertIn("agent-cred", self.mod.detect_key_expr("auto"))
+
+    def test_the_target_agent_dir_wins_over_the_callers_environment(self):
+        other = pathlib.Path(self.tmp.name) / "other"
+        self.assertIn(str(other), self.mod.detect_key_expr("keychain", agent_dir=other))
+
+
 class TestLegacyRuntime(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()
@@ -1682,6 +1716,15 @@ class TestLegacyRuntime(unittest.TestCase):
         (self.legacy / "kiro-gateway.state").write_text("current=abc\n")
         self._sync()
         self.assertEqual((self.pi / "kiro-gateway.state").read_text(), "current=abc\n")
+
+    def test_legacy_credentials_are_not_merged_back_after_the_first_migration(self):
+        self.legacy.mkdir()
+        (self.legacy / "credentials.json").write_text(json.dumps({"agent-skills-setup:a:u": "1"}))
+        self._sync()
+        (self.pi / "credentials.json").write_text(json.dumps({}))
+        res = self._sync()
+        self.assertEqual(json.loads((self.pi / "credentials.json").read_text()), {})
+        self.assertIn("legacy-runtime", res["unchanged"])
 
 
 if __name__ == "__main__":

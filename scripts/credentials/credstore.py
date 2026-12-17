@@ -19,6 +19,8 @@ from typing import Optional
 NAMESPACE = "common.agents"
 LEGACY_NAMESPACES = ("agent-skills-setup",)
 _TIMEOUT_S = 15
+_MAX_INLINE_SECRET = 3000
+_SAFE_NAME = re.compile(r'[^\x00-\x1f"\\\x7f]+')
 
 
 class CredError(Exception):
@@ -56,16 +58,34 @@ class Keychain:
         return r.stdout.rstrip("\n")
 
     def write(self, svc: str, account: str, secret: str) -> None:
-        quoted = secret.replace("\\", "\\\\").replace('"', '\\"')
-        line = f'add-generic-password -U -s "{svc}" -a "{account}" -w "{quoted}"\n'
-        if _run(["security", "-i"], stdin=line).returncode != 0:
+        for what, value in (("service", svc), ("account", account)):
+            if not _SAFE_NAME.fullmatch(value):
+                raise CredError(f"unsupported character in keychain {what} name")
+        if "\0" in secret or not secret.isascii():
+            raise CredError("keychain secrets must be ASCII without NUL bytes")
+        if len(secret) <= _MAX_INLINE_SECRET and all(0x20 <= ord(c) < 0x7F for c in secret):
+            # Command read from stdin keeps the secret off the process list.
+            quoted = secret.replace("\\", "\\\\").replace('"', '\\"')
+            line = f'add-generic-password -U -s "{svc}" -a "{account}" -w "{quoted}"\n'
+            r = _run(["security", "-i"], stdin=line)
+        else:
+            # Newlines and very long secrets would be split into commands by `security -i`.
+            r = _run(["security", "add-generic-password", "-U", "-s", svc, "-a", account, "-w", secret])
+        if r.returncode != 0:
             raise CredError(f"security could not store {svc}")
 
     def delete(self, svc: str, account: str) -> bool:
-        return _run(["security", "delete-generic-password", "-s", svc, "-a", account]).returncode == 0
+        rc = _run(["security", "delete-generic-password", "-s", svc, "-a", account]).returncode
+        if rc == 0:
+            return True
+        if rc == 44:
+            return False
+        raise CredError(f"security exited {rc} deleting {svc}")
 
     def entries(self) -> list[tuple[str, str]]:
         r = _run(["security", "dump-keychain"])
+        if r.returncode != 0:
+            raise CredError(f"security dump-keychain exited {r.returncode}")
         out = []
         for block in r.stdout.split("keychain:"):
             svce = re.search(r'"svce"<blob>="([^"]+)"', block)
@@ -96,7 +116,12 @@ class SecretTool:
             raise CredError(f"secret-tool could not store {svc}")
 
     def delete(self, svc: str, account: str) -> bool:
-        return _run(["secret-tool", "clear", "service", svc, "username", account]).returncode == 0
+        r = _run(["secret-tool", "clear", "service", svc, "username", account])
+        if r.returncode == 0:
+            return True
+        if r.returncode == 1 and not r.stderr.strip():
+            return False
+        raise CredError(f"secret-tool exited {r.returncode} deleting {svc}")
 
     def entries(self) -> list[tuple[str, str]]:
         return []
@@ -167,15 +192,35 @@ def backends() -> list:
     """Backends to try, in order. AGENT_CRED_BACKENDS (comma list) overrides detection."""
     forced = os.environ.get("AGENT_CRED_BACKENDS")
     names = [n.strip() for n in forced.split(",") if n.strip()] if forced else list(_ALL)
-    return [_ALL[n]() for n in names if n in _ALL and _ALL[n].available()]
+    found = [_ALL[n]() for n in names if n in _ALL and _ALL[n].available()]
+    if forced and not found:
+        raise CredError(f"AGENT_CRED_BACKENDS={forced!r} selects no available backend")
+    return found
+
+
+def _namespaces() -> tuple[str, ...]:
+    return (NAMESPACE, *LEGACY_NAMESPACES)
 
 
 def get(slug: str, account: str) -> Optional[str]:
-    for ns in (NAMESPACE, *LEGACY_NAMESPACES):
+    """Primary namespace in every backend, then legacy. A failing backend is skipped, not mistaken for
+    "not found": if nothing is found and a backend failed, the failure is raised."""
+    errors: list[CredError] = []
+    failed: set[str] = set()
+    for ns in _namespaces():
         for backend in backends():
-            val = backend.read(service(slug, ns), account)
+            if backend.name in failed:
+                continue
+            try:
+                val = backend.read(service(slug, ns), account)
+            except CredError as exc:
+                errors.append(exc)
+                failed.add(backend.name)
+                continue
             if val:
                 return val
+    if errors:
+        raise errors[0]
     return None
 
 
@@ -187,51 +232,28 @@ def put(slug: str, account: str, secret: str) -> str:
 
 
 def delete(slug: str, account: str) -> bool:
-    """Remove the item from every namespace and backend, so a legacy copy cannot resurface."""
+    """Remove the item from every namespace and backend, so a legacy copy cannot resurface.
+    Every backend is attempted; a failure is raised afterwards rather than reported as success."""
     removed = False
-    for ns in (NAMESPACE, *LEGACY_NAMESPACES):
+    errors: list[CredError] = []
+    for ns in _namespaces():
         for backend in backends():
-            removed = backend.delete(service(slug, ns), account) or removed
+            try:
+                removed = backend.delete(service(slug, ns), account) or removed
+            except CredError as exc:
+                errors.append(exc)
+    if errors:
+        raise errors[0]
     return removed
 
 
 def entries() -> list[tuple[str, str]]:
     """(service, account) pairs for every namespace. Secrets are never read."""
-    prefixes = tuple(f"{ns}:" for ns in (NAMESPACE, *LEGACY_NAMESPACES))
+    prefixes = tuple(f"{ns}:" for ns in _namespaces())
     out = []
     for backend in backends():
         out += [(s, a) for s, a in backend.entries() if s.startswith(prefixes)]
     return sorted(set(out))
-
-
-def migrate(apply: bool, include_keychain: bool) -> dict:
-    """Copy legacy items to the primary namespace. Never overwrites a primary item or deletes a legacy one."""
-    report = {"copied": [], "pending": [], "skipped": [], "errors": []}
-    for backend in backends():
-        if backend.name == "keychain" and not include_keychain:
-            report["pending"] += [f"{s} [{a}]" for s, a in backend.entries() if _legacy_slug(s)]
-            continue
-        for svc, account in backend.entries():
-            slug = _legacy_slug(svc)
-            if slug is None:
-                continue
-            label = f"{svc} [{account}]"
-            try:
-                if backend.read(service(slug), account):
-                    report["skipped"].append(label)
-                    continue
-                if not apply:
-                    report["pending"].append(label)
-                    continue
-                secret = backend.read(svc, account)
-                if not secret:
-                    report["errors"].append(f"{label}: empty")
-                    continue
-                backend.write(service(slug), account, secret)
-                report["copied"].append(label)
-            except CredError as exc:
-                report["errors"].append(f"{label}: {exc}")
-    return report
 
 
 def _legacy_slug(svc: str) -> Optional[str]:
@@ -239,3 +261,64 @@ def _legacy_slug(svc: str) -> Optional[str]:
         if svc.startswith(f"{ns}:"):
             return svc[len(ns) + 1:]
     return None
+
+
+def _primary_exists(slug: str, account: str) -> bool:
+    for backend in backends():
+        if backend.read(service(slug), account):
+            return True
+    return False
+
+
+def _first_legacy(slug: str, account: str, include_keychain: bool):
+    """The legacy value get() would return, with the backend that holds it."""
+    for ns in LEGACY_NAMESPACES:
+        for backend in backends():
+            if backend.name == "keychain" and not include_keychain:
+                continue
+            val = backend.read(service(slug, ns), account)
+            if val:
+                return backend, val
+    return None
+
+
+def migrate(apply: bool, include_keychain: bool, extra: tuple = ()) -> dict:
+    """Copy legacy items to the primary namespace, one copy per item, into the backend that holds the
+    value get() would return. Never overwrites a primary item or deletes a legacy one. `extra` names
+    (slug, account) pairs for backends that cannot be enumerated (libsecret)."""
+    report = {"copied": [], "pending": [], "skipped": [], "errors": []}
+    pairs = set(extra)
+    keychain_pairs = set()
+    try:
+        for backend in backends():
+            for svc, account in backend.entries():
+                slug = _legacy_slug(svc)
+                if slug is not None:
+                    pairs.add((slug, account))
+                    if backend.name == "keychain":
+                        keychain_pairs.add((slug, account))
+    except CredError as exc:
+        report["errors"].append(str(exc))
+        return report
+
+    for slug, account in sorted(pairs):
+        label = f"{service(slug, LEGACY_NAMESPACES[0])} [{account}]"
+        try:
+            if _primary_exists(slug, account):
+                report["skipped"].append(label)
+                continue
+            if (slug, account) in keychain_pairs and not include_keychain:
+                report["pending"].append(label)
+                continue
+            found = _first_legacy(slug, account, include_keychain)
+            if found is None:
+                continue
+            if not apply:
+                report["pending"].append(label)
+                continue
+            backend, secret = found
+            backend.write(service(slug), account, secret)
+            report["copied"].append(label)
+        except CredError as exc:
+            report["errors"].append(f"{label}: {exc}")
+    return report

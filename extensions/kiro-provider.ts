@@ -40,6 +40,10 @@ function commandExists(cmd: string): boolean {
 	}
 }
 
+function kiroAgentDir(): string {
+	return process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+}
+
 export function detectKiroKeyExpr(mode = process.env.PI_KIRO_KEY_MODE || "auto"): string {
 	let resolved = mode.trim().toLowerCase();
 	if (!resolved || resolved === "auto") {
@@ -47,6 +51,8 @@ export function detectKiroKeyExpr(mode = process.env.PI_KIRO_KEY_MODE || "auto")
 			resolved = "keychain";
 		} else if (commandExists("secret-tool")) {
 			resolved = "secret-tool";
+		} else if (fs.existsSync(path.join(kiroAgentDir(), "credentials.json"))) {
+			resolved = "keychain";
 		} else {
 			resolved = "env";
 		}
@@ -54,8 +60,8 @@ export function detectKiroKeyExpr(mode = process.env.PI_KIRO_KEY_MODE || "auto")
 	switch (resolved) {
 		case "keychain":
 		case "secret-tool": {
-			const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
-			return `!${agentDir}/bin/agent-cred get kiro-gateway proxy-key`;
+			const cmd = `${kiroAgentDir()}/bin/agent-cred`.replace(/'/g, `'\\''`);
+			return `!'${cmd}' get kiro-gateway proxy-key`;
 		}
 		case "env":
 		default:

@@ -7,6 +7,7 @@ import os
 import pathlib
 import platform
 import re
+import shlex
 import shutil
 from typing import Any, Optional
 
@@ -89,23 +90,31 @@ LEGACY_KEY_EXPRS = (
 )
 
 
-def _agent_cred_expr() -> str:
-    agent_dir = os.environ.get("PI_CODING_AGENT_DIR") or str(pathlib.Path.home() / ".pi" / "agent")
-    return f"!{agent_dir}/bin/agent-cred get kiro-gateway proxy-key"
+def _agent_dir(agent_dir: Optional[pathlib.Path]) -> pathlib.Path:
+    if agent_dir is not None:
+        return pathlib.Path(agent_dir)
+    return pathlib.Path(os.environ.get("PI_CODING_AGENT_DIR") or pathlib.Path.home() / ".pi" / "agent")
 
 
-def detect_key_expr(mode: str = "auto") -> str:
+def _agent_cred_expr(agent_dir: pathlib.Path) -> str:
+    return "!" + shlex.quote(f"{agent_dir}/bin/agent-cred") + " get kiro-gateway proxy-key"
+
+
+def detect_key_expr(mode: str = "auto", agent_dir: Optional[pathlib.Path] = None) -> str:
+    base = _agent_dir(agent_dir)
     resolved_mode = mode
     if resolved_mode == "auto":
         if platform.system() == "Darwin" and shutil.which("security"):
             resolved_mode = "keychain"
         elif shutil.which("secret-tool"):
             resolved_mode = "secret-tool"
+        elif (base / "credentials.json").is_file():
+            resolved_mode = "keychain"
         else:
             resolved_mode = "env"
 
     if resolved_mode in ("keychain", "secret-tool"):
-        return _agent_cred_expr()
+        return _agent_cred_expr(base)
     if resolved_mode == "env":
         return "$KIRO_PROXY_KEY"
     raise ValueError(f"Invalid key_mode: {mode} (expected auto|keychain|secret-tool|env)")

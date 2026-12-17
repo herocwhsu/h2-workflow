@@ -213,6 +213,42 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         self.assertIn("export A=1", text)
         self.assertIn("export B=2", text)
 
+    def stub_agent_cred(self):
+        log = self.root / "agent-cred.calls"
+        stub = self.root / "agent-cred"
+        stub.write_text(f"#!/bin/sh\necho \"$*\" >> {log}\ncat >/dev/null 2>&1\nexit 0\n")
+        stub.chmod(0o755)
+        return stub, log
+
+    def test_uninstall_prints_the_delete_hint_instead_of_running_it(self):
+        stub, log = self.stub_agent_cred()
+        r = self.run_bash("cmd_uninstall", {"AGENT_CRED": str(stub)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("agent-cred delete kiro-gateway proxy-key", r.stdout)
+        self.assertFalse(log.exists(), "uninstall must never call agent-cred")
+
+    def test_other_aliases_in_a_legacy_block_are_moved_to_the_resolver_when_the_block_is_rewritten(self):
+        rc = self.home / ".zshrc"
+        rc.write_text(
+            "# >>> agent-skills-setup kiro-gateway >>>\n"
+            "alias codex-kiro='KIRO_PROXY_KEY=$(security find-generic-password -s \"agent-skills-setup:kiro-gateway\" -a \"proxy-key\" -w 2>/dev/null) codex'\n"
+            "# <<< agent-skills-setup kiro-gateway <<<\n"
+        )
+        env = {**self.agent_cred_env(), "SHELL": "/bin/zsh", "KIRO_PROXY_KEY": "k"}
+        r = self.run_bash("cmd_setup_alias >/dev/null 2>&1", env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = rc.read_text()
+        self.assertIn("alias codex-kiro=", text)
+        self.assertNotIn("find-generic-password", text)
+        self.assertIn("get kiro-gateway proxy-key", text.split("alias codex-kiro=")[1])
+
+    def test_store_proxy_key_links_agent_cred_into_the_agent_bin_dir(self):
+        env = {**self.agent_cred_env(), "KIRO_PROXY_KEY": "k"}
+        r = self.run_bash("store_proxy_key >/dev/null 2>&1", env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        link = self.home / ".pi" / "agent" / "bin" / "agent-cred"
+        self.assertTrue(link.is_symlink() and link.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

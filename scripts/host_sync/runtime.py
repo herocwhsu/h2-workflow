@@ -13,6 +13,7 @@ import tempfile
 import uuid
 
 LEGACY_RUNTIME_DIRNAME = ".agent-skills-setup"
+LEGACY_MIGRATED_MARKER = ".legacy-runtime-migrated"
 LEGACY_RUNTIME_FILES = ("config.sh", "outside-agents.conf", "credentials.json", "kiro-gateway.state")
 REQUIREMENTS_FILENAME = "requirements-runtime.txt"
 VENV_STAMP = ".requirements.sha256"
@@ -68,6 +69,15 @@ def _merge_credentials(src: pathlib.Path, dst: pathlib.Path, warnings: list[str]
         return False
 
 
+def _mark_migrated(marker: pathlib.Path) -> None:
+    """Migration is one-way and done once, so a later `agent-cred delete` is not undone by a re-merge."""
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("migrated\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def reconcile_legacy_runtime(
     home_dir: pathlib.Path,
     pi_agent_dir: pathlib.Path,
@@ -76,7 +86,8 @@ def reconcile_legacy_runtime(
 ) -> str:
     """Copy runtime files from the retired ~/.agent-skills-setup when missing. Never overwrites or deletes."""
     legacy = home_dir / LEGACY_RUNTIME_DIRNAME
-    if not legacy.is_dir():
+    marker = pi_agent_dir / LEGACY_MIGRATED_MARKER
+    if not legacy.is_dir() or marker.exists():
         return "unchanged"
 
     def exists(p: pathlib.Path) -> bool:
@@ -89,12 +100,15 @@ def reconcile_legacy_runtime(
         and bool(_missing_credentials(legacy / "credentials.json", pi_agent_dir / "credentials.json"))
     )
     if not pending and not merge_creds:
+        if apply:
+            _mark_migrated(marker)
         return "unchanged"
     if not apply:
         return "changed"
 
     pi_agent_dir.mkdir(parents=True, exist_ok=True)
     done = 0
+    warned = len(warnings)
     for name in pending:
         try:
             _copy_private(legacy / name, pi_agent_dir / name)
@@ -103,6 +117,8 @@ def reconcile_legacy_runtime(
             warnings.append(f"legacy-runtime: could not copy {name}: {exc}")
     if merge_creds and _merge_credentials(legacy / "credentials.json", pi_agent_dir / "credentials.json", warnings):
         done += 1
+    if len(warnings) == warned:
+        _mark_migrated(marker)
     return "changed" if done else "unchanged"
 
 

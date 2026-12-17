@@ -41,6 +41,7 @@ def run(args):
         if key not in db: sys.exit(44)
         del db[key]; save(); return
     if cmd == "dump-keychain":
+        if os.environ.get("FAKE_DUMP_FAIL"): sys.exit(36)
         for key in db:
             s, a = key.split("|")
             print('keychain: "/x"\nattributes:\n    "acct"<blob>="%s"\n    "svce"<blob>="%s"' % (a, s))
@@ -58,6 +59,8 @@ import json, os, sys
 store_path = os.environ["FAKE_STORE_SECRET_TOOL"]
 db = json.load(open(store_path)) if os.path.exists(store_path) else {}
 a = sys.argv[1:]
+if os.environ.get("FAKE_ST_BROKEN"):
+    sys.stderr.write("secret-tool: Cannot autolaunch D-Bus without X11\n"); sys.exit(1)
 def attrs(args):
     return dict(zip(args[0::2], args[1::2]))
 if a[0] == "lookup":
@@ -164,6 +167,76 @@ class TestWrites(Base):
         self.assertEqual(self.keychain(), {})
 
 
+class TestKeychainWriteSafety(Base):
+    def setUp(self):
+        super().setUp()
+        self.use("keychain")
+
+    def test_a_newline_in_the_secret_is_stored_verbatim_and_never_runs_as_a_second_command(self):
+        credstore.put("svc", "acct", "line1\ndelete-generic-password -s common.agents:victim -a x")
+        self.seed_keychain("common.agents:victim", "x", "keep")
+        credstore.put("svc2", "acct", "a\nb")
+        db = self.keychain()
+        self.assertEqual(db["common.agents:svc|acct"], "line1\ndelete-generic-password -s common.agents:victim -a x")
+        self.assertEqual(db["common.agents:victim|x"], "keep")
+
+    def test_long_secrets_are_stored_whole_instead_of_split_by_security_i(self):
+        secret = "A" * 5000
+        credstore.put("svc", "acct", secret)
+        self.assertEqual(self.keychain()["common.agents:svc|acct"], secret)
+
+    def test_names_that_could_inject_flags_and_secrets_the_keychain_cannot_hold_are_refused(self):
+        for svc, account, secret in (
+            ("svc", 'acct" -A -l "pwned', "s"),
+            ("svc\nlist-keychains", "acct", "s"),
+            ("svc", "acct", "nul\x00byte"),
+            ("svc", "acct", "p\u00e4ss"),
+        ):
+            with self.subTest(svc=svc, account=account), self.assertRaises(credstore.CredError):
+                credstore.put(svc, account, secret)
+        self.assertEqual(self.keychain(), {})
+
+    def test_a_plain_secret_never_reaches_argv(self):
+        credstore.put("svc", "acct", "plain-secret-1")
+        self.assertNotIn("plain-secret-1", self.log.read_text())
+
+
+class TestErrorsAreNotNotFound(Base):
+    def test_delete_on_a_locked_keychain_raises_and_still_clears_the_other_backend(self):
+        self.use("keychain,file")
+        self.seed_keychain("common.agents:g", "me", "kc")
+        (self.agent / "credentials.json").write_text(json.dumps({"common.agents:g:me": "f"}))
+        os.environ["FAKE_LOCKED"] = "1"
+        with self.assertRaises(credstore.CredError):
+            credstore.delete("g", "me")
+        self.assertEqual(json.loads((self.agent / "credentials.json").read_text()), {})
+        self.assertEqual(self.keychain(), {"common.agents:g|me": "kc"})
+
+    def test_a_broken_secret_tool_does_not_hide_a_value_in_the_next_backend(self):
+        self.use("secret-tool,file")
+        os.environ["FAKE_ST_BROKEN"] = "1"
+        (self.agent / "credentials.json").write_text(json.dumps({"common.agents:g:me": "from-file"}))
+        self.assertEqual(credstore.get("g", "me"), "from-file")
+
+    def test_when_nothing_is_found_and_a_backend_failed_get_raises_instead_of_reporting_not_found(self):
+        self.use("secret-tool,file")
+        os.environ["FAKE_ST_BROKEN"] = "1"
+        with self.assertRaises(credstore.CredError):
+            credstore.get("g", "me")
+
+    def test_a_failing_dump_keychain_is_an_error_not_an_empty_list(self):
+        self.use("keychain")
+        os.environ["FAKE_DUMP_FAIL"] = "1"
+        with self.assertRaises(credstore.CredError):
+            credstore.entries()
+
+    def test_a_backend_override_that_selects_nothing_is_a_clear_error(self):
+        self.use("bogus")
+        for call in (lambda: credstore.put("a", "b", "c"), lambda: credstore.get("a", "b")):
+            with self.assertRaises(credstore.CredError):
+                call()
+
+
 class TestMigrate(Base):
     def test_check_reports_pending_and_changes_nothing_then_apply_copies_without_deleting(self):
         self.use("file")
@@ -189,11 +262,34 @@ class TestMigrate(Base):
         r = credstore.migrate(apply=True, include_keychain=False)
         self.assertEqual(r["pending"], ["agent-skills-setup:gemini [me]"])
         self.assertEqual(list(self.keychain()), ["agent-skills-setup:gemini|me"])
-        self.assertNotIn("find-generic-password", self.log.read_text() if self.log.exists() else "")
+        self.assertNotIn("find-generic-password -s agent-skills-setup", self.log.read_text())
         r = credstore.migrate(apply=True, include_keychain=True)
         self.assertEqual(r["copied"], ["agent-skills-setup:gemini [me]"])
         self.assertEqual(self.keychain()["common.agents:gemini|me"], "k")
         self.assertIn("agent-skills-setup:gemini|me", self.keychain())
+
+
+class TestMigratePrecedence(Base):
+    def test_a_stale_legacy_file_entry_never_outranks_a_current_legacy_keychain_item(self):
+        self.use("keychain,file")
+        self.seed_keychain("agent-skills-setup:g", "me", "current")
+        (self.agent / "credentials.json").write_text(json.dumps({"agent-skills-setup:g:me": "stale"}))
+        r = credstore.migrate(apply=True, include_keychain=False)
+        self.assertEqual(r["pending"], ["agent-skills-setup:g [me]"])
+        self.assertEqual(credstore.get("g", "me"), "current")
+        credstore.migrate(apply=True, include_keychain=True)
+        self.assertEqual(credstore.get("g", "me"), "current")
+
+    def test_items_can_be_named_for_backends_that_cannot_be_enumerated(self):
+        self.use("secret-tool")
+        pathlib.Path(os.environ["FAKE_STORE_SECRET_TOOL"]).write_text(json.dumps({"agent-skills-setup:kiro-gateway|proxy-key": "st"}))
+        r = credstore.migrate(apply=False, include_keychain=False, extra=[("kiro-gateway", "proxy-key")])
+        self.assertEqual(r["pending"], ["agent-skills-setup:kiro-gateway [proxy-key]"])
+        r = credstore.migrate(apply=True, include_keychain=False, extra=[("kiro-gateway", "proxy-key")])
+        self.assertEqual(r["copied"], ["agent-skills-setup:kiro-gateway [proxy-key]"])
+        db = json.loads(pathlib.Path(os.environ["FAKE_STORE_SECRET_TOOL"]).read_text())
+        self.assertEqual(db["common.agents:kiro-gateway|proxy-key"], "st")
+        self.assertEqual(db["agent-skills-setup:kiro-gateway|proxy-key"], "st")
 
 
 class TestCli(Base):
