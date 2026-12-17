@@ -93,7 +93,7 @@ def load_pages(tree: Path) -> list[dict]:
 
 def stub_create(host: str, user: str, secret: str, space: str, parent_id: str, title: str) -> str:
     """POST a placeholder page. Return the new page id."""
-    auth = auth_header(user, secret)
+    auth = auth_header(user, secret, host)
     payload = json.dumps(
         {
             "type": "page",
@@ -131,7 +131,7 @@ def update_page(
     host: str, user: str, secret: str, page_id: str, title: str, xhtml: str, version: int
 ) -> None:
     """PUT the encoded XHTML to a page. Version is current+1 (always 2 here)."""
-    auth = auth_header(user, secret)
+    auth = auth_header(user, secret, host)
     payload = json.dumps(
         {
             "id": page_id,
@@ -226,7 +226,7 @@ def upload_attachments_for_page(
     """
     if not attachments_dir.is_dir():
         return 0
-    auth = auth_header(user, secret)
+    auth = auth_header(user, secret, host)
     count = 0
     for path in sorted(attachments_dir.iterdir()):
         if not path.is_file():

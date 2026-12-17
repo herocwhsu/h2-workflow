@@ -254,7 +254,7 @@ def main(argv: list[str]) -> int:
         )
         return 2
 
-    auth = auth_header(args.user, secret)
+    auth = auth_header(args.user, secret, args.host)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     fetched_at = datetime.date.today().isoformat()

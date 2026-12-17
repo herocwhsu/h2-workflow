@@ -39,22 +39,10 @@ import uuid
 from pathlib import Path
 
 
-PAT_PATTERN = re.compile(r"^[A-Za-z0-9_=\-]{30,}$")
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
-
-def base_url(host: str) -> str:
-    """`host` is either a bare hostname (https assumed) or a full base URL."""
-    return host if host.startswith(("http://", "https://")) else f"https://{host}"
-
-
-def auth_header(user: str, secret: str) -> str:
-    if PAT_PATTERN.match(secret) and ":" not in secret:
-        return f"Bearer {secret}"
-    import base64
-
-    token = base64.b64encode(f"{user}:{secret}".encode()).decode()
-    return f"Basic {token}"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from push import auth_header, base_url  # noqa: E402
 
 
 def build_multipart(filename: str, content: bytes, content_type: str) -> tuple[bytes, str]:
@@ -126,7 +114,7 @@ def main(argv: list[str]) -> int:
         )
         return 2
 
-    auth = auth_header(args.user, secret)
+    auth = auth_header(args.user, secret, args.host)
     failed = 0
     uploaded = 0
 

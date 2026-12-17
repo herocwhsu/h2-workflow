@@ -26,6 +26,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -33,14 +34,29 @@ from pathlib import Path
 PAT_PATTERN = re.compile(r"^[A-Za-z0-9_=\-]{30,}$")
 
 
+def is_cloud_host(host: str) -> bool:
+    """True for Atlassian Confluence Cloud hosts (*.atlassian.net)."""
+    if not host:
+        return False
+    url = host if host.startswith(("http://", "https://")) else f"https://{host}"
+    hostname = (urllib.parse.urlparse(url).hostname or "").lower()
+    return hostname.endswith(".atlassian.net")
+
+
 def base_url(host: str) -> str:
-    """`host` is either a bare hostname (https assumed) or a full base URL."""
-    return host if host.startswith(("http://", "https://")) else f"https://{host}"
+    """`host` is either a bare hostname (https assumed) or a full base URL.
+
+    Atlassian Cloud hosts automatically get `/wiki` appended if not already present.
+    """
+    url = (host if host.startswith(("http://", "https://")) else f"https://{host}").rstrip("/")
+    if is_cloud_host(url) and not urllib.parse.urlparse(url).path.rstrip("/").endswith("/wiki"):
+        url = f"{url}/wiki"
+    return url
 
 
-def auth_header(user: str, secret: str) -> str:
-    """Basic Auth by default, Bearer if the secret looks like a PAT."""
-    if PAT_PATTERN.match(secret) and ":" not in secret:
+def auth_header(user: str, secret: str, host: str = "") -> str:
+    """Basic Auth by default; Bearer for Server/DC PATs (Cloud API tokens always use Basic)."""
+    if not is_cloud_host(host) and PAT_PATTERN.match(secret) and ":" not in secret:
         return f"Bearer {secret}"
     import base64
 
@@ -74,7 +90,7 @@ def create(args: argparse.Namespace, secret: str) -> int:
     except OSError as e:
         print(f"ERROR: cannot read --xhtml file {args.xhtml!r}: {e}", file=sys.stderr)
         return 2
-    auth = auth_header(args.user, secret)
+    auth = auth_header(args.user, secret, args.host)
 
     payload_dict: dict = {
         "type": "page",
