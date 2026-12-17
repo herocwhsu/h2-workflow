@@ -205,7 +205,7 @@ bash scripts/langfuse-up.sh --uninstall  # delete data volumes and generated env
 
 To switch to your remote Langfuse server (e.g. `https://langfuse.example.com`) once it is ready, edit `~/.pi/agent/langfuse.env` with the remote `LANGFUSE_HOST` and keys, then run `/langfuse reload` and `/langfuse ping` inside Pi — no restart or code changes needed.
 
-To also export outside CLI sessions (Claude Code, Codex CLI, `agy`, and native `kiro-cli` via `--agent kiro`) into Langfuse idempotently with `turns_per_trace`, `tool_calls_per_trace`, `tool_success_rate`, and `cache_hit_rate` scores, run `python3 scripts/sync-cli-sessions.py` (or `--hook-bg claude|codex|agy` from a CLI Stop hook). `kiro-gateway` skips `pi,claude-cli,codex` by default (`LANGFUSE_SKIP_CLIENTS`) so proxy traces never double-count synced CLI spend.
+To also export outside CLI sessions (Claude Code, Codex CLI, `agy`, and native `kiro-cli` via `--agent kiro`) into Langfuse idempotently with `turns_per_trace`, `tool_calls_per_trace`, `tool_success_rate`, and `cache_hit_rate` scores, run `python3 scripts/sync-cli-sessions.py` (thin CLI over `scripts/cli_sync/` with a unified `AgentAdapter` per CLI; `--hook-bg claude|codex|agy` from Stop hooks, and automatically triggered in the background after `outside-agent.sh` `kiro-cli` runs). Background syncs sweep the past 7 days (`--since-hours 168`) under a per-host lock, back off exponentially on upload failures (`1h → 2h → … → 24h` cap), and recycle already-synced local sessions older than 30 days (`--prune-days 30`, overridable via `LANGFUSE_PRUNE_DAYS`). `kiro-gateway` skips `pi,claude-cli,codex` by default (`LANGFUSE_SKIP_CLIENTS`) so proxy traces never double-count synced CLI spend.
 
 ### Where traces come from
 
@@ -213,7 +213,7 @@ To also export outside CLI sessions (Claude Code, Codex CLI, `agy`, and native `
 flowchart LR
   Pi[Pi: langfuse-trace.ts<br/>harness:pi] --> L
   H[Claude / Codex / agy Stop hook<br/>sync-cli-sessions.py<br/>harness:claude-cli, codex, agy] --> L
-  K[native kiro-cli sessions<br/>sync-cli-sessions.py --agent kiro<br/>harness:kiro-cli] --> L
+  K[native kiro-cli sessions<br/>outside-agent.sh auto-sync / --agent kiro<br/>harness:kiro-cli] --> L
   G[kiro-gateway :7788<br/>telemetry.py<br/>harness:client] --> L
   AN[agent-native export-langfuse.py<br/>harness:agent-native] --> L
   L{LANGFUSE_API_MODE}
