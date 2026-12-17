@@ -46,16 +46,22 @@ verify_credential() {
 }
 
 delete_credential() {
-  if "$_AGENT_CRED" delete "$1" "$2"; then
-    echo "  ✓ deleted"
-  else
-    echo "  (not found)"
-  fi
+  local rc=0
+  "$_AGENT_CRED" delete "$1" "$2" || rc=$?
+  case $rc in
+    0) echo "  ✓ deleted" ;;
+    1) echo "  (not found)" ;;
+    *) echo "  ✗ delete failed (agent-cred exit $rc); the credential may still exist" >&2; return 1 ;;
+  esac
 }
 
 list_credentials() {
   echo "Stored credentials (namespace: ${_KEYCHAIN_PREFIX}, legacy names included):"
-  local out
-  out=$("$_AGENT_CRED" list 2>/dev/null | sed 's/^/  /')
-  if [[ -n "$out" ]]; then echo "$out"; else echo "  (none)"; fi
+  local out rc=0
+  out=$("$_AGENT_CRED" list 2>/dev/null) || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    echo "  ✗ could not list credentials (agent-cred exit $rc)" >&2
+    return 1
+  fi
+  if [[ -n "$out" ]]; then echo "$out" | sed 's/^/  /'; else echo "  (none)"; fi
 }

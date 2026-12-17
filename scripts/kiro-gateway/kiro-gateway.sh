@@ -104,6 +104,8 @@ store_proxy_key() {
 
   if [[ "$do_store" == "1" ]]; then
     printf '%s' "$proxy_key" | "$AGENT_CRED" put kiro-gateway proxy-key
+    # The pre-agent-cred headless fallback exported the old key from this file in every new shell.
+    rm -f "$HOME/.kiro-gateway-proxy-key.sh"
   fi
   # The alias reads the key through this stable path, so make sure it exists even before sync-host has run.
   if [[ ! -e "$PI_AGENT_DIR/bin/agent-cred" ]]; then
@@ -146,6 +148,7 @@ _upgrade_key_reader() {
   local l="$1"
   l="${l//\$(security find-generic-password -s \"agent-skills-setup:kiro-gateway\" -a \"proxy-key\" -w 2>\/dev\/null)/$KEY_READ_CMD}"
   l="${l//\$(secret-tool lookup service \"agent-skills-setup:kiro-gateway\" username \"proxy-key\" 2>\/dev\/null)/$KEY_READ_CMD}"
+  l="${l//\$\{KIRO_PROXY_KEY\}/$KEY_READ_CMD}"
   printf '%s' "$l"
 }
 

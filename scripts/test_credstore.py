@@ -30,9 +30,18 @@ def run(args):
     cmd = args[0]
     if os.environ.get("FAKE_LOCKED"):
         sys.exit(36)
+    if os.environ.get("FAKE_HANG"):
+        import time; time.sleep(5)
     if cmd == "find-generic-password":
         key = opt(args, "-s") + "|" + opt(args, "-a")
         if key not in db: sys.exit(44)
+        if "-g" in args:
+            v = db[key]
+            if all(32 <= ord(c) < 127 for c in v):
+                sys.stderr.write('password: "%s"\n' % v)
+            else:
+                sys.stderr.write('password: 0x%s  "..."\n' % v.encode().hex().upper())
+            sys.exit(0)
         print(db[key]); sys.exit(0)
     if cmd == "add-generic-password":
         db[opt(args, "-s") + "|" + opt(args, "-a")] = opt(args, "-w"); save(); return
@@ -185,16 +194,37 @@ class TestKeychainWriteSafety(Base):
         credstore.put("svc", "acct", secret)
         self.assertEqual(self.keychain()["common.agents:svc|acct"], secret)
 
-    def test_names_that_could_inject_flags_and_secrets_the_keychain_cannot_hold_are_refused(self):
+    def test_control_characters_in_names_and_nul_in_secrets_are_refused(self):
         for svc, account, secret in (
-            ("svc", 'acct" -A -l "pwned', "s"),
             ("svc\nlist-keychains", "acct", "s"),
+            ("svc", "acct\nx", "s"),
             ("svc", "acct", "nul\x00byte"),
-            ("svc", "acct", "p\u00e4ss"),
         ):
             with self.subTest(svc=svc, account=account), self.assertRaises(credstore.CredError):
                 credstore.put(svc, account, secret)
         self.assertEqual(self.keychain(), {})
+
+    def test_quotes_and_backslashes_in_names_cannot_inject_flags_and_round_trip(self):
+        credstore.put("svc", 'CORP\\user" -A -l "pwned', "s3cret")
+        self.assertEqual(list(self.keychain()), ['common.agents:svc|CORP\\user" -A -l "pwned'])
+        self.assertEqual(credstore.get("svc", 'CORP\\user" -A -l "pwned'), "s3cret")
+
+    def test_multiline_and_non_ascii_secrets_round_trip_even_though_security_w_prints_hex(self):
+        for secret in ("line1\nline2", "p\u00e4ssw\u00f6rd", "a" * 5000):
+            credstore.put("svc", "acct", secret)
+            self.assertEqual(credstore.get("svc", "acct"), secret)
+
+    def test_a_secret_that_grows_past_the_inline_limit_once_escaped_goes_via_argv(self):
+        secret = '"' * 2500
+        credstore.put("svc", "acct", secret)
+        self.assertEqual(self.keychain()["common.agents:svc|acct"], secret)
+        self.assertNotIn("-i\n", self.log.read_text() + "\n")
+
+    def test_a_timeout_never_puts_the_secret_in_the_error(self):
+        os.environ["FAKE_HANG"] = "1"
+        with unittest.mock.patch.object(credstore, "_TIMEOUT_S", 0.3), self.assertRaises(credstore.CredError) as ctx:
+            credstore.put("svc", "acct", "line1\nTOPSECRET")
+        self.assertNotIn("TOPSECRET", str(ctx.exception))
 
     def test_a_plain_secret_never_reaches_argv(self):
         credstore.put("svc", "acct", "plain-secret-1")
@@ -235,6 +265,16 @@ class TestErrorsAreNotNotFound(Base):
         for call in (lambda: credstore.put("a", "b", "c"), lambda: credstore.get("a", "b")):
             with self.assertRaises(credstore.CredError):
                 call()
+
+
+class TestStaleLegacyIsNeverReturned(Base):
+    def test_a_locked_keychain_makes_a_legacy_file_value_untrustworthy(self):
+        self.use("keychain,file")
+        self.seed_keychain("common.agents:jira", "u", "rotated")
+        (self.agent / "credentials.json").write_text(json.dumps({"agent-skills-setup:jira:u": "stale"}))
+        os.environ["FAKE_LOCKED"] = "1"
+        with self.assertRaises(credstore.CredError):
+            credstore.get("jira", "u")
 
 
 class TestMigrate(Base):
@@ -360,6 +400,28 @@ class TestShellFace(Base):
         r = self.sh(f'source "{self.REPO}/scripts/credentials/_store.sh"; read_credential_inline gemini me')
         self.assertIn("/bin/agent-cred", r.stdout)
         self.assertNotIn(str(self.REPO), r.stdout)
+
+
+class TestShellFaceErrors(Base):
+    REPO = CRED_DIR.parent.parent
+
+    def sh(self, script, backends):
+        import subprocess
+        env = dict(os.environ, HOME=self.tmp.name, AGENT_CRED_BACKENDS=backends)
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+
+    def test_delete_and_list_fail_loudly_on_a_locked_keychain(self):
+        os.environ["FAKE_LOCKED"] = "1"
+        src = f'source "{self.REPO}/scripts/credentials/_store.sh"'
+        r = self.sh(f"{src}; delete_credential x y; echo rc=$?", "keychain")
+        self.assertIn("rc=1", r.stdout)
+        self.assertNotIn("(not found)", r.stdout)
+        self.assertIn("delete failed", r.stderr)
+        os.environ.pop("FAKE_LOCKED")
+        os.environ["FAKE_DUMP_FAIL"] = "1"
+        r = self.sh(f"{src}; list_credentials; echo rc=$?", "keychain")
+        self.assertIn("rc=1", r.stdout)
+        self.assertNotIn("(none)", r.stdout)
 
 
 if __name__ == "__main__":

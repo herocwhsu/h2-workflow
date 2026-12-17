@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from typing import Optional
 
 LEGACY_RUNTIME_DIRNAME = ".agent-skills-setup"
 LEGACY_MIGRATED_MARKER = ".legacy-runtime-migrated"
@@ -39,12 +40,12 @@ def _load_json_object(path: pathlib.Path) -> dict:
     return data
 
 
-def _missing_credentials(src: pathlib.Path, dst: pathlib.Path) -> dict:
-    """Keys present only in the legacy store; unreadable or non-object files yield nothing."""
+def _missing_credentials(src: pathlib.Path, dst: pathlib.Path) -> Optional[dict]:
+    """Keys present only in the legacy store, or None when either file cannot be read as a JSON object."""
     try:
         old, cur = _load_json_object(src), _load_json_object(dst)
     except (OSError, ValueError):
-        return {}
+        return None
     return {k: v for k, v in old.items() if k not in cur}
 
 
@@ -94,13 +95,19 @@ def reconcile_legacy_runtime(
         return p.exists() or p.is_symlink()
 
     pending = [n for n in LEGACY_RUNTIME_FILES if (legacy / n).is_file() and not exists(pi_agent_dir / n)]
-    merge_creds = (
-        (pi_agent_dir / "credentials.json").is_file()
-        and not (pi_agent_dir / "credentials.json").is_symlink()
-        and bool(_missing_credentials(legacy / "credentials.json", pi_agent_dir / "credentials.json"))
-    )
+    merge_creds = False
+    comparable = True
+    cur_creds = pi_agent_dir / "credentials.json"
+    if (legacy / "credentials.json").is_file() and cur_creds.is_file() and not cur_creds.is_symlink():
+        missing = _missing_credentials(legacy / "credentials.json", cur_creds)
+        if missing is None:
+            comparable = False
+            if apply:
+                warnings.append("legacy-runtime: cannot compare credentials.json files; will retry")
+        else:
+            merge_creds = bool(missing)
     if not pending and not merge_creds:
-        if apply:
+        if apply and comparable:
             _mark_migrated(marker)
         return "unchanged"
     if not apply:

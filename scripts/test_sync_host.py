@@ -1726,6 +1726,17 @@ class TestLegacyRuntime(unittest.TestCase):
         self.assertEqual(json.loads((self.pi / "credentials.json").read_text()), {})
         self.assertIn("legacy-runtime", res["unchanged"])
 
+    def test_an_unreadable_credentials_file_does_not_close_the_migration(self):
+        self.legacy.mkdir()
+        (self.legacy / "credentials.json").write_text(json.dumps({"agent-skills-setup:a:u": "1"}))
+        (self.pi / "credentials.json").write_text("{not json")
+        res = self._sync()
+        self.assertFalse((self.pi / ".legacy-runtime-migrated").exists())
+        self.assertTrue(any("cannot compare" in w for w in res["warnings"]))
+        (self.pi / "credentials.json").write_text(json.dumps({}))
+        self._sync()
+        self.assertEqual(json.loads((self.pi / "credentials.json").read_text()), {"agent-skills-setup:a:u": "1"})
+
 
 if __name__ == "__main__":
     unittest.main()

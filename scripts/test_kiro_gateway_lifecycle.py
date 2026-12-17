@@ -249,6 +249,23 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         link = self.home / ".pi" / "agent" / "bin" / "agent-cred"
         self.assertTrue(link.is_symlink() and link.exists())
 
+    def test_headless_alias_lines_and_the_stale_env_key_file_are_moved_to_the_resolver(self):
+        rc = self.home / ".zshrc"
+        rc.write_text(
+            "# >>> agent-skills-setup kiro-gateway >>>\n"
+            "alias codex-kiro='KIRO_PROXY_KEY=${KIRO_PROXY_KEY} codex'\n"
+            "# <<< agent-skills-setup kiro-gateway <<<\n"
+        )
+        key_file = self.home / ".kiro-gateway-proxy-key.sh"
+        key_file.write_text("export KIRO_PROXY_KEY=old\n")
+        env = {**self.agent_cred_env(), "SHELL": "/bin/zsh", "KIRO_PROXY_KEY": "new"}
+        r = self.run_bash("cmd_setup_alias >/dev/null 2>&1", env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = rc.read_text()
+        self.assertNotIn("KIRO_PROXY_KEY=${KIRO_PROXY_KEY}", text)
+        self.assertIn("get kiro-gateway proxy-key", text.split("alias codex-kiro=")[1])
+        self.assertFalse(key_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

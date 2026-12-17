@@ -19,8 +19,12 @@ from typing import Optional
 NAMESPACE = "common.agents"
 LEGACY_NAMESPACES = ("agent-skills-setup",)
 _TIMEOUT_S = 15
-_MAX_INLINE_SECRET = 3000
-_SAFE_NAME = re.compile(r'[^\x00-\x1f"\\\x7f]+')
+_MAX_INLINE_LINE = 3500
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _q(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
 class CredError(Exception):
@@ -38,8 +42,27 @@ def _agent_dir() -> Path:
 def _run(cmd: list[str], stdin: Optional[str] = None) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=_TIMEOUT_S)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CredError(f"{cmd[0]}: {exc}") from exc
+    except subprocess.TimeoutExpired:
+        raise CredError(f"{cmd[0]} timed out after {_TIMEOUT_S}s") from None
+    except OSError as exc:
+        raise CredError(f"{cmd[0]}: {exc.strerror or exc.__class__.__name__}") from None
+
+
+def _parse_password_line(stderr: str) -> str:
+    for line in stderr.splitlines():
+        if line.startswith("password: "):
+            body = line[len("password: "):]
+            if body.startswith("0x"):
+                hexpart = body[2:].split(None, 1)[0]
+                try:
+                    return bytes.fromhex(hexpart).decode("utf-8")
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise CredError("security returned a password that is not valid UTF-8") from exc
+            if body.startswith('"') and body.endswith('"') and len(body) >= 2:
+                return body[1:-1]
+            if body == "<NULL>":
+                return ""
+    raise CredError("security printed no password line")
 
 
 class Keychain:
@@ -50,26 +73,30 @@ class Keychain:
         return shutil.which("security") is not None
 
     def read(self, svc: str, account: str) -> Optional[str]:
-        r = _run(["security", "find-generic-password", "-s", svc, "-a", account, "-w"])
+        # -g, not -w: -w prints any value holding a newline or non-ASCII byte as bare hex.
+        r = _run(["security", "find-generic-password", "-s", svc, "-a", account, "-g"])
         if r.returncode == 44:
             return None
         if r.returncode != 0:
             raise CredError(f"security exited {r.returncode} reading {svc}")
-        return r.stdout.rstrip("\n")
+        return _parse_password_line(r.stderr)
 
     def write(self, svc: str, account: str, secret: str) -> None:
         for what, value in (("service", svc), ("account", account)):
-            if not _SAFE_NAME.fullmatch(value):
-                raise CredError(f"unsupported character in keychain {what} name")
-        if "\0" in secret or not secret.isascii():
-            raise CredError("keychain secrets must be ASCII without NUL bytes")
-        if len(secret) <= _MAX_INLINE_SECRET and all(0x20 <= ord(c) < 0x7F for c in secret):
-            # Command read from stdin keeps the secret off the process list.
-            quoted = secret.replace("\\", "\\\\").replace('"', '\\"')
-            line = f'add-generic-password -U -s "{svc}" -a "{account}" -w "{quoted}"\n'
+            if _CONTROL.search(value):
+                raise CredError(f"control character in keychain {what} name")
+        if "\0" in secret:
+            raise CredError("keychain secrets cannot contain NUL bytes")
+        line = None
+        if all(0x20 <= ord(c) < 0x7F for c in secret):
+            # A command read from stdin keeps the secret off the process list.
+            line = f'add-generic-password -U -s "{_q(svc)}" -a "{_q(account)}" -w "{_q(secret)}"\n'
+            if len(line.encode()) > _MAX_INLINE_LINE:
+                line = None
+        if line is not None:
             r = _run(["security", "-i"], stdin=line)
         else:
-            # Newlines and very long secrets would be split into commands by `security -i`.
+            # Newlines, non-ASCII and long lines would be mangled or split into commands by `security -i`.
             r = _run(["security", "add-generic-password", "-U", "-s", svc, "-a", account, "-w", secret])
         if r.returncode != 0:
             raise CredError(f"security could not store {svc}")
@@ -203,11 +230,16 @@ def _namespaces() -> tuple[str, ...]:
 
 
 def get(slug: str, account: str) -> Optional[str]:
-    """Primary namespace in every backend, then legacy. A failing backend is skipped, not mistaken for
-    "not found": if nothing is found and a backend failed, the failure is raised."""
+    """Primary namespace in every backend, then legacy.
+
+    A backend that fails (locked, no session bus, denied) is not "not found": its primary value is
+    unknown, so a legacy value found elsewhere could be stale, and it is not returned. Raises instead.
+    """
     errors: list[CredError] = []
     failed: set[str] = set()
     for ns in _namespaces():
+        if ns != NAMESPACE and errors:
+            break
         for backend in backends():
             if backend.name in failed:
                 continue
