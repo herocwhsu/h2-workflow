@@ -81,7 +81,7 @@ PY
   local kiro_out kiro_cur kiro_latest=""
   kiro_cur="$(cli_current kiro-cli)"
   if [[ -n "$kiro_cur" ]]; then
-    kiro_out="$(run_timeout 60 kiro-cli update --check 2>&1 || true)"
+    kiro_out="$(run_timeout 60 kiro-cli update --check </dev/null 2>&1 || true)"
     kiro_latest="$(grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' <<<"$kiro_out" | grep -vxF "$kiro_cur" | head -n1)"
     if [[ -z "$kiro_latest" ]] && grep -qi "you are on the current version" <<<"$kiro_out"; then
       kiro_latest="$kiro_cur"
@@ -96,10 +96,10 @@ update_clis() {
   for c in "${CLI_NAMES[@]}"; do
     command -v "$c" >/dev/null 2>&1 || continue
     case "$c" in
-      claude) claude update ;;
-      codex) codex update ;;
-      agy) agy update ;;
-      kiro-cli) kiro-cli update ;;
+      claude) run_timeout 600 claude update </dev/null ;;
+      codex) run_timeout 600 codex update </dev/null ;;
+      agy) run_timeout 600 agy update </dev/null ;;
+      kiro-cli) run_timeout 600 kiro-cli update --non-interactive </dev/null ;;
     esac || { echo "!! $c update failed" >&2; rc=1; }
   done
   return $rc

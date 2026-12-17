@@ -80,7 +80,7 @@ class TestUpdateAllScript(unittest.TestCase):
         for c in ("claude", "codex", "agy", "kiro-cli"):
             f = self.bin / c
             rc = 1 if c in failing else 0
-            f.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && {{ echo {c} 1.0.0; exit 0; }}\necho \"{c} $*\" >> {self.log}\nexit {rc}\n")
+            f.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && {{ echo {c} 1.0.0; exit 0; }}\necho \"{c} $*\" >> {self.log}\nread -r _answer\nexit {rc}\n")
             f.chmod(0o755)
         for m in ("test_outside_agent_permissions", "test_outside_agent_sandbox"):
             (self.scripts / f"{m}.py").write_text(
@@ -90,7 +90,13 @@ class TestUpdateAllScript(unittest.TestCase):
     def run_script(self, *args):
         path = f"{self.bin}:/usr/bin:/bin" if hasattr(self, "bin") else "/usr/bin:/bin"
         env = dict(os.environ, HOME=str(self.home), PI_CODING_AGENT_DIR=str(self.agent), PATH=path)
-        r = subprocess.run(["bash", str(self.scripts / "update-all.sh"), *args], capture_output=True, text=True, env=env, timeout=60)
+        # An open pipe nobody writes to behaves like a terminal waiting for a keypress: a CLI that reads stdin hangs.
+        rfd, wfd = os.pipe()
+        try:
+            r = subprocess.run(["bash", str(self.scripts / "update-all.sh"), *args], stdin=rfd, capture_output=True, text=True, env=env, timeout=30)
+        finally:
+            os.close(rfd)
+            os.close(wfd)
         calls = self.log.read_text().splitlines() if self.log.exists() else []
         return r, calls
 
@@ -143,7 +149,7 @@ class TestUpdateAllScript(unittest.TestCase):
         self.fake_clis()
         r, calls = self.run_script("--clis")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(calls[1:6], ["claude update", "codex update", "agy update", "kiro-cli update", "test_outside_agent_permissions"])
+        self.assertEqual(calls[1:6], ["claude update", "codex update", "agy update", "kiro-cli update --non-interactive", "test_outside_agent_permissions"])
         self.assertIn("claude: claude 1.0", r.stdout)
 
     def test_clis_are_untouched_without_the_flag(self):
