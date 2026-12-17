@@ -3,3 +3,5 @@ node_modules/
 *.log
 .env
 docker/langfuse/.env
+__pycache__/
+*.pyc
