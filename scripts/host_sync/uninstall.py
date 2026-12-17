@@ -63,6 +63,7 @@ def uninstall_host(
     owner_roots = tuple(str(r) for r in repos)
 
     lib_targets = {v for r in repos for v in _path_variants(r / "lib" / "lib.sh")}
+    cred_targets = {v for r in repos for v in _path_variants(r / "scripts" / "credentials" / "agent-cred")}
     rules_targets = {v for r in repos for v in _path_variants(r / "templates" / "AGENTS.md")}
     if os.environ.get("PI_WORKFLOW_RULES"):
         rules_targets |= _path_variants(pathlib.Path(os.environ["PI_WORKFLOW_RULES"]))
@@ -103,6 +104,12 @@ def uninstall_host(
             if apply:
                 lib_link.unlink()
             changed.append("runtime-lib")
+
+        cred_link = agent_dir / "bin" / "agent-cred"
+        if _points_to(cred_link, cred_targets):
+            if apply:
+                cred_link.unlink()
+            changed.append("agent-cred")
 
         for rules_dst in (
             agent_dir / "AGENTS.md",

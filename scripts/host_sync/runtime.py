@@ -177,3 +177,31 @@ def reconcile_runtime_venv(
         return "skipped"
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+def reconcile_agent_cred_link(
+    repo_dir: pathlib.Path,
+    pi_agent_dir: pathlib.Path,
+    apply: bool,
+    warnings: list[str],
+) -> str:
+    """Ensure ~/.pi/agent/bin/agent-cred points at this checkout, so configs can call a stable path."""
+    src = (repo_dir / "scripts" / "credentials" / "agent-cred").resolve()
+    if not src.is_file():
+        return "skipped"
+    dst = pi_agent_dir / "bin" / "agent-cred"
+    if dst.is_symlink():
+        try:
+            if dst.resolve() == src:
+                return "unchanged"
+        except OSError:
+            pass
+    elif dst.exists():
+        warnings.append(f"agent-cred: {dst} exists as a regular file; skipping")
+        return "skipped"
+    if apply:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.is_symlink():
+            dst.unlink()
+        dst.symlink_to(src)
+    return "changed"

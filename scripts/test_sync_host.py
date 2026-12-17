@@ -712,6 +712,7 @@ class TestSyncHost(unittest.TestCase):
             self.assertNotIn("sync-cli-sessions.py", (home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
             self.assertFalse((pi_dir / "workflow-env.sh").exists())
             self.assertFalse((pi_dir / "lib.sh").exists())
+            self.assertFalse((pi_dir / "bin" / "agent-cred").exists())
             self.assertFalse((pi_dir / "AGENTS.md").exists())
             tomb = json.loads((pi_dir / self.mod.STATE_FILENAME).read_text(encoding="utf-8"))
             self.assertTrue(tomb["uninstalled"], "state must be a tombstone so Pi's auto-sync does not undo the uninstall")
@@ -1677,6 +1678,24 @@ class TestLegacyRuntime(unittest.TestCase):
         res = self._sync(install_packages=True)
         self.assertTrue(any("swap failed" in w for w in res["warnings"]))
         self.assertEqual((venv / "marker").read_text(), "keep")
+
+    def test_agent_cred_is_linked_into_the_pi_agent_bin_dir_and_repointed_when_stale(self):
+        res = self._sync()
+        link = self.pi / "bin" / "agent-cred"
+        self.assertIn("agent-cred", res["changed"])
+        self.assertEqual(link.resolve(), (REPO_DIR / "scripts" / "credentials" / "agent-cred").resolve())
+        self.assertIn("agent-cred", self._sync()["unchanged"])
+        link.unlink()
+        link.symlink_to(self.home / "elsewhere")
+        self.assertIn("agent-cred", self._sync()["changed"])
+        self.assertEqual(link.resolve(), (REPO_DIR / "scripts" / "credentials" / "agent-cred").resolve())
+
+    def test_agent_cred_never_replaces_a_regular_file(self):
+        (self.pi / "bin").mkdir()
+        (self.pi / "bin" / "agent-cred").write_text("mine")
+        res = self._sync()
+        self.assertEqual((self.pi / "bin" / "agent-cred").read_text(), "mine")
+        self.assertTrue(any("agent-cred" in w for w in res["warnings"]))
 
 
 if __name__ == "__main__":

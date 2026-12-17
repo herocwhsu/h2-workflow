@@ -31,7 +31,7 @@ from .profiles import (
     resolve_active_skill_paths,
     write_host_profiles,
 )
-from .runtime import reconcile_legacy_runtime, reconcile_runtime_venv
+from .runtime import reconcile_agent_cred_link, reconcile_legacy_runtime, reconcile_runtime_venv
 from .shell_env import (
     WORKFLOW_ENV_FILENAME,
     detect_shell_rc,
@@ -512,6 +512,14 @@ def _sync_host_locked(
         unchanged.append("runtime-lib")
     else:
         skipped.append("runtime-lib")
+
+    cred_st = reconcile_agent_cred_link(resolved_repo, agent_dir, apply, warnings)
+    if cred_st == "changed":
+        changed.append("agent-cred")
+    elif cred_st == "unchanged":
+        unchanged.append("agent-cred")
+    else:
+        skipped.append("agent-cred")
 
     legacy_st = reconcile_legacy_runtime(home, agent_dir, apply, warnings)
     (changed if legacy_st == "changed" else unchanged).append("legacy-runtime")
