@@ -230,5 +230,41 @@ class TestCli(Base):
         self.assertEqual((rc, out), (3, ""))
 
 
+class TestShellFace(Base):
+    REPO = CRED_DIR.parent.parent
+
+    def sh(self, script, strict=False):
+        import subprocess
+        env = dict(os.environ, HOME=self.tmp.name, AGENT_CRED_BACKENDS="file")
+        flags = ["-euo", "pipefail"] if strict else []
+        return subprocess.run(["bash", *flags, "-c", script], env=env, capture_output=True, text=True)
+
+    def test_lib_sh_exposes_the_neutral_namespace_and_runtime_dir_under_set_u(self):
+        r = self.sh(f'source "{self.REPO}/lib/lib.sh"; echo "$_KEYCHAIN_PREFIX|$_SKILLS_RUNTIME_DIR"', strict=True)
+        self.assertEqual(r.stdout.strip(), f"common.agents|{self.agent}")
+
+    def test_store_read_delete_roundtrip_keeps_the_secret_off_the_command_line(self):
+        r = self.sh(
+            f'source "{self.REPO}/scripts/credentials/_store.sh"\n'
+            "store_credential jira-x bob 'pa\"ss $HOME `id`'\n"
+            'read_credential jira-x bob; echo; verify_credential jira-x bob; delete_credential jira-x bob; read_credential jira-x bob'
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('pa"ss', r.stdout)
+        self.assertIn("`id`", r.stdout)
+        data = json.loads((self.agent / "credentials.json").read_text())
+        self.assertEqual(data, {})
+
+    def test_the_old_namespace_is_still_readable_through_the_shell_face(self):
+        (self.agent / "credentials.json").write_text(json.dumps({"agent-skills-setup:gemini:me": "legacy-key"}))
+        r = self.sh(f'source "{self.REPO}/scripts/credentials/_store.sh"; read_credential gemini me')
+        self.assertEqual(r.stdout.strip(), "legacy-key")
+
+    def test_inline_form_resolves_through_the_stable_symlink_path(self):
+        r = self.sh(f'source "{self.REPO}/scripts/credentials/_store.sh"; read_credential_inline gemini me')
+        self.assertIn("/bin/agent-cred", r.stdout)
+        self.assertNotIn(str(self.REPO), r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

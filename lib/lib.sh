@@ -219,9 +219,6 @@ setup_repo_dir() {
 }
 
 # Source _store.sh from pi-workflow/scripts/credentials/ (or alongside lib.sh).
-# Keep _KEYCHAIN_PREFIX defaulting to agent-skills-setup so existing macOS
-# Keychain / secret-tool entries keep working without re-authentication.
-export _KEYCHAIN_PREFIX="${_KEYCHAIN_PREFIX:-agent-skills-setup}"
 if [[ -f "$_PI_WORKFLOW_ROOT/scripts/credentials/_store.sh" ]]; then
   # shellcheck source=/dev/null
   source "$_PI_WORKFLOW_ROOT/scripts/credentials/_store.sh"
@@ -274,57 +271,4 @@ require_secret() {
     return 1
   fi
   echo "$pass"
-}
-
-# ---------------------------------------------------------------------------
-# migrate_keychain
-#   Rename keychain entries from agent-skills:* to this runtime's prefix.
-#   Idempotent: no-op and silent if all entries already use new prefix.
-#   Safe: only deletes old entry after new entry write succeeds.
-# ---------------------------------------------------------------------------
-migrate_keychain() {
-  local count=0 os prefix
-  os=$(uname -s)
-
-  # Destination prefix follows THIS runtime's identity, never a fixed name.
-  prefix="${_KEYCHAIN_PREFIX:-}"
-  if [[ -z "$prefix" ]]; then
-    prefix=$(_own_repo_id)
-    prefix="${prefix:-agent-skills-setup}"
-  fi
-
-  case "$os" in
-    Darwin)
-      local entries
-      entries=$(security dump-keychain 2>/dev/null | python3 -c "
-import sys, re
-out = []
-for entry in sys.stdin.read().split('keychain:'):
-    s = re.search(r'\"svce\"<blob>=\"(agent-skills:[^\"]+)\"', entry)
-    a = re.search(r'\"acct\"<blob>=\"([^\"]+)\"', entry)
-    if s and a:
-        out.append(s.group(1) + '\t' + a.group(1))
-print('\n'.join(out))
-" 2>/dev/null)
-
-      while IFS=$'\t' read -r svc user; do
-        [[ -z "$svc" ]] && continue
-        local newsvc="${prefix}:${svc#agent-skills:}"
-        local pass
-        pass=$(security find-generic-password -s "$svc" -a "$user" -w 2>/dev/null) || continue
-        if security add-generic-password -s "$newsvc" -a "$user" -w "$pass" 2>/dev/null; then
-          security delete-generic-password -s "$svc" -a "$user" 2>/dev/null
-          count=$((count + 1))
-        fi
-      done <<< "$entries"
-      ;;
-    Linux)
-      # secret-tool has no enumerate-by-prefix; Linux users re-add credentials manually.
-      :
-      ;;
-  esac
-
-  if [[ $count -gt 0 ]]; then
-    echo "  ✓ migrated $count keychain entries: agent-skills: → ${prefix}:"
-  fi
 }

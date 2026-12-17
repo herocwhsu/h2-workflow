@@ -1490,14 +1490,6 @@ class TestLegacyRuntime(unittest.TestCase):
         self.assertNotIn("runtime-venv", res["changed"])
         self.assertTrue(any("runtime-venv" in w and "boom" in w for w in res["warnings"]))
 
-    def test_credential_store_keeps_keychain_prefix_but_keeps_state_under_the_pi_agent_dir(self):
-        out = subprocess.check_output(
-            ["bash", "-c", f'source "{REPO_DIR}/scripts/credentials/_store.sh"; echo "$_KEYCHAIN_PREFIX|$_SKILLS_RUNTIME_DIR|$_FALLBACK_STORE"'],
-            env={"HOME": str(self.home), "PATH": os.environ["PATH"]},
-            text=True,
-        ).strip()
-        self.assertEqual(out, f"agent-skills-setup|{self.home}/.pi/agent|{self.home}/.pi/agent/credentials.json")
-
     def test_runtime_venv_is_rebuilt_clean_when_requirements_change_or_python_is_gone(self):
         calls = []
 
@@ -1549,14 +1541,6 @@ class TestLegacyRuntime(unittest.TestCase):
         res = self._sync()
         self.assertNotIn("legacy-runtime", res["changed"])
         self.assertTrue(any("legacy-runtime" in w and "nope" in w for w in res["warnings"]))
-
-    def test_runtime_dir_is_set_when_lib_sh_pre_exports_the_keychain_prefix_under_set_u(self):
-        out = subprocess.check_output(
-            ["bash", "-euo", "pipefail", "-c", f'source "{REPO_DIR}/lib/lib.sh"; echo "$_SKILLS_RUNTIME_DIR|$_FALLBACK_STORE"'],
-            env={"HOME": str(self.home), "PATH": os.environ["PATH"]},
-            text=True,
-        ).strip()
-        self.assertEqual(out, f"{self.home}/.pi/agent|{self.home}/.pi/agent/credentials.json")
 
     def test_copied_secrets_are_0600_whatever_the_source_mode(self):
         self.legacy.mkdir()
