@@ -24,9 +24,11 @@ import argparse
 import base64
 import fcntl
 import json
+import math
 import os
 import pathlib
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1681,7 +1683,171 @@ def mark_synced(path: pathlib.Path, state: dict[str, Any]) -> None:
         state[str(path)] = _file_signature(path)
 
 
-def save_state(state_path: pathlib.Path, updates: dict[str, Any]) -> None:
+BACKOFF_BASE_SECS = 3600
+BACKOFF_MAX_SECS = 86400
+
+
+def backoff_delay_secs(consecutive_failures: int) -> int:
+    """Exponential backoff in seconds: 1h, 2h, 4h, 8h, 16h, capped at 24h."""
+    return min(BACKOFF_BASE_SECS * (2 ** max(consecutive_failures - 1, 0)), BACKOFF_MAX_SECS)
+
+
+def is_backoff_active(state: dict[str, Any], now: float | None = None) -> tuple[bool, float]:
+    entry = state.get("_backoff")
+    if not isinstance(entry, dict):
+        return False, 0.0
+    next_retry = entry.get("next_retry_at")
+    if not isinstance(next_retry, (int, float)) or not math.isfinite(next_retry):
+        return False, 0.0
+    cur = time.time() if now is None else now
+    remaining = float(next_retry) - cur
+    # Guard against clock jumps that could otherwise lock out retries for > 24h.
+    if remaining <= 0 or remaining > BACKOFF_MAX_SECS:
+        return False, 0.0
+    return True, remaining
+
+
+def next_backoff_entry(state: dict[str, Any], now: float | None = None) -> dict[str, Any]:
+    prev = state.get("_backoff")
+    failures = 0
+    if isinstance(prev, dict):
+        try:
+            failures = max(0, int(prev.get("consecutive_failures", 0)))
+        except (TypeError, ValueError):
+            failures = 0
+    failures += 1
+    cur = time.time() if now is None else now
+    delay = backoff_delay_secs(failures)
+    return {
+        "consecutive_failures": failures,
+        "delay_secs": delay,
+        "next_retry_at": cur + delay,
+    }
+
+
+def _effective_mtime(agent: str, path: pathlib.Path) -> float:
+    mtime = path.stat().st_mtime
+    if agent == "agy":
+        try:
+            wst = path.with_name(path.name + "-wal").stat()
+            if wst.st_size > 0:
+                mtime = max(mtime, wst.st_mtime)
+        except FileNotFoundError:
+            pass
+    elif agent == "claude":
+        sub_dir = path.parent / path.stem / "subagents"
+        if sub_dir.is_dir() and not sub_dir.is_symlink():
+            for sf in sub_dir.glob("agent-*.jsonl"):
+                try:
+                    mtime = max(mtime, sf.stat().st_mtime)
+                except OSError:
+                    pass
+    return mtime
+
+
+def prune_synced_sessions(
+    agent: str,
+    state: dict[str, Any],
+    max_age_days: float,
+    roots: dict[str, pathlib.Path] | None = None,
+    now: float | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Delete local session files already synced to Langfuse and older than max_age_days.
+
+    Missing agent directories on hosts that don't install all CLIs are silently skipped.
+    """
+    if not math.isfinite(max_age_days) or max_age_days <= 0:
+        return []
+    home = pathlib.Path.home()
+    default_roots = {
+        "claude": home / ".claude" / "projects",
+        "codex": home / ".codex" / "sessions",
+        "agy": home / ".gemini" / "antigravity-cli" / "conversations",
+        "kiro": home / ".kiro" / "sessions",
+    }
+    if roots:
+        default_roots.update(roots)
+
+    cur = time.time() if now is None else now
+    cutoff = cur - max_age_days * 86400.0
+    targets = ("claude", "codex", "agy", "kiro") if agent == "all" else (agent,)
+    pruned: list[str] = []
+
+    for kind in targets:
+        root_cfg = default_roots.get(kind)
+        if not root_cfg or not root_cfg.is_dir():
+            continue
+        root_resolved = root_cfg.resolve()
+
+        if kind == "kiro":
+            candidates = [(p, p.parent) for p in sorted(root_cfg.glob("*/sess_*/messages.jsonl"))]
+        elif kind == "claude":
+            candidates = [(p, None) for p in sorted(root_cfg.glob("*/*.jsonl"))]
+        elif kind == "codex":
+            candidates = [(p, None) for p in sorted(root_cfg.rglob("rollout-*.jsonl"))]
+        else:  # agy
+            candidates = [(p, None) for p in sorted(root_cfg.glob("*.db"))]
+
+        for path, parent_dir in candidates:
+            if path.is_symlink() or not path.is_file():
+                continue
+            if parent_dir is not None and (parent_dir.is_symlink() or not parent_dir.is_dir()):
+                continue
+            try:
+                if not path.resolve().is_relative_to(root_resolved):
+                    continue
+                if parent_dir is not None and not parent_dir.resolve().is_relative_to(root_resolved):
+                    continue
+            except OSError:
+                continue
+            # Never recycle a session whose latest contents are not yet synced.
+            if needs_sync(path, state):
+                continue
+            try:
+                if _effective_mtime(kind, path) >= cutoff:
+                    continue
+            except OSError:
+                continue
+
+            if not dry_run:
+                try:
+                    if kind == "kiro" and parent_dir is not None:
+                        shutil.rmtree(parent_dir, ignore_errors=True)
+                        if parent_dir.exists():
+                            continue
+                    elif kind == "claude":
+                        path.unlink(missing_ok=True)
+                        if path.exists():
+                            continue
+                        sub_root = path.parent / path.stem
+                        if sub_root.is_dir() and not sub_root.is_symlink():
+                            if sub_root.resolve().is_relative_to(root_resolved):
+                                shutil.rmtree(sub_root, ignore_errors=True)
+                    elif kind == "codex":
+                        path.unlink(missing_ok=True)
+                        if path.exists():
+                            continue
+                    elif kind == "agy":
+                        for suffix in ("", "-wal", "-shm"):
+                            side = path.with_name(path.name + suffix)
+                            if side.is_file() and not side.is_symlink():
+                                side.unlink(missing_ok=True)
+                        if path.exists():
+                            continue
+                except OSError:
+                    continue
+            pruned.append(str(path))
+    return pruned
+
+
+def save_state(
+    state_path: pathlib.Path,
+    updates: dict[str, Any],
+    deletes: set[str] | None = None,
+    prune_missing: bool = False,
+    clear_backoff_if_before: float | None = None,
+) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
     with open(state_path.with_name(state_path.name + ".lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1691,6 +1857,18 @@ def save_state(state_path: pathlib.Path, updates: dict[str, Any]) -> None:
                 current = json.loads(state_path.read_text(encoding="utf-8"))
             except Exception:
                 current = {}
+        if prune_missing:
+            for k in list(current.keys()):
+                if not k.startswith("_") and not pathlib.Path(k).exists():
+                    current.pop(k, None)
+        if clear_backoff_if_before is not None:
+            b = current.get("_backoff")
+            if isinstance(b, dict):
+                nr = b.get("next_retry_at")
+                if not isinstance(nr, (int, float)) or nr <= clear_backoff_if_before:
+                    current.pop("_backoff", None)
+        for k in deletes or ():
+            current.pop(k, None)
         current.update(updates)
         tmp = state_path.with_name(state_path.name + ".tmp")
         tmp.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
@@ -1809,25 +1987,25 @@ def discover_files(agent: str, since_hours: float) -> list[tuple[str, pathlib.Pa
 
 
 def run_hook_background(agent: str) -> int:
-    raw = ""
+    # Drain stdin so hooks that pipe JSON payloads don't hit SIGPIPE.
     try:
         if not sys.stdin.isatty():
-            raw = sys.stdin.read()
+            sys.stdin.read()
     except Exception:
-        raw = ""
-    transcript = ""
-    if raw.strip():
-        try:
-            data = json.loads(raw)
-            transcript = str(data.get("transcript_path") or "")
-        except Exception:
-            pass
+        pass
 
-    cmd = [sys.executable, str(pathlib.Path(__file__).resolve()), "--agent", agent, "--quiet"]
-    if transcript and pathlib.Path(transcript).is_file() and (agent != "agy" or transcript.endswith(".db")):
-        cmd.extend(["--file", transcript])
-    else:
-        cmd.extend(["--since-hours", "0.5"])
+    prune_days = os.getenv("LANGFUSE_PRUNE_DAYS", "30").strip() or "30"
+    cmd = [
+        sys.executable,
+        str(pathlib.Path(__file__).resolve()),
+        "--agent",
+        agent,
+        "--since-hours",
+        "168",
+        "--prune-days",
+        prune_days,
+        "--quiet",
+    ]
 
     try:
         subprocess.Popen(
@@ -1853,11 +2031,21 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Parse and count events without sending")
     parser.add_argument("--capture", choices=("metadata", "sanitized", "full"))
     parser.add_argument("--quiet", action="store_true")
-    parser.add_argument("--hook-bg", choices=("claude", "codex", "agy"), help="Spawn detached background sync from CLI Stop/SessionEnd hook")
+    parser.add_argument(
+        "--prune-days",
+        type=float,
+        default=0.0,
+        help="Delete already-synced local sessions (for --agent) older than N days (0 = disabled)",
+    )
+    parser.add_argument("--hook-bg", choices=("claude", "codex", "agy", "kiro"), help="Spawn detached background sync from CLI Stop/SessionEnd hook")
     args = parser.parse_args()
 
     if args.hook_bg:
         return run_hook_background(args.hook_bg)
+
+    if not math.isfinite(args.prune_days) or args.prune_days < 0:
+        print(f"invalid --prune-days: {args.prune_days}", file=sys.stderr)
+        return 2
 
     if os.getenv("LANGFUSE_DISABLE") == "1":
         return 0
@@ -1880,6 +2068,17 @@ def main() -> int:
         except Exception:
             state = {}
 
+    if not args.force and not args.dry_run:
+        active, remaining = is_backoff_active(state)
+        if active:
+            if not args.quiet:
+                print(
+                    f"[sync-cli-sessions] backoff active after prior failures; "
+                    f"next retry in {int(remaining // 60)}m (use --force to override)",
+                    file=sys.stderr,
+                )
+            return 0
+
     if args.file:
         target = pathlib.Path(args.file).expanduser()
         if args.agent != "all":
@@ -1898,6 +2097,7 @@ def main() -> int:
     total_events = 0
     total_sent = 0
     total_failed = 0
+    upload_failed = 0
     synced: dict[str, Any] = {}
 
     for agent, path in items:
@@ -1926,16 +2126,41 @@ def main() -> int:
         sent, failed = post_events(events, cfg)
         total_sent += sent
         total_failed += failed
+        upload_failed += failed
         if failed == 0:
             mark_synced(path, state)
             if str(path) in state:
                 synced[str(path)] = state[str(path)]
+        else:
+            # Stop hammering a failing endpoint; backoff will postpone retries.
+            break
 
-    if synced:
-        try:
-            save_state(state_path, synced)
-        except Exception:
-            pass
+    if not args.dry_run:
+        updates = dict(synced)
+        deletes: set[str] = set()
+        clear_backoff_before: float | None = None
+        if upload_failed > 0:
+            updates["_backoff"] = next_backoff_entry(state)
+        elif total_sent > 0 and "_backoff" in state:
+            clear_backoff_before = time.time()
+        if args.prune_days > 0:
+            deletes.update(prune_synced_sessions(args.agent, state, args.prune_days, dry_run=False))
+        has_missing = any(not k.startswith("_") and not pathlib.Path(k).exists() for k in state)
+        if updates or deletes or has_missing or clear_backoff_before is not None:
+            try:
+                save_state(
+                    state_path,
+                    updates,
+                    deletes=deletes,
+                    prune_missing=True,
+                    clear_backoff_if_before=clear_backoff_before,
+                )
+            except Exception:
+                pass
+    elif args.prune_days > 0 and not args.quiet:
+        would_prune = prune_synced_sessions(args.agent, state, args.prune_days, dry_run=True)
+        if would_prune:
+            print(f"[dry-run] would prune {len(would_prune)} synced {args.agent} session(s) older than {args.prune_days:g}d")
 
     if not args.quiet:
         print(

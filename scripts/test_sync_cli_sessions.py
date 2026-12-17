@@ -910,6 +910,124 @@ class TestSyncCliSessions(unittest.TestCase):
             self.assertEqual(traces[0]["body"]["metadata"]["credits"], 0.15)
             self.assertEqual(gens[0]["body"]["model"], "kiro-cli/claude-opus-5.5")
 
+    def test_exponential_backoff_schedule_and_active_check(self):
+        self.assertEqual(self.mod.backoff_delay_secs(1), 3600)
+        self.assertEqual(self.mod.backoff_delay_secs(2), 7200)
+        self.assertEqual(self.mod.backoff_delay_secs(3), 14400)
+        self.assertEqual(self.mod.backoff_delay_secs(5), 57600)
+        self.assertEqual(self.mod.backoff_delay_secs(6), 86400)
+        self.assertEqual(self.mod.backoff_delay_secs(10), 86400)
+
+        now = 1_700_000_000.0
+        state = {}
+        self.assertEqual(self.mod.is_backoff_active(state, now=now), (False, 0.0))
+        state["_backoff"] = self.mod.next_backoff_entry(state, now=now)
+        self.assertEqual(state["_backoff"]["consecutive_failures"], 1)
+        active, rem = self.mod.is_backoff_active(state, now=now + 600)
+        self.assertTrue(active)
+        self.assertAlmostEqual(rem, 3000.0)
+        self.assertEqual(self.mod.is_backoff_active(state, now=now + 3601)[0], False)
+
+        # Second failure doubles the delay
+        state["_backoff"] = self.mod.next_backoff_entry(state, now=now + 3601)
+        self.assertEqual(state["_backoff"]["consecutive_failures"], 2)
+        self.assertEqual(state["_backoff"]["delay_secs"], 7200)
+
+    def test_prune_synced_sessions_all_agents_and_safety_invariants(self):
+        now = 1_700_000_000.0
+        old_ts = now - 35 * 86400
+        fresh_ts = now - 5 * 86400
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            roots = {
+                "kiro": base / "kiro",
+                "claude": base / "claude",
+                "codex": base / "codex",
+                "agy": base / "agy",
+            }
+            # Intentionally omit creating codex dir in first check to verify missing agent dirs are skipped
+            (roots["kiro"] / "h1" / "sess_old_synced").mkdir(parents=True)
+            k_old = roots["kiro"] / "h1" / "sess_old_synced" / "messages.jsonl"
+            k_old.write_text("{}\n")
+            os.utime(k_old, (old_ts, old_ts))
+
+            (roots["kiro"] / "h1" / "sess_old_unsynced").mkdir(parents=True)
+            k_unsynced = roots["kiro"] / "h1" / "sess_old_unsynced" / "messages.jsonl"
+            k_unsynced.write_text("{}\n")
+            os.utime(k_unsynced, (old_ts, old_ts))
+
+            (roots["kiro"] / "h1" / "sess_fresh_synced").mkdir(parents=True)
+            k_fresh = roots["kiro"] / "h1" / "sess_fresh_synced" / "messages.jsonl"
+            k_fresh.write_text("{}\n")
+            os.utime(k_fresh, (fresh_ts, fresh_ts))
+
+            (roots["claude"] / "proj").mkdir(parents=True)
+            c_old = roots["claude"] / "proj" / "s1.jsonl"
+            c_old.write_text("{}\n")
+            c_sub = roots["claude"] / "proj" / "s1" / "subagents"
+            c_sub.mkdir(parents=True)
+            c_sub_f = c_sub / "agent-1.jsonl"
+            c_sub_f.write_text("{}\n")
+            os.utime(c_old, (old_ts, old_ts))
+            os.utime(c_sub_f, (old_ts, old_ts))
+
+            roots["agy"].mkdir(parents=True)
+            a_old = roots["agy"] / "conv1.db"
+            a_wal = roots["agy"] / "conv1.db-wal"
+            a_old.write_bytes(b"db")
+            a_wal.write_bytes(b"wal")
+            os.utime(a_old, (old_ts, old_ts))
+            os.utime(a_wal, (old_ts, old_ts))
+
+            state = {}
+            for p in (k_old, k_fresh, c_old, a_old):
+                self.mod.mark_synced(p, state)
+
+            # dry_run deletes nothing
+            dry = self.mod.prune_synced_sessions("all", state, 30, roots=roots, now=now, dry_run=True)
+            self.assertEqual(len(dry), 3)
+            self.assertTrue(k_old.exists() and c_old.exists() and a_old.exists())
+
+            # non-finite prune_days must never delete anything
+            self.assertEqual(self.mod.prune_synced_sessions("all", state, float("nan"), roots=roots, now=now), [])
+            self.assertEqual(self.mod.prune_synced_sessions("all", state, float("inf"), roots=roots, now=now), [])
+            self.assertTrue(k_old.exists())
+
+            # real run deletes only old + synced sessions
+            pruned = self.mod.prune_synced_sessions("all", state, 30, roots=roots, now=now, dry_run=False)
+            self.assertEqual(len(pruned), 3)
+            self.assertFalse((roots["kiro"] / "h1" / "sess_old_synced").exists())
+            self.assertTrue(k_unsynced.exists())
+            self.assertTrue(k_fresh.exists())
+            self.assertFalse(c_old.exists())
+            self.assertFalse((roots["claude"] / "proj" / "s1").exists())
+            self.assertFalse(a_old.exists())
+            self.assertFalse(a_wal.exists())
+
+            # save_state prunes missing file keys, respects clear_backoff_if_before against fresher concurrent backoff
+            state_path = base / "state.json"
+            state_path.write_text(json.dumps({
+                str(k_old): [1, 2],
+                str(k_fresh): state[str(k_fresh)],
+                "_backoff": {"consecutive_failures": 1, "next_retry_at": now + 3600},
+            }))
+            self.mod.save_state(state_path, {}, prune_missing=True, clear_backoff_if_before=now)
+            saved = json.loads(state_path.read_text())
+            self.assertNotIn(str(k_old), saved)
+            self.assertIn("_backoff", saved)  # fresher backoff preserved
+            self.assertIn(str(k_fresh), saved)
+
+            self.mod.save_state(state_path, {}, clear_backoff_if_before=now + 3601)
+            saved2 = json.loads(state_path.read_text())
+            self.assertNotIn("_backoff", saved2)  # expired backoff cleared
+
+            # clock-jump guard: remaining > 24h is treated as expired
+            self.assertEqual(
+                self.mod.is_backoff_active({"_backoff": {"next_retry_at": now + 200_000}}, now=now),
+                (False, 0.0),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

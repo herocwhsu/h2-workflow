@@ -160,6 +160,7 @@ class TestOutsideAgentTimeout(unittest.TestCase):
             unittest.mock.patch.object(self.mod, "save_state"),
             unittest.mock.patch.object(self.mod, "_log_attempt"),
             unittest.mock.patch.object(self.mod, "_log_outside_run", side_effect=fake_log_run),
+            unittest.mock.patch.object(self.mod, "_spawn_kiro_langfuse_sync") as mock_sync,
         ):
             rc = self.mod.main([
                 "run", "--purpose", "delegate", "--from", "gemini",
@@ -168,6 +169,15 @@ class TestOutsideAgentTimeout(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen, {"name": "kiro-cli:claude", "tier": "better", "model": None})
         self.assertEqual(logged.get("model"), "claude-opus-5.5")
+        mock_sync.assert_called_once()
+
+    def test_spawn_kiro_langfuse_sync_respects_disable_env(self):
+        with (
+            unittest.mock.patch.dict("os.environ", {"LANGFUSE_DISABLE": "1"}),
+            unittest.mock.patch("subprocess.Popen") as mock_popen,
+        ):
+            self.mod._spawn_kiro_langfuse_sync()
+        mock_popen.assert_not_called()
 
 
 class TestStatusKiroModels(unittest.TestCase):

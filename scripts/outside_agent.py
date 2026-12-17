@@ -1116,6 +1116,36 @@ def _session_id() -> str | None:
     return os.environ.get("CLAUDE_CODE_SESSION_ID") or None
 
 
+def _spawn_kiro_langfuse_sync() -> None:
+    """Fire-and-forget Langfuse sync + 30-day recycling for kiro-cli sessions. Never raises."""
+    if os.environ.get("LANGFUSE_DISABLE") == "1":
+        return
+    sync_script = Path(__file__).resolve().with_name("sync-cli-sessions.py")
+    if not sync_script.is_file():
+        return
+    prune_days = os.environ.get("LANGFUSE_PRUNE_DAYS", "30").strip() or "30"
+    try:
+        subprocess.Popen(
+            [
+                sys.executable,
+                str(sync_script),
+                "--agent",
+                "kiro",
+                "--since-hours",
+                "168",
+                "--prune-days",
+                prune_days,
+                "--quiet",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
 def _log_outside_run(
     name: str,
     family: str,
@@ -1321,6 +1351,8 @@ def cmd_run(a: argparse.Namespace) -> int:
                 model=resolved_model,
             )
             raise
+        if KINDS[name].runner == "kiro-cli":
+            _spawn_kiro_langfuse_sync()
         elapsed_ms = int((time.monotonic() - started) * 1000)
         result = {
             "ok": "ok",
