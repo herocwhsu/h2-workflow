@@ -310,31 +310,10 @@ def _read_kiro_proxy_key(env: dict[str, str]) -> str:
     for var in ("KIRO_ACP_API_KEY", "KIRO_PROXY_KEY"):
         if env.get(var):
             return env[var]
-    if shutil.which("secret-tool", path=env.get("PATH")):
-        try:
-            r = subprocess.run(
-                ["secret-tool", "lookup", "service", "agent-skills-setup:kiro-gateway", "username", "proxy-key"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                return r.stdout.strip()
-        except OSError:
-            pass
-    if shutil.which("security", path=env.get("PATH")):
-        try:
-            r = subprocess.run(
-                ["security", "find-generic-password", "-s", "agent-skills-setup:kiro-gateway", "-a", "proxy-key", "-w"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                return r.stdout.strip()
-        except OSError:
-            pass
-    return ""
+    try:
+        return credstore.get("kiro-gateway", "proxy-key") or ""
+    except credstore.CredError:
+        return ""
 
 
 def _agy_trusted(cwd: str | None) -> bool:
@@ -716,6 +695,10 @@ SANDBOX_SKIP_NAMES = (".git",)
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+_CRED_DIR = str(Path(__file__).resolve().parent / "credentials")
+if _CRED_DIR not in sys.path:
+    sys.path.insert(0, _CRED_DIR)
+import credstore  # noqa: E402
 from outside_agent_sandbox import (  # noqa: E402,F401
     _GIT_LOCATION_VARS,
     _clean_git_env,

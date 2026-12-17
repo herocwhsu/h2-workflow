@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import platform
 import re
@@ -81,6 +82,18 @@ def estimate_cost_usd(
     return 0.0
 
 
+LEGACY_KEY_EXPRS = (
+    '!security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w',
+    "!secret-tool lookup service agent-skills-setup:kiro-gateway username proxy-key",
+    "!secret-tool lookup service agent-skills-setup:kiro-gateway account proxy-key",
+)
+
+
+def _agent_cred_expr() -> str:
+    agent_dir = os.environ.get("PI_CODING_AGENT_DIR") or str(pathlib.Path.home() / ".pi" / "agent")
+    return f"!{agent_dir}/bin/agent-cred get kiro-gateway proxy-key"
+
+
 def detect_key_expr(mode: str = "auto") -> str:
     resolved_mode = mode
     if resolved_mode == "auto":
@@ -91,10 +104,8 @@ def detect_key_expr(mode: str = "auto") -> str:
         else:
             resolved_mode = "env"
 
-    if resolved_mode == "keychain":
-        return '!security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w'
-    if resolved_mode == "secret-tool":
-        return "!secret-tool lookup service agent-skills-setup:kiro-gateway username proxy-key"
+    if resolved_mode in ("keychain", "secret-tool"):
+        return _agent_cred_expr()
     if resolved_mode == "env":
         return "$KIRO_PROXY_KEY"
     raise ValueError(f"Invalid key_mode: {mode} (expected auto|keychain|secret-tool|env)")

@@ -10,7 +10,7 @@ import shutil
 import subprocess
 from typing import Any, Optional
 
-from .catalog import detect_key_expr, load_catalog
+from .catalog import LEGACY_KEY_EXPRS, detect_key_expr, load_catalog
 from .cli_hooks import reconcile_agy_hooks, reconcile_grouped_cli_hooks
 from .io_utils import (
     DanglingSymlinkError,
@@ -105,7 +105,7 @@ def reconcile_models(
 
         updated = json.loads(json.dumps(existing))
         auto_key_expr = detect_key_expr("auto")
-        managed_key_exprs = {auto_key_expr, auto_key_expr.replace(" username ", " account ")}
+        managed_key_exprs = {auto_key_expr, *LEGACY_KEY_EXPRS}
         removed_any = False
         for name, cfg in catalog_providers.items():
             if name not in updated["providers"]:

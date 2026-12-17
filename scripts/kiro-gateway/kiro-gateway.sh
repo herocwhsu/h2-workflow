@@ -13,6 +13,7 @@ PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 STATE_FILE="${KIRO_GATEWAY_STATE_FILE:-$PI_AGENT_DIR/kiro-gateway.state}"
 FORK_REMOTE="${KIRO_GATEWAY_FORK_REMOTE:-git@github.com:herocwhsu/kiro-gateway.git}"
 CANONICAL_DIR="${CANONICAL_DIR:-$PI_AGENT_DIR/kiro-gateway}"
+AGENT_CRED="${AGENT_CRED:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../credentials" && pwd)/agent-cred}"
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -79,7 +80,7 @@ rc_file_path() {
   esac
 }
 
-# Stores the proxy key in the OS keychain (or headless fallback) and echoes the
+# Stores the proxy key through agent-cred and echoes the
 # shell snippet that reads it back at runtime. Notes go to stderr so stdout is
 # exactly the read command.
 store_proxy_key() {
@@ -101,51 +102,31 @@ store_proxy_key() {
     fi
   fi
 
-  if command -v security &>/dev/null; then
-    if [[ "$do_store" == "1" ]]; then
-      security delete-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" >/dev/null 2>&1 || true
-      security add-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w "$proxy_key"
-    fi
-    echo '$(security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w 2>/dev/null)'
-  elif command -v secret-tool &>/dev/null; then
-    if [[ "$do_store" == "1" ]]; then
-      echo -n "$proxy_key" | secret-tool store --label="kiro-gateway proxy-key" \
-        service "agent-skills-setup:kiro-gateway" username "proxy-key"
-    fi
-    echo '$(secret-tool lookup service "agent-skills-setup:kiro-gateway" username "proxy-key" 2>/dev/null)'
-  else
-    if [[ "$do_store" == "1" ]]; then
-      local key_file="$HOME/.kiro-gateway-proxy-key.sh" key_tmp
-      key_tmp="$(umask 077; mktemp "$HOME/.kiro-gateway-proxy-key.XXXXXX")"
-      printf 'export KIRO_PROXY_KEY=%q\n' "$proxy_key" > "$key_tmp"
-      chmod 600 "$key_tmp"
-      mv -f "$key_tmp" "$key_file"
-      local rc="$HOME/.zshrc.local" src_line
-      src_line="$(printf '[ -f %q ] && source %q' "$key_file" "$key_file")"
-      grep -qxF "$src_line" "$rc" 2>/dev/null || printf '%s\n' "$src_line" >> "$rc"
-      echo "  Note: no keychain available — key written to $key_file (chmod 600) and sourced from ~/.zshrc.local (headless fallback)" >&2
-    fi
-    echo "\${KIRO_PROXY_KEY}"
+  if [[ "$do_store" == "1" ]]; then
+    printf '%s' "$proxy_key" | "$AGENT_CRED" put kiro-gateway proxy-key
   fi
+  echo '$("${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/bin/agent-cred" get kiro-gateway proxy-key 2>/dev/null)'
 }
 
-BLOCK_START="# >>> agent-skills-setup kiro-gateway >>>"
-BLOCK_END="# <<< agent-skills-setup kiro-gateway <<<"
+BLOCK_START="# >>> pi-workflow kiro-gateway >>>"
+BLOCK_END="# <<< pi-workflow kiro-gateway <<<"
+LEGACY_BLOCK_START="# >>> agent-skills-setup kiro-gateway >>>"
+LEGACY_BLOCK_END="# <<< agent-skills-setup kiro-gateway <<<"
 
 # Read the current block body (lines between sentinels), if any.
 _read_block() {
   local rc="$1"
   [[ -f "$rc" ]] || return 0
-  awk -v s="$BLOCK_START" -v e="$BLOCK_END" '
-    $0==s {inb=1; next} $0==e {inb=0; next} inb {print}' "$rc"
+  awk -v s="$BLOCK_START" -v e="$BLOCK_END" -v ls="$LEGACY_BLOCK_START" -v le="$LEGACY_BLOCK_END" '
+    $0==s || $0==ls {inb=1; next} $0==e || $0==le {inb=0; next} inb {print}' "$rc"
 }
 
 # Rewrite the rc file with a new block body (may be empty → block removed).
 _write_block() {
   local rc="$1" body="$2" tmp
   tmp="$(mktemp)"
-  awk -v s="$BLOCK_START" -v e="$BLOCK_END" '
-    $0==s {inb=1; next} $0==e {inb=0; next} !inb {print}' "$rc" 2>/dev/null > "$tmp"
+  awk -v s="$BLOCK_START" -v e="$BLOCK_END" -v ls="$LEGACY_BLOCK_START" -v le="$LEGACY_BLOCK_END" '
+    $0==s || $0==ls {inb=1; next} $0==e || $0==le {inb=0; next} !inb {print}' "$rc" 2>/dev/null > "$tmp"
   if [[ -n "$body" ]]; then
     { echo "$BLOCK_START"; printf '%s\n' "$body"; echo "$BLOCK_END"; } >> "$tmp"
   fi
@@ -379,10 +360,10 @@ start_container() {
 # ---------------------------------------------------------------------------
 
 read_proxy_key() {
-  if command -v security &>/dev/null; then
-    security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w 2>/dev/null
-  elif command -v secret-tool &>/dev/null; then
-    secret-tool lookup service "agent-skills-setup:kiro-gateway" username "proxy-key" 2>/dev/null
+  local k
+  k="$("$AGENT_CRED" get kiro-gateway proxy-key 2>/dev/null || true)"
+  if [[ -n "$k" ]]; then
+    printf '%s' "$k"
   elif [[ -n "${KIRO_PROXY_KEY:-}" ]]; then
     printf '%s' "$KIRO_PROXY_KEY"
   fi
@@ -591,7 +572,7 @@ cmd_uninstall() {
   done < <(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^kiro-gateway:' || true)
   rm -f "$HOME/.env.kiro-gateway" "$STATE_FILE" "$HOME/.kiro-gateway-proxy-key.sh"
   echo "Removed container, images, env file and state."
-  echo "Kept (remove manually if unwanted): macOS Keychain/secret-tool item agent-skills-setup:kiro-gateway,"
+  echo "Kept (remove manually if unwanted): the credential kiro-gateway/proxy-key (`agent-cred delete kiro-gateway proxy-key`),"
   echo "  shell aliases (claude-kiro/codex-kiro/hermes-kiro), ~/kiro-gateway-logs, ~/.hermes/.env key."
 }
 

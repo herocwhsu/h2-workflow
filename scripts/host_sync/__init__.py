@@ -1,6 +1,7 @@
 """Modular host setup and catalog utilities for pi-workflow."""
 
 from .catalog import (
+    LEGACY_KEY_EXPRS,
     detect_key_expr,
     estimate_cost_usd,
     get_outside_agent_models,
@@ -32,6 +33,7 @@ from .shell_env import (
 )
 
 __all__ = [
+    "LEGACY_KEY_EXPRS",
     "DanglingSymlinkError",
     "EXTERNAL_SKILLS_DIRNAME",
     "FENCE_END",

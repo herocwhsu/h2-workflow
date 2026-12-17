@@ -159,22 +159,6 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         self.assertIn("rmi kiro-gateway:bbb", calls)
         self.assertNotIn("rmi other:1", calls)
 
-    def test_key_file_is_not_written_through_a_symlink_and_source_line_survives_odd_home(self):
-        victim = self.root / "victim.rc"
-        victim.write_text("keep me\n")
-        (self.home / ".kiro-gateway-proxy-key.sh").symlink_to(victim)
-        body = """
-        command() { if [[ "$2" == "security" || "$2" == "secret-tool" ]]; then return 1; fi; builtin command "$@"; }
-        export KIRO_PROXY_KEY=secret
-        store_proxy_key >/dev/null 2>&1
-        """
-        r = self.run_bash(body)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(victim.read_text(), "keep me\n")
-        key_file = self.home / ".kiro-gateway-proxy-key.sh"
-        self.assertFalse(key_file.is_symlink())
-        self.assertIn("secret", key_file.read_text())
-
     def test_logs_dir_is_private_when_container_can_write(self):
         r = self.run_bash('prepare_logs_dir sha1; stat -f %Lp "$HOME/kiro-gateway-logs" 2>/dev/null || stat -c %a "$HOME/kiro-gateway-logs"')
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -188,24 +172,46 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         self.assertEqual(r.stdout.strip().splitlines()[-1], "777")
         self.assertIn("widened", r.stderr)
 
-    def test_headless_key_fallback_writes_private_file_without_duplicate_sourcing(self):
-        body = """
-        security() { return 127; }
-        command() { if [[ "$2" == "security" || "$2" == "secret-tool" ]]; then return 1; fi; builtin command "$@"; }
-        export KIRO_PROXY_KEY='k"ey $(touch /tmp/pwned-by-test)'
-        store_proxy_key >/dev/null 2>&1
-        store_proxy_key >/dev/null 2>&1
-        stat -f %Lp "$HOME/.kiro-gateway-proxy-key.sh" 2>/dev/null || stat -c %a "$HOME/.kiro-gateway-proxy-key.sh"
-        grep -c "kiro-gateway-proxy-key.sh" "$HOME/.zshrc.local"
-        """
-        r = self.run_bash(body)
+    def agent_cred_env(self):
+        return {"AGENT_CRED_BACKENDS": "file"}
+
+    def test_store_proxy_key_stores_through_agent_cred_and_emits_the_resolver_snippet(self):
+        r = self.run_bash("export KIRO_PROXY_KEY='k\"ey $(touch /tmp/pwned-by-test)'\nstore_proxy_key 2>/dev/null", self.agent_cred_env())
         self.assertEqual(r.returncode, 0, r.stderr)
-        lines = r.stdout.strip().splitlines()
-        self.assertEqual(lines[-2], "600")
-        self.assertEqual(lines[-1], "1")
+        self.assertIn("agent-cred", r.stdout)
+        self.assertIn("get kiro-gateway proxy-key", r.stdout)
+        self.assertNotIn("security", r.stdout)
+        self.assertNotIn("k\"ey", r.stdout)
+        import json
+        stored = json.loads((self.home / ".pi" / "agent" / "credentials.json").read_text())
+        self.assertEqual(stored, {"common.agents:kiro-gateway:proxy-key": 'k"ey $(touch /tmp/pwned-by-test)'})
         self.assertFalse(pathlib.Path("/tmp/pwned-by-test").exists())
-        sourced = subprocess.run(["bash", "-c", f'source "{self.home}/.kiro-gateway-proxy-key.sh"; printf %s "$KIRO_PROXY_KEY"'], capture_output=True, text=True)
-        self.assertEqual(sourced.stdout, 'k"ey $(touch /tmp/pwned-by-test)')
+
+    def test_store_proxy_key_never_overwrites_an_existing_key_with_the_prompt_default(self):
+        import json
+        cred = self.home / ".pi" / "agent" / "credentials.json"
+        cred.write_text(json.dumps({"agent-skills-setup:kiro-gateway:proxy-key": "real"}))
+        r = self.run_bash("unset KIRO_PROXY_KEY\nstore_proxy_key >/dev/null 2>&1", self.agent_cred_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(cred.read_text()), {"agent-skills-setup:kiro-gateway:proxy-key": "real"})
+
+    def test_setup_alias_replaces_a_legacy_fenced_block_with_the_neutral_one(self):
+        rc = self.home / ".zshrc"
+        rc.write_text(
+            "export A=1\n# >>> agent-skills-setup kiro-gateway >>>\n"
+            "alias claude-kiro='old $(security find-generic-password -s \"agent-skills-setup:kiro-gateway\")'\n"
+            "# <<< agent-skills-setup kiro-gateway <<<\nexport B=2\n"
+        )
+        env = {**self.agent_cred_env(), "SHELL": "/bin/zsh", "KIRO_PROXY_KEY": "k"}
+        r = self.run_bash("cmd_setup_alias >/dev/null 2>&1", env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = rc.read_text()
+        self.assertNotIn("agent-skills-setup", text)
+        self.assertNotIn("security find-generic-password", text)
+        self.assertEqual(text.count("# >>> pi-workflow kiro-gateway >>>"), 1)
+        self.assertIn("get kiro-gateway proxy-key", text)
+        self.assertIn("export A=1", text)
+        self.assertIn("export B=2", text)
 
 
 if __name__ == "__main__":

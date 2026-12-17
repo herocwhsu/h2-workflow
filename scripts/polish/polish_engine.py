@@ -35,13 +35,22 @@ def _repo_id(start: str) -> str:
 
 import site
 
-_KEYCHAIN_PREFIX = _repo_id(__file__)
-_GEMINI_SVC = f"{_KEYCHAIN_PREFIX}:gemini"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "credentials"))
+import credstore  # noqa: E402
+
+_LEGACY_RUNTIME_ID = _repo_id(__file__)
+
+
+def _stored_credential(slug: str, user: str) -> str | None:
+    try:
+        return credstore.get(slug, user)
+    except credstore.CredError:
+        return None
 
 
 def _runtime_dirs() -> list[Path]:
     primary = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent")
-    legacy = Path.home() / f".{_KEYCHAIN_PREFIX}"
+    legacy = Path.home() / f".{_LEGACY_RUNTIME_ID}"
     return [primary] if primary == legacy else [primary, legacy]
 
 
@@ -235,51 +244,7 @@ class AnthropicKeychainProvider(AuthProvider):
                     if user != "default":
                         break
 
-            svc = f"{_KEYCHAIN_PREFIX}:anthropic"
-            try:
-                result = subprocess.run(
-                    [
-                        "security",
-                        "find-generic-password",
-                        "-s",
-                        svc,
-                        "-a",
-                        user,
-                        "-w",
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    return result.stdout.strip()
-            except FileNotFoundError:
-                pass
-
-            try:
-                result = subprocess.run(
-                    [
-                        "secret-tool",
-                        "lookup",
-                        "service",
-                        svc,
-                        "username",
-                        user,
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    return result.stdout.strip()
-            except FileNotFoundError:
-                pass
-
-            for rt_dir in _runtime_dirs():
-                fb = rt_dir / "credentials.json"
-                if fb.exists():
-                    data = json.loads(fb.read_text())
-                    val = data.get(f"{svc}:{user}")
-                    if val:
-                        return val
+            return _stored_credential("anthropic", user)
         except Exception:
             pass
         return None
@@ -305,50 +270,7 @@ class GeminiKeychainProvider(AuthProvider):
                     if user != "default":
                         break
 
-            try:
-                result = subprocess.run(
-                    [
-                        "security",
-                        "find-generic-password",
-                        "-s",
-                        _GEMINI_SVC,
-                        "-a",
-                        user,
-                        "-w",
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    return result.stdout.strip()
-            except FileNotFoundError:
-                pass
-
-            try:
-                result = subprocess.run(
-                    [
-                        "secret-tool",
-                        "lookup",
-                        "service",
-                        _GEMINI_SVC,
-                        "username",
-                        user,
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    return result.stdout.strip()
-            except FileNotFoundError:
-                pass
-
-            for rt_dir in _runtime_dirs():
-                fb = rt_dir / "credentials.json"
-                if fb.exists():
-                    data = json.loads(fb.read_text())
-                    val = data.get(f"{_GEMINI_SVC}:{user}")
-                    if val:
-                        return val
+            return _stored_credential("gemini", user)
         except Exception:
             pass
         return None
@@ -442,6 +364,6 @@ def polish(text: str, providers: list[AuthProvider]) -> str | None:
         # google-genai accepts only an API key for the Gemini API; OAuth sessions
         # (e.g. Antigravity's) work only in Vertex AI mode.
         write_engine_error_hint_once(
-            "no Gemini API key: set GEMINI_API_KEY or store one as agent-skills-setup:gemini"
+            "no Gemini API key: set GEMINI_API_KEY or store one with: agent-cred put gemini <user>"
         )
     return None

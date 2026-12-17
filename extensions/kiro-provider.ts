@@ -13,6 +13,7 @@
 
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
@@ -52,9 +53,10 @@ export function detectKiroKeyExpr(mode = process.env.PI_KIRO_KEY_MODE || "auto")
 	}
 	switch (resolved) {
 		case "keychain":
-			return '!security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w';
-		case "secret-tool":
-			return "!secret-tool lookup service agent-skills-setup:kiro-gateway username proxy-key";
+		case "secret-tool": {
+			const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+			return `!${agentDir}/bin/agent-cred get kiro-gateway proxy-key`;
+		}
 		case "env":
 		default:
 			return "$KIRO_PROXY_KEY";

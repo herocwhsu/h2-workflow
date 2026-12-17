@@ -20,6 +20,7 @@ PID_FILE="$AGENT_DIR/kiro-acp.pid"
 LOG_FILE="$AGENT_DIR/kiro-acp.log"
 PORT="${KIRO_ACP_PORT:-7789}"
 HOST="127.0.0.1"
+AGENT_CRED="${AGENT_CRED:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../credentials" && pwd)/agent-cred}"
 
 read_proxy_key() {
   if [[ -n "${KIRO_ACP_API_KEY:-}" ]]; then
@@ -31,16 +32,12 @@ read_proxy_key() {
     return 0
   fi
   local k=""
-  if command -v security >/dev/null 2>&1; then
-    k="$(security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w 2>/dev/null || true)"
-  elif command -v secret-tool >/dev/null 2>&1; then
-    k="$(secret-tool lookup service "agent-skills-setup:kiro-gateway" username "proxy-key" 2>/dev/null || true)"
-  fi
+  k="$("$AGENT_CRED" get kiro-gateway proxy-key 2>/dev/null || true)"
   if [[ -n "$k" ]]; then
     printf '%s' "$k"
     return 0
   fi
-  echo "error: set KIRO_ACP_API_KEY or KIRO_PROXY_KEY (or store key in macOS Keychain)" >&2
+  echo "error: set KIRO_ACP_API_KEY or KIRO_PROXY_KEY (or store it with: agent-cred put kiro-gateway proxy-key)" >&2
   return 1
 }
 

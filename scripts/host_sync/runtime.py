@@ -13,7 +13,7 @@ import tempfile
 import uuid
 
 LEGACY_RUNTIME_DIRNAME = ".agent-skills-setup"
-LEGACY_RUNTIME_FILES = ("config.sh", "outside-agents.conf", "credentials.json")
+LEGACY_RUNTIME_FILES = ("config.sh", "outside-agents.conf", "credentials.json", "kiro-gateway.state")
 REQUIREMENTS_FILENAME = "requirements-runtime.txt"
 VENV_STAMP = ".requirements.sha256"
 _PIP_TIMEOUT_S = 300

@@ -15,6 +15,7 @@ if _SCRIPTS_DIR not in sys.path:
 
 from host_sync import (  # noqa: E402
     DanglingSymlinkError,
+    LEGACY_KEY_EXPRS,
     STATE_FILENAME,
     SyncLockTimeout,
     WORKFLOW_ENV_FILENAME,

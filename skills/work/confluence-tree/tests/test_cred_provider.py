@@ -45,51 +45,52 @@ def test_env_provider_returns_none_for_empty_string(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# ConfluenceConfigKeychainProvider — file fallback (pure Python, no subprocess)
+# ConfluenceConfigKeychainProvider — shared credential store (file backend here)
 # ---------------------------------------------------------------------------
 
 
-def test_keychain_provider_reads_from_credentials_json(tmp_path, monkeypatch):
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_CRED_BACKENDS", "file")
+    return tmp_path / "credentials.json"
+
+
+def test_keychain_provider_reads_the_primary_namespace(store):
     import cred_provider
 
-    creds_file = tmp_path / "credentials.json"
-    svc = "agent-skills-setup:confluence-https---example-com"
-    creds_file.write_text(json.dumps({f"{svc}:testuser": "kc-pass"}))
-    monkeypatch.setattr(cred_provider, "_FALLBACK_STORE", str(creds_file))
-    # skip subprocess by making both platform commands raise FileNotFoundError
-    monkeypatch.setattr(
-        cred_provider.subprocess,
-        "run",
-        mock.Mock(side_effect=FileNotFoundError()),
-    )
+    store.write_text(json.dumps({"common.agents:confluence-https---example-com:testuser": "kc-pass"}))
     p = cred_provider.ConfluenceConfigKeychainProvider("https://example.com", "testuser")
     assert p.credential() == "kc-pass"
 
 
-def test_keychain_provider_returns_none_when_file_missing(tmp_path, monkeypatch):
+def test_keychain_provider_still_reads_the_legacy_namespace(store):
     import cred_provider
 
-    monkeypatch.setattr(cred_provider, "_FALLBACK_STORE", str(tmp_path / "no.json"))
-    monkeypatch.setattr(
-        cred_provider.subprocess,
-        "run",
-        mock.Mock(side_effect=FileNotFoundError()),
-    )
+    store.write_text(json.dumps({"agent-skills-setup:confluence-https---example-com:testuser": "old-pass"}))
+    p = cred_provider.ConfluenceConfigKeychainProvider("https://example.com", "testuser")
+    assert p.credential() == "old-pass"
+
+
+def test_keychain_provider_returns_none_when_file_missing(store):
+    import cred_provider
+
     p = cred_provider.ConfluenceConfigKeychainProvider("https://example.com", "user")
     assert p.credential() is None
 
 
-def test_keychain_provider_returns_none_when_key_missing(tmp_path, monkeypatch):
+def test_keychain_provider_returns_none_when_key_missing(store):
     import cred_provider
 
-    creds_file = tmp_path / "credentials.json"
-    creds_file.write_text(json.dumps({"unrelated:user": "other"}))
-    monkeypatch.setattr(cred_provider, "_FALLBACK_STORE", str(creds_file))
-    monkeypatch.setattr(
-        cred_provider.subprocess,
-        "run",
-        mock.Mock(side_effect=FileNotFoundError()),
-    )
+    store.write_text(json.dumps({"unrelated:user": "other"}))
+    p = cred_provider.ConfluenceConfigKeychainProvider("https://example.com", "user")
+    assert p.credential() is None
+
+
+def test_keychain_provider_returns_none_when_the_store_is_unreadable(store):
+    import cred_provider
+
+    store.write_text("{not json")
     p = cred_provider.ConfluenceConfigKeychainProvider("https://example.com", "user")
     assert p.credential() is None
 
@@ -99,44 +100,27 @@ def test_keychain_provider_returns_none_when_key_missing(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_credential_uses_env_first(monkeypatch, tmp_path):
+def test_resolve_credential_uses_env_first(monkeypatch, store):
     monkeypatch.setenv("CONFLUENCE_PASS", "env-pass")
     import cred_provider
 
-    monkeypatch.setattr(cred_provider, "_FALLBACK_STORE", str(tmp_path / "no.json"))
     assert cred_provider.resolve_credential("https://example.com", "user") == "env-pass"
 
 
-def test_resolve_credential_falls_through_to_keychain(monkeypatch, tmp_path):
+def test_resolve_credential_falls_through_to_the_store(monkeypatch, store):
     import cred_provider
 
-    creds_file = tmp_path / "credentials.json"
-    svc = "agent-skills-setup:confluence-https---example-com"
-    creds_file.write_text(json.dumps({f"{svc}:user": "kc-pass"}))
-    monkeypatch.setattr(cred_provider, "_FALLBACK_STORE", str(creds_file))
-    monkeypatch.setattr(
-        cred_provider.subprocess,
-        "run",
-        mock.Mock(side_effect=FileNotFoundError()),
-    )
+    monkeypatch.delenv("CONFLUENCE_PASS", raising=False)
+    store.write_text(json.dumps({"common.agents:confluence-https---example-com:user": "kc-pass"}))
     assert cred_provider.resolve_credential("https://example.com", "user") == "kc-pass"
 
 
-def test_resolve_credential_returns_none_when_all_fail(monkeypatch, tmp_path):
+def test_resolve_credential_returns_none_when_all_fail(monkeypatch, store):
     import cred_provider
 
-    monkeypatch.setattr(cred_provider, "_FALLBACK_STORE", str(tmp_path / "no.json"))
-    monkeypatch.setattr(
-        cred_provider.subprocess,
-        "run",
-        mock.Mock(side_effect=FileNotFoundError()),
-    )
+    monkeypatch.delenv("CONFLUENCE_PASS", raising=False)
     assert cred_provider.resolve_credential("https://example.com", "user") is None
 
-
-# ---------------------------------------------------------------------------
-# Slug helpers
-# ---------------------------------------------------------------------------
 
 
 def test_slugify_url():
@@ -158,4 +142,4 @@ def test_bare_host_gets_https_prefix():
     import cred_provider
 
     p = cred_provider.ConfluenceConfigKeychainProvider("example.com", "user")
-    assert "https---example-com" in p._svc_key
+    assert "https---example-com" in p._slug

@@ -10,29 +10,23 @@ Mirrors the AuthProvider pattern in polish_engine.py.
 
 from __future__ import annotations
 
-import json
 import os
 import re
-import subprocess
+import sys
 from pathlib import Path
 
-def _repo_id(start: str) -> str:
-    """Repo id from the nearest .skills-repo-id at or above `start`.
 
-    Mirrors _skills_repo_id in lib/lib.sh. Two repos installed on one machine
-    must not share a keychain prefix; absent a marker, keep the historical name
-    so a pre-marker host is unaffected.
-    """
-    d = Path(start).resolve()
-    for cand in (d, *d.parents):
-        marker = cand / ".skills-repo-id"
-        if marker.is_file():
-            return marker.read_text().split("\n")[0].strip() or "agent-skills-setup"
-    return "agent-skills-setup"
+def _load_credstore():
+    """Import credstore from the pi-workflow checkout this skill lives in."""
+    for parent in Path(__file__).resolve().parents:
+        cand = parent / "scripts" / "credentials"
+        if (cand / "credstore.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            import credstore
 
-
-_KEYCHAIN_PREFIX = _repo_id(__file__)
-_FALLBACK_STORE = os.path.join(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent", "credentials.json")
+            return credstore
+    return None
 
 
 def _slugify_url(url: str) -> str:
@@ -77,7 +71,7 @@ class ConfluenceEnvProvider(ConfluenceCredentialProvider):
 
 
 class ConfluenceConfigKeychainProvider(ConfluenceCredentialProvider):
-    """Read password/PAT from the agent-skills-setup platform keychain.
+    """Read password/PAT from the shared credential store (keychain, secret-tool or credentials.json).
 
     Replicates the bash workflow in the confluence SKILL.md:
         SLUG=$(service_slug confluence "https://$CONFLUENCE_HOST")
@@ -89,43 +83,15 @@ class ConfluenceConfigKeychainProvider(ConfluenceCredentialProvider):
     def __init__(self, host: str, user: str) -> None:
         base_url = host if host.startswith(("http://", "https://")) else f"https://{host}"
         self._slug = _service_slug("confluence", base_url)
-        self._svc_key = f"{_KEYCHAIN_PREFIX}:{self._slug}"
         self._user = user
 
     def credential(self) -> str | None:
-        try:
-            r = subprocess.run(
-                ["security", "find-generic-password", "-s", self._svc_key, "-a", self._user, "-w"],
-                capture_output=True,
-                text=True,
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                return r.stdout.strip()
-        except FileNotFoundError:
-            pass
-
-        try:
-            r = subprocess.run(
-                ["secret-tool", "lookup", "service", self._svc_key, "username", self._user],
-                capture_output=True,
-                text=True,
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                return r.stdout.strip()
-        except FileNotFoundError:
-            pass
-
-        # Fall back to credentials.json (headless / CI)
-        return self._from_file()
-
-    def _from_file(self) -> str | None:
-        fb = Path(os.path.expanduser(_FALLBACK_STORE))
-        if not fb.exists():
+        store = _load_credstore()
+        if store is None:
             return None
         try:
-            data = json.loads(fb.read_text())
-            return data.get(f"{self._svc_key}:{self._user}") or None
-        except Exception:
+            return store.get(self._slug, self._user)
+        except store.CredError:
             return None
 
 

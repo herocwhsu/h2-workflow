@@ -375,7 +375,7 @@ class TestSyncHost(unittest.TestCase):
             models = json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))
             self.assertIn("custom-local", models["providers"])
             self.assertEqual(models["providers"]["kiro-claude"]["baseUrl"], "http://localhost:7788")
-            self.assertIn("secret-tool", models["providers"]["kiro-claude"]["apiKey"])
+            self.assertIn("/bin/agent-cred get kiro-gateway proxy-key", models["providers"]["kiro-claude"]["apiKey"])
 
             # Non-default apiKey ($KIRO_PROXY_KEY vs auto key) must NOT be pruned
             models["providers"]["kiro-claude"]["apiKey"] = "$CUSTOM_NON_AUTO_KEY"
@@ -425,27 +425,23 @@ class TestSyncHost(unittest.TestCase):
             self.assertIn("models", res_keep["unchanged"])
             self.assertIn("kiro-claude", json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))["providers"])
 
-    def test_prune_also_removes_a_managed_entry_written_with_the_old_account_attribute(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home = self._make_fake_home(tmp)
-            pi_dir = home / ".pi" / "agent"
-            catalog = json.loads((REPO_DIR / "catalog.json").read_text(encoding="utf-8"))
-            base = catalog["providers"]["kiro-claude"]["baseUrl"]
-            old_expr = '!secret-tool lookup service agent-skills-setup:kiro-gateway account proxy-key'
-            (pi_dir / "models.json").write_text(
-                json.dumps({"providers": {"kiro-claude": {"baseUrl": base, "apiKey": old_expr, "models": []}}}),
-                encoding="utf-8",
-            )
-            with unittest.mock.patch.object(
-                sys.modules["host_sync.reconciler"], "detect_key_expr",
-                return_value=old_expr.replace(" account ", " username "),
-            ):
+    def test_prune_also_removes_managed_entries_written_with_any_legacy_key_expression(self):
+        for old_expr in self.mod.LEGACY_KEY_EXPRS:
+            with self.subTest(expr=old_expr), tempfile.TemporaryDirectory() as tmp:
+                home = self._make_fake_home(tmp)
+                pi_dir = home / ".pi" / "agent"
+                catalog = json.loads((REPO_DIR / "catalog.json").read_text(encoding="utf-8"))
+                base = catalog["providers"]["kiro-claude"]["baseUrl"]
+                (pi_dir / "models.json").write_text(
+                    json.dumps({"providers": {"kiro-claude": {"baseUrl": base, "apiKey": old_expr, "models": []}}}),
+                    encoding="utf-8",
+                )
                 res = self.mod.sync_host(
                     repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir,
                     shell_rc=home / ".zshrc", apply=True, install_packages=False,
                 )
-            self.assertIn("models", res["changed"])
-            self.assertNotIn("kiro-claude", json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))["providers"])
+                self.assertIn("models", res["changed"])
+                self.assertNotIn("kiro-claude", json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))["providers"])
 
     def test_malformed_hook_json_warns_and_does_not_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1246,7 +1242,7 @@ class TestSyncHost(unittest.TestCase):
                     "-c",
                     f'import sys; sys.path.insert(0, "{(REPO_DIR / "scripts" / "polish").resolve()}"); '
                     'import polish, polish_engine; '
-                    'print(polish._state_dir()); print(polish_engine._state_dir()); print(polish_engine._KEYCHAIN_PREFIX)',
+                    'print(polish._state_dir()); print(polish_engine._state_dir()); print(polish_engine._LEGACY_RUNTIME_ID)',
                 ],
                 env={**os.environ, "PI_CODING_AGENT_DIR": str(fake_pi)},
                 text=True,
@@ -1680,6 +1676,12 @@ class TestLegacyRuntime(unittest.TestCase):
         res = self._sync()
         self.assertEqual((self.pi / "bin" / "agent-cred").read_text(), "mine")
         self.assertTrue(any("agent-cred" in w for w in res["warnings"]))
+
+    def test_kiro_gateway_state_is_migrated_with_the_other_runtime_files(self):
+        self.legacy.mkdir()
+        (self.legacy / "kiro-gateway.state").write_text("current=abc\n")
+        self._sync()
+        self.assertEqual((self.pi / "kiro-gateway.state").read_text(), "current=abc\n")
 
 
 if __name__ == "__main__":
