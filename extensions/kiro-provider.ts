@@ -54,7 +54,7 @@ export function detectKiroKeyExpr(mode = process.env.PI_KIRO_KEY_MODE || "auto")
 		case "keychain":
 			return '!security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w';
 		case "secret-tool":
-			return "!secret-tool lookup service agent-skills-setup:kiro-gateway account proxy-key";
+			return "!secret-tool lookup service agent-skills-setup:kiro-gateway username proxy-key";
 		case "env":
 		default:
 			return "$KIRO_PROXY_KEY";

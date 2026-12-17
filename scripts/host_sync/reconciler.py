@@ -105,6 +105,7 @@ def reconcile_models(
 
         updated = json.loads(json.dumps(existing))
         auto_key_expr = detect_key_expr("auto")
+        managed_key_exprs = {auto_key_expr, auto_key_expr.replace(" username ", " account ")}
         removed_any = False
         for name, cfg in catalog_providers.items():
             if name not in updated["providers"]:
@@ -116,7 +117,7 @@ def reconcile_models(
             if (
                 isinstance(cur, dict)
                 and cur.get("baseUrl") == default_url
-                and cur.get("apiKey") == auto_key_expr
+                and cur.get("apiKey") in managed_key_exprs
             ):
                 del updated["providers"][name]
                 removed_any = True

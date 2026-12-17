@@ -94,7 +94,7 @@ def detect_key_expr(mode: str = "auto") -> str:
     if resolved_mode == "keychain":
         return '!security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w'
     if resolved_mode == "secret-tool":
-        return "!secret-tool lookup service agent-skills-setup:kiro-gateway account proxy-key"
+        return "!secret-tool lookup service agent-skills-setup:kiro-gateway username proxy-key"
     if resolved_mode == "env":
         return "$KIRO_PROXY_KEY"
     raise ValueError(f"Invalid key_mode: {mode} (expected auto|keychain|secret-tool|env)")

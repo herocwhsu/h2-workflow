@@ -425,6 +425,28 @@ class TestSyncHost(unittest.TestCase):
             self.assertIn("models", res_keep["unchanged"])
             self.assertIn("kiro-claude", json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))["providers"])
 
+    def test_prune_also_removes_a_managed_entry_written_with_the_old_account_attribute(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            catalog = json.loads((REPO_DIR / "catalog.json").read_text(encoding="utf-8"))
+            base = catalog["providers"]["kiro-claude"]["baseUrl"]
+            old_expr = '!secret-tool lookup service agent-skills-setup:kiro-gateway account proxy-key'
+            (pi_dir / "models.json").write_text(
+                json.dumps({"providers": {"kiro-claude": {"baseUrl": base, "apiKey": old_expr, "models": []}}}),
+                encoding="utf-8",
+            )
+            with unittest.mock.patch.object(
+                sys.modules["host_sync.reconciler"], "detect_key_expr",
+                return_value=old_expr.replace(" account ", " username "),
+            ):
+                res = self.mod.sync_host(
+                    repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir,
+                    shell_rc=home / ".zshrc", apply=True, install_packages=False,
+                )
+            self.assertIn("models", res["changed"])
+            self.assertNotIn("kiro-claude", json.loads((pi_dir / "models.json").read_text(encoding="utf-8"))["providers"])
+
     def test_malformed_hook_json_warns_and_does_not_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp) / "home"
