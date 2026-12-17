@@ -1745,6 +1745,48 @@ def _effective_mtime(agent: str, path: pathlib.Path) -> float:
     return mtime
 
 
+def _prune_candidates(kind: str, root: pathlib.Path) -> list[tuple[pathlib.Path, pathlib.Path | None]]:
+    if kind == "kiro":
+        return [(p, p.parent) for p in sorted(root.glob("*/sess_*/messages.jsonl"))]
+    if kind == "claude":
+        return [(p, None) for p in sorted(root.glob("*/*.jsonl"))]
+    if kind == "codex":
+        return [(p, None) for p in sorted(root.rglob("rollout-*.jsonl"))]
+    return [(p, None) for p in sorted(root.glob("*.db"))]
+
+
+def _delete_session(
+    kind: str,
+    path: pathlib.Path,
+    parent_dir: pathlib.Path | None,
+    root_resolved: pathlib.Path,
+) -> bool:
+    try:
+        if kind == "kiro" and parent_dir is not None:
+            shutil.rmtree(parent_dir, ignore_errors=True)
+            return not parent_dir.exists()
+        if kind == "claude":
+            path.unlink(missing_ok=True)
+            if path.exists():
+                return False
+            sub_root = path.parent / path.stem
+            if sub_root.is_dir() and not sub_root.is_symlink():
+                if sub_root.resolve().is_relative_to(root_resolved):
+                    shutil.rmtree(sub_root, ignore_errors=True)
+            return True
+        if kind == "codex":
+            path.unlink(missing_ok=True)
+            return not path.exists()
+        # agy
+        for suffix in ("", "-wal", "-shm"):
+            side = path.with_name(path.name + suffix)
+            if side.is_file() and not side.is_symlink():
+                side.unlink(missing_ok=True)
+        return not path.exists()
+    except OSError:
+        return False
+
+
 def prune_synced_sessions(
     agent: str,
     state: dict[str, Any],
@@ -1780,16 +1822,7 @@ def prune_synced_sessions(
             continue
         root_resolved = root_cfg.resolve()
 
-        if kind == "kiro":
-            candidates = [(p, p.parent) for p in sorted(root_cfg.glob("*/sess_*/messages.jsonl"))]
-        elif kind == "claude":
-            candidates = [(p, None) for p in sorted(root_cfg.glob("*/*.jsonl"))]
-        elif kind == "codex":
-            candidates = [(p, None) for p in sorted(root_cfg.rglob("rollout-*.jsonl"))]
-        else:  # agy
-            candidates = [(p, None) for p in sorted(root_cfg.glob("*.db"))]
-
-        for path, parent_dir in candidates:
+        for path, parent_dir in _prune_candidates(kind, root_cfg):
             if path.is_symlink() or not path.is_file():
                 continue
             if parent_dir is not None and (parent_dir.is_symlink() or not parent_dir.is_dir()):
@@ -1811,31 +1844,10 @@ def prune_synced_sessions(
                 continue
 
             if not dry_run:
-                try:
-                    if kind == "kiro" and parent_dir is not None:
-                        shutil.rmtree(parent_dir, ignore_errors=True)
-                        if parent_dir.exists():
-                            continue
-                    elif kind == "claude":
-                        path.unlink(missing_ok=True)
-                        if path.exists():
-                            continue
-                        sub_root = path.parent / path.stem
-                        if sub_root.is_dir() and not sub_root.is_symlink():
-                            if sub_root.resolve().is_relative_to(root_resolved):
-                                shutil.rmtree(sub_root, ignore_errors=True)
-                    elif kind == "codex":
-                        path.unlink(missing_ok=True)
-                        if path.exists():
-                            continue
-                    elif kind == "agy":
-                        for suffix in ("", "-wal", "-shm"):
-                            side = path.with_name(path.name + suffix)
-                            if side.is_file() and not side.is_symlink():
-                                side.unlink(missing_ok=True)
-                        if path.exists():
-                            continue
-                except OSError:
+                # Re-verify signature immediately before delete to narrow the write/delete window.
+                if needs_sync(path, state):
+                    continue
+                if not _delete_session(kind, path, parent_dir, root_resolved):
                     continue
             pruned.append(str(path))
     return pruned
@@ -1846,7 +1858,7 @@ def save_state(
     updates: dict[str, Any],
     deletes: set[str] | None = None,
     prune_missing: bool = False,
-    clear_backoff_if_before: float | None = None,
+    clear_backoff_matching: float | None = None,
 ) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
     with open(state_path.with_name(state_path.name + ".lock"), "w") as lock:
@@ -1861,11 +1873,11 @@ def save_state(
             for k in list(current.keys()):
                 if not k.startswith("_") and not pathlib.Path(k).exists():
                     current.pop(k, None)
-        if clear_backoff_if_before is not None:
+        if clear_backoff_matching is not None:
             b = current.get("_backoff")
             if isinstance(b, dict):
                 nr = b.get("next_retry_at")
-                if not isinstance(nr, (int, float)) or nr <= clear_backoff_if_before:
+                if not isinstance(nr, (int, float)) or nr == clear_backoff_matching or nr <= time.time():
                     current.pop("_backoff", None)
         for k in deletes or ():
             current.pop(k, None)
@@ -1873,6 +1885,55 @@ def save_state(
         tmp = state_path.with_name(state_path.name + ".tmp")
         tmp.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, state_path)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _post_json_batch(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    batch_len: int,
+    kind: str,
+) -> tuple[int, int]:
+    """POST one batch; rejects redirects and counts HTTP 207 / OTLP partialSuccess rejections as failures."""
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=HTTP_TIMEOUT_S) as resp:
+            if resp.status >= 300:
+                return 0, batch_len
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if not raw:
+                return batch_len, 0
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                # HTML login/error page masquerading as 200
+                return 0, batch_len
+            if not isinstance(data, dict):
+                return 0, batch_len
+            if kind == "ingestion":
+                errs = data.get("errors")
+                if isinstance(errs, list) and errs:
+                    n_err = min(len(errs), batch_len)
+                    return batch_len - n_err, n_err
+            elif kind == "otlp":
+                partial = data.get("partialSuccess")
+                if isinstance(partial, dict):
+                    rejected = partial.get("rejectedSpans")
+                    if isinstance(rejected, int) and rejected > 0:
+                        n_err = min(rejected, batch_len)
+                        return batch_len - n_err, n_err
+            return batch_len, 0
+    except Exception:
+        return 0, batch_len
 
 
 def post_events(events: list[dict], cfg: dict[str, str]) -> tuple[int, int]:
@@ -1896,56 +1957,26 @@ def post_events(events: list[dict], cfg: dict[str, str]) -> tuple[int, int]:
             payload = events_to_otlp_payload(batch)
             if not payload:
                 continue
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            req = urllib.request.Request(
-                f"{cfg['host']}/api/public/otel/v1/traces",
-                data=body,
-                headers=otel_headers,
-                method="POST",
+            s, f = _post_json_batch(
+                f"{cfg['host']}/api/public/otel/v1/traces", payload, otel_headers, len(batch), "otlp"
             )
-            try:
-                with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
-                    if resp.status < 300:
-                        sent += len(batch)
-                    else:
-                        failed += len(batch)
-            except Exception:
-                failed += len(batch)
+            sent += s
+            failed += f
 
         for batch in chunked(scores, BATCH_SIZE):
-            body = json.dumps({"batch": batch}, ensure_ascii=False).encode("utf-8")
-            req = urllib.request.Request(
-                f"{cfg['host']}/api/public/ingestion",
-                data=body,
-                headers=headers,
-                method="POST",
+            s, f = _post_json_batch(
+                f"{cfg['host']}/api/public/ingestion", {"batch": batch}, headers, len(batch), "ingestion"
             )
-            try:
-                with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
-                    if resp.status < 300:
-                        sent += len(batch)
-                    else:
-                        failed += len(batch)
-            except Exception:
-                failed += len(batch)
+            sent += s
+            failed += f
         return sent, failed
 
     for batch in chunked(events, BATCH_SIZE):
-        body = json.dumps({"batch": batch}, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            f"{cfg['host']}/api/public/ingestion",
-            data=body,
-            headers=headers,
-            method="POST",
+        s, f = _post_json_batch(
+            f"{cfg['host']}/api/public/ingestion", {"batch": batch}, headers, len(batch), "ingestion"
         )
-        try:
-            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
-                if resp.status < 300:
-                    sent += len(batch)
-                else:
-                    failed += len(batch)
-        except Exception:
-            failed += len(batch)
+        sent += s
+        failed += f
     return sent, failed
 
 
@@ -1986,6 +2017,19 @@ def discover_files(agent: str, since_hours: float) -> list[tuple[str, pathlib.Pa
     return found
 
 
+def _parse_prune_days_env(default: str = "30") -> str:
+    raw = os.getenv("LANGFUSE_PRUNE_DAYS", default).strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        if math.isfinite(val) and val >= 0:
+            return raw
+    except ValueError:
+        pass
+    return default
+
+
 def run_hook_background(agent: str) -> int:
     # Drain stdin so hooks that pipe JSON payloads don't hit SIGPIPE.
     try:
@@ -1994,7 +2038,7 @@ def run_hook_background(agent: str) -> int:
     except Exception:
         pass
 
-    prune_days = os.getenv("LANGFUSE_PRUNE_DAYS", "30").strip() or "30"
+    prune_days = _parse_prune_days_env("30")
     cmd = [
         sys.executable,
         str(pathlib.Path(__file__).resolve()),
@@ -2061,6 +2105,35 @@ def main() -> int:
 
     agent_dir = pathlib.Path(os.getenv("PI_CODING_AGENT_DIR", str(pathlib.Path.home() / ".pi" / "agent")))
     state_path = state_path_for_host(agent_dir, cfg["host"])
+
+    run_lock_fh = None
+    if not args.dry_run:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        run_lock_path = state_path.with_name(state_path.name + ".run.lock")
+        try:
+            run_lock_fh = open(run_lock_path, "w")
+            fcntl.flock(run_lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if run_lock_fh is not None:
+                run_lock_fh.close()
+            return 0
+        except OSError:
+            if run_lock_fh is not None:
+                run_lock_fh.close()
+                run_lock_fh = None
+
+    try:
+        return _run_sync(args, cfg, state_path)
+    finally:
+        if run_lock_fh is not None:
+            try:
+                fcntl.flock(run_lock_fh, fcntl.LOCK_UN)
+                run_lock_fh.close()
+            except OSError:
+                pass
+
+
+def _run_sync(args: argparse.Namespace, cfg: dict[str, str], state_path: pathlib.Path) -> int:
     state: dict[str, Any] = {}
     if state_path.is_file():
         try:
@@ -2068,9 +2141,22 @@ def main() -> int:
         except Exception:
             state = {}
 
+    prior_backoff_at: float | None = None
+    if isinstance(state.get("_backoff"), dict):
+        nr = state["_backoff"].get("next_retry_at")
+        if isinstance(nr, (int, float)) and math.isfinite(nr):
+            prior_backoff_at = float(nr)
+
     if not args.force and not args.dry_run:
         active, remaining = is_backoff_active(state)
         if active:
+            if args.prune_days > 0:
+                pruned = set(prune_synced_sessions(args.agent, state, args.prune_days, dry_run=False))
+                if pruned:
+                    try:
+                        save_state(state_path, {}, deletes=pruned, prune_missing=True)
+                    except Exception:
+                        pass
             if not args.quiet:
                 print(
                     f"[sync-cli-sessions] backoff active after prior failures; "
@@ -2138,22 +2224,22 @@ def main() -> int:
     if not args.dry_run:
         updates = dict(synced)
         deletes: set[str] = set()
-        clear_backoff_before: float | None = None
+        clear_backoff_matching: float | None = None
         if upload_failed > 0:
             updates["_backoff"] = next_backoff_entry(state)
-        elif total_sent > 0 and "_backoff" in state:
-            clear_backoff_before = time.time()
+        elif total_sent > 0 and prior_backoff_at is not None:
+            clear_backoff_matching = prior_backoff_at
         if args.prune_days > 0:
             deletes.update(prune_synced_sessions(args.agent, state, args.prune_days, dry_run=False))
         has_missing = any(not k.startswith("_") and not pathlib.Path(k).exists() for k in state)
-        if updates or deletes or has_missing or clear_backoff_before is not None:
+        if updates or deletes or has_missing or clear_backoff_matching is not None:
             try:
                 save_state(
                     state_path,
                     updates,
                     deletes=deletes,
                     prune_missing=True,
-                    clear_backoff_if_before=clear_backoff_before,
+                    clear_backoff_matching=clear_backoff_matching,
                 )
             except Exception:
                 pass

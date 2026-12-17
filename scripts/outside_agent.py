@@ -1123,7 +1123,15 @@ def _spawn_kiro_langfuse_sync() -> None:
     sync_script = Path(__file__).resolve().with_name("sync-cli-sessions.py")
     if not sync_script.is_file():
         return
-    prune_days = os.environ.get("LANGFUSE_PRUNE_DAYS", "30").strip() or "30"
+    raw_prune = os.environ.get("LANGFUSE_PRUNE_DAYS", "30").strip()
+    prune_days = "30"
+    if raw_prune:
+        try:
+            v = float(raw_prune)
+            if v == v and v != float("inf") and v >= 0:
+                prune_days = raw_prune
+        except ValueError:
+            pass
     try:
         subprocess.Popen(
             [
@@ -1351,9 +1359,9 @@ def cmd_run(a: argparse.Namespace) -> int:
                 model=resolved_model,
             )
             raise
+        elapsed_ms = int((time.monotonic() - started) * 1000)
         if KINDS[name].runner == "kiro-cli":
             _spawn_kiro_langfuse_sync()
-        elapsed_ms = int((time.monotonic() - started) * 1000)
         result = {
             "ok": "ok",
             "transient": "timeout",

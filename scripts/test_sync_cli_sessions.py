@@ -7,7 +7,9 @@ import os
 import pathlib
 import sqlite3
 import tempfile
+import time
 import unittest
+import unittest.mock
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("sync-cli-sessions.py")
 
@@ -1005,28 +1007,71 @@ class TestSyncCliSessions(unittest.TestCase):
             self.assertFalse(a_old.exists())
             self.assertFalse(a_wal.exists())
 
-            # save_state prunes missing file keys, respects clear_backoff_if_before against fresher concurrent backoff
+            # save_state prunes missing file keys, respects clear_backoff_matching against fresher concurrent backoff
+            future_retry = time.time() + 3600
             state_path = base / "state.json"
             state_path.write_text(json.dumps({
                 str(k_old): [1, 2],
                 str(k_fresh): state[str(k_fresh)],
-                "_backoff": {"consecutive_failures": 1, "next_retry_at": now + 3600},
+                "_backoff": {"consecutive_failures": 1, "next_retry_at": future_retry},
             }))
-            self.mod.save_state(state_path, {}, prune_missing=True, clear_backoff_if_before=now)
+            # A different/older timestamp does NOT clear a fresher concurrent backoff
+            self.mod.save_state(state_path, {}, prune_missing=True, clear_backoff_matching=future_retry - 100)
             saved = json.loads(state_path.read_text())
             self.assertNotIn(str(k_old), saved)
-            self.assertIn("_backoff", saved)  # fresher backoff preserved
+            self.assertIn("_backoff", saved)
             self.assertIn(str(k_fresh), saved)
 
-            self.mod.save_state(state_path, {}, clear_backoff_if_before=now + 3601)
+            # Matching timestamp clears even an active backoff (e.g. --force succeeded)
+            self.mod.save_state(state_path, {}, clear_backoff_matching=future_retry)
             saved2 = json.loads(state_path.read_text())
-            self.assertNotIn("_backoff", saved2)  # expired backoff cleared
+            self.assertNotIn("_backoff", saved2)
 
             # clock-jump guard: remaining > 24h is treated as expired
             self.assertEqual(
                 self.mod.is_backoff_active({"_backoff": {"next_retry_at": now + 200_000}}, now=now),
                 (False, 0.0),
             )
+
+    def test_post_json_batch_rejects_207_errors_otlp_rejections_and_html(self):
+        class FakeResp:
+            def __init__(self, status, body):
+                self.status = status
+                self._body = body.encode("utf-8")
+            def read(self):
+                return self._body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        # HTTP 207 with 1 item error -> sent=2, failed=1
+        with unittest.mock.patch.object(
+            self.mod._NO_REDIRECT_OPENER, "open",
+            return_value=FakeResp(207, json.dumps({"successes": [1, 2], "errors": [{"id": "e3"}]})),
+        ):
+            self.assertEqual(self.mod._post_json_batch("https://x", {}, {}, 3, "ingestion"), (2, 1))
+
+        # OTLP partialSuccess.rejectedSpans -> sent=1, failed=2
+        with unittest.mock.patch.object(
+            self.mod._NO_REDIRECT_OPENER, "open",
+            return_value=FakeResp(200, json.dumps({"partialSuccess": {"rejectedSpans": 2}})),
+        ):
+            self.assertEqual(self.mod._post_json_batch("https://x", {}, {}, 3, "otlp"), (1, 2))
+
+        # HTML login page masquerading as 200 -> sent=0, failed=3
+        with unittest.mock.patch.object(
+            self.mod._NO_REDIRECT_OPENER, "open",
+            return_value=FakeResp(200, "<html>Sign in</html>"),
+        ):
+            self.assertEqual(self.mod._post_json_batch("https://x", {}, {}, 3, "ingestion"), (0, 3))
+
+        # Bad LANGFUSE_PRUNE_DAYS env values fall back safely to "30"
+        for bad in ("30d", "nan", "-5", "inf"):
+            with unittest.mock.patch.dict(os.environ, {"LANGFUSE_PRUNE_DAYS": bad}):
+                self.assertEqual(self.mod._parse_prune_days_env("30"), "30")
+        with unittest.mock.patch.dict(os.environ, {"LANGFUSE_PRUNE_DAYS": "14"}):
+            self.assertEqual(self.mod._parse_prune_days_env("30"), "14")
 
 
 if __name__ == "__main__":
