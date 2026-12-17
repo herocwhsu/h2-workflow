@@ -37,7 +37,7 @@ Build once if binaries are missing or stale:
 
 Boot the server pointing at `$TARGET_REPO`:
 ```bash
-PROXY_KEY="$(security find-generic-password -s "agent-skills-setup:kiro-gateway" -a "proxy-key" -w)"
+PROXY_KEY="$(~/.pi/agent/bin/agent-cred get kiro-gateway proxy-key)"
 export ANTHROPIC_BASE_URL="http://localhost:7788"
 export ANTHROPIC_API_KEY="$PROXY_KEY"
 export OPENAI_BASE_URL="http://localhost:7788/v1"

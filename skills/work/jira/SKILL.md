@@ -35,7 +35,7 @@ The `<change-id>` is read from the `openspec_changes` frontmatter list in
 
 ## Credentials
 
-`agent-skills-setup:jira` keychain entry plus `JIRA_HOST`, `JIRA_USER`,
+`jira` credential (stored under the `common.agents` namespace; see `agent-cred list`) plus `JIRA_HOST`, `JIRA_USER`,
 `JIRA_PROJECT_KEY` in `~/.pi/agent/config.sh`. Set up with:
 
 ```bash
