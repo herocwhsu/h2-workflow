@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""credstore / agent-cred: neutral namespace, legacy fallback, copy-only migration."""
+
+import io
+import json
+import os
+import pathlib
+import shlex
+import stat
+import sys
+import tempfile
+import unittest
+import unittest.mock
+import contextlib
+
+CRED_DIR = pathlib.Path(__file__).resolve().parent / "credentials"
+sys.path.insert(0, str(CRED_DIR))
+import agent_cred  # noqa: E402
+import credstore  # noqa: E402
+
+FAKE_SECURITY = r'''#!/usr/bin/env python3
+import json, os, shlex, sys
+store_path, log = os.environ["FAKE_STORE"], os.environ["FAKE_LOG"]
+db = json.load(open(store_path)) if os.path.exists(store_path) else {}
+open(log, "a").write(" ".join(sys.argv[1:]) + "\n")
+def save(): json.dump(db, open(store_path, "w"))
+def opt(args, flag):
+    return args[args.index(flag) + 1]
+def run(args):
+    cmd = args[0]
+    if os.environ.get("FAKE_LOCKED"):
+        sys.exit(36)
+    if cmd == "find-generic-password":
+        key = opt(args, "-s") + "|" + opt(args, "-a")
+        if key not in db: sys.exit(44)
+        print(db[key]); sys.exit(0)
+    if cmd == "add-generic-password":
+        db[opt(args, "-s") + "|" + opt(args, "-a")] = opt(args, "-w"); save(); return
+    if cmd == "delete-generic-password":
+        key = opt(args, "-s") + "|" + opt(args, "-a")
+        if key not in db: sys.exit(44)
+        del db[key]; save(); return
+    if cmd == "dump-keychain":
+        for key in db:
+            s, a = key.split("|")
+            print('keychain: "/x"\nattributes:\n    "acct"<blob>="%s"\n    "svce"<blob>="%s"' % (a, s))
+        return
+    sys.exit(2)
+if sys.argv[1] == "-i":
+    for line in sys.stdin.read().splitlines():
+        run(shlex.split(line))
+else:
+    run(sys.argv[1:])
+'''
+
+FAKE_SECRET_TOOL = r'''#!/usr/bin/env python3
+import json, os, sys
+store_path = os.environ["FAKE_STORE_SECRET_TOOL"]
+db = json.load(open(store_path)) if os.path.exists(store_path) else {}
+a = sys.argv[1:]
+def attrs(args):
+    return dict(zip(args[0::2], args[1::2]))
+if a[0] == "lookup":
+    k = attrs(a[1:]); key = k["service"] + "|" + k["username"]
+    if key not in db: sys.exit(1)
+    sys.stdout.write(db[key]); sys.exit(0)
+if a[0] == "store":
+    k = attrs([x for x in a[1:] if not x.startswith("--")]); db[k["service"] + "|" + k["username"]] = sys.stdin.read()
+    json.dump(db, open(store_path, "w")); sys.exit(0)
+if a[0] == "clear":
+    k = attrs(a[1:]); key = k["service"] + "|" + k["username"]
+    if key not in db: sys.exit(1)
+    del db[key]; json.dump(db, open(store_path, "w")); sys.exit(0)
+sys.exit(2)
+'''
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = pathlib.Path(self.tmp.name)
+        self.bin = t / "bin"
+        self.bin.mkdir()
+        for name, body in (("security", FAKE_SECURITY), ("secret-tool", FAKE_SECRET_TOOL)):
+            (self.bin / name).write_text(body)
+            (self.bin / name).chmod(0o755)
+        self.agent = t / "agent"
+        self.agent.mkdir()
+        self.log = t / "security.log"
+        patcher = unittest.mock.patch.dict(os.environ, {
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "PI_CODING_AGENT_DIR": str(self.agent),
+            "FAKE_STORE": str(t / "keychain.json"),
+            "FAKE_STORE_SECRET_TOOL": str(t / "secret-tool.json"),
+            "FAKE_LOG": str(self.log),
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("FAKE_LOCKED", None)
+        os.environ.pop("AGENT_CRED_BACKENDS", None)
+
+    def use(self, backend):
+        os.environ["AGENT_CRED_BACKENDS"] = backend
+
+    def seed_keychain(self, svc, account, secret):
+        p = pathlib.Path(os.environ["FAKE_STORE"])
+        db = json.loads(p.read_text()) if p.exists() else {}
+        db[f"{svc}|{account}"] = secret
+        p.write_text(json.dumps(db))
+
+    def keychain(self):
+        p = pathlib.Path(os.environ["FAKE_STORE"])
+        return json.loads(p.read_text()) if p.exists() else {}
+
+
+class TestLookup(Base):
+    def test_namespace_is_neutral_and_legacy_is_the_old_repo_name(self):
+        self.assertEqual(credstore.NAMESPACE, "common.agents")
+        self.assertEqual(credstore.LEGACY_NAMESPACES, ("agent-skills-setup",))
+
+    def test_primary_wins_and_legacy_is_used_only_when_primary_is_missing(self):
+        self.use("keychain")
+        self.seed_keychain("agent-skills-setup:gemini", "me", "old")
+        self.assertEqual(credstore.get("gemini", "me"), "old")
+        self.seed_keychain("common.agents:gemini", "me", "new")
+        self.assertEqual(credstore.get("gemini", "me"), "new")
+        self.assertIsNone(credstore.get("gemini", "someone-else"))
+
+    def test_a_locked_keychain_is_an_error_not_a_reason_to_try_the_legacy_name(self):
+        self.use("keychain")
+        self.seed_keychain("agent-skills-setup:gemini", "me", "old")
+        os.environ["FAKE_LOCKED"] = "1"
+        with self.assertRaises(credstore.CredError):
+            credstore.get("gemini", "me")
+
+    def test_secret_tool_and_file_backends_fall_back_the_same_way(self):
+        self.use("secret-tool")
+        pathlib.Path(os.environ["FAKE_STORE_SECRET_TOOL"]).write_text(json.dumps({"agent-skills-setup:k|proxy-key": "st"}))
+        self.assertEqual(credstore.get("k", "proxy-key"), "st")
+        self.use("file")
+        (self.agent / "credentials.json").write_text(json.dumps({"agent-skills-setup:k:proxy-key": "fl"}))
+        self.assertEqual(credstore.get("k", "proxy-key"), "fl")
+
+
+class TestWrites(Base):
+    def test_put_writes_the_primary_namespace_only_and_keeps_the_secret_off_argv(self):
+        self.use("keychain")
+        credstore.put("jira", "bob", 'p@ss "quoted" \\back')
+        self.assertEqual(self.keychain(), {"common.agents:jira|bob": 'p@ss "quoted" \\back'})
+        self.assertNotIn("p@ss", self.log.read_text())
+
+    def test_file_backend_is_created_0600(self):
+        self.use("file")
+        credstore.put("jira", "bob", "s3cret")
+        self.assertEqual(stat.S_IMODE((self.agent / "credentials.json").stat().st_mode), 0o600)
+
+    def test_delete_clears_every_namespace_so_a_legacy_copy_cannot_come_back(self):
+        self.use("keychain")
+        self.seed_keychain("agent-skills-setup:g", "me", "old")
+        self.seed_keychain("common.agents:g", "me", "new")
+        self.assertTrue(credstore.delete("g", "me"))
+        self.assertIsNone(credstore.get("g", "me"))
+        self.assertEqual(self.keychain(), {})
+
+
+class TestMigrate(Base):
+    def test_check_reports_pending_and_changes_nothing_then_apply_copies_without_deleting(self):
+        self.use("file")
+        (self.agent / "credentials.json").write_text(json.dumps({
+            "agent-skills-setup:a:u": "1", "agent-skills-setup:b:u": "legacy-b", "common.agents:b:u": "primary-b",
+        }))
+        before = (self.agent / "credentials.json").read_text()
+        r = credstore.migrate(apply=False, include_keychain=False)
+        self.assertEqual(r["pending"], ["agent-skills-setup:a [u]"])
+        self.assertEqual((self.agent / "credentials.json").read_text(), before)
+        r = credstore.migrate(apply=True, include_keychain=False)
+        self.assertEqual(r["copied"], ["agent-skills-setup:a [u]"])
+        self.assertEqual(r["skipped"], ["agent-skills-setup:b [u]"])
+        data = json.loads((self.agent / "credentials.json").read_text())
+        self.assertEqual(data["common.agents:a:u"], "1")
+        self.assertEqual(data["common.agents:b:u"], "primary-b")
+        self.assertEqual(data["agent-skills-setup:a:u"], "1")
+        self.assertEqual(credstore.migrate(apply=True, include_keychain=False)["copied"], [])
+
+    def test_keychain_items_are_only_listed_until_include_keychain_is_given(self):
+        self.use("keychain")
+        self.seed_keychain("agent-skills-setup:gemini", "me", "k")
+        r = credstore.migrate(apply=True, include_keychain=False)
+        self.assertEqual(r["pending"], ["agent-skills-setup:gemini [me]"])
+        self.assertEqual(list(self.keychain()), ["agent-skills-setup:gemini|me"])
+        self.assertNotIn("find-generic-password", self.log.read_text() if self.log.exists() else "")
+        r = credstore.migrate(apply=True, include_keychain=True)
+        self.assertEqual(r["copied"], ["agent-skills-setup:gemini [me]"])
+        self.assertEqual(self.keychain()["common.agents:gemini|me"], "k")
+        self.assertIn("agent-skills-setup:gemini|me", self.keychain())
+
+
+class TestCli(Base):
+    def run_cli(self, *args, stdin=""):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                unittest.mock.patch.object(sys, "stdin", io.StringIO(stdin)):
+            rc = agent_cred.main(list(args))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_put_get_roundtrip_and_get_of_a_missing_item_exits_1(self):
+        self.use("file")
+        self.assertEqual(self.run_cli("get", "x", "u")[0], 1)
+        self.assertEqual(self.run_cli("put", "x", "u", stdin="topsecret\n")[0], 0)
+        self.assertEqual(self.run_cli("get", "x", "u")[1], "topsecret")
+        self.assertEqual(self.run_cli("put", "x", "u", stdin="\n")[0], 2)
+
+    def test_list_never_prints_a_secret_and_migrate_check_exits_10_when_pending(self):
+        self.use("file")
+        (self.agent / "credentials.json").write_text(json.dumps({"agent-skills-setup:g:me": "SENTINEL"}))
+        rc, out, err = self.run_cli("list")
+        self.assertEqual(rc, 0)
+        self.assertIn("agent-skills-setup:g  [me]", out)
+        self.assertNotIn("SENTINEL", out + err)
+        rc, out, err = self.run_cli("migrate")
+        self.assertEqual(rc, 10)
+        self.assertNotIn("SENTINEL", out + err)
+        self.assertEqual(self.run_cli("migrate", "--apply")[0], 0)
+
+    def test_a_locked_keychain_exits_3_with_no_secret_output(self):
+        self.use("keychain")
+        os.environ["FAKE_LOCKED"] = "1"
+        rc, out, err = self.run_cli("get", "g", "me")
+        self.assertEqual((rc, out), (3, ""))
+
+
+if __name__ == "__main__":
+    unittest.main()
