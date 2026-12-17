@@ -43,8 +43,14 @@
         {
           "name": "obsidian",
           "repo": "obsidianmd/obsidian-skills",
-          "ref": "9c9560a870fd490b0e1a847f2c8401a50e2d931d",
+          "ref": "43d0e1faa2c671b07264cfd5e2406d6f5745eba5",
           "subpath": "plugins/obsidian/skills"
+        },
+        {
+          "name": "superpowers",
+          "repo": "obra/superpowers",
+          "ref": "522986dabe61efd8bee711a6ffe30df679cf6195",
+          "subpath": "skills"
         }
       ]
     }
