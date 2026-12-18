@@ -313,6 +313,12 @@ def discover_active_cli_skills(
     return skills
 
 
+def points_into_renamed_clone(target: str, subdir: str) -> bool:
+    """True when a link target lies in `<...>/pi-workflow/<subdir>`, the repo's name before it became h2-workflow."""
+    parts = pathlib.PurePath(target).parts
+    return any(a == "pi-workflow" and b == subdir for a, b in zip(parts, parts[1:]))
+
+
 def _is_managed_skill_link(entry: pathlib.Path, managed_roots: tuple[pathlib.Path, ...]) -> bool:
     if not entry.is_symlink():
         return False
@@ -331,7 +337,7 @@ def _is_managed_skill_link(entry: pathlib.Path, managed_roots: tuple[pathlib.Pat
         for cand in candidates:
             if cand.startswith(prefix):
                 return True
-    return False
+    return any(points_into_renamed_clone(c, "skills") for c in candidates)
 
 
 def reconcile_cli_profile_skills(

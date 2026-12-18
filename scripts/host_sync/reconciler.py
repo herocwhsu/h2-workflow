@@ -25,6 +25,7 @@ from .io_utils import (
 from .packages import reconcile_packages
 from .profiles import (
     discover_active_cli_skills,
+    points_into_renamed_clone,
     read_host_profiles,
     reconcile_cli_profile_skills,
     reconcile_external_profile_skills,
@@ -215,6 +216,16 @@ def pull_latest(repo_dir: pathlib.Path) -> tuple[bool, str]:
         return (True, (upd.stdout or "updated").strip())
 
     return (False, "no git remote and 'pi' binary not found")
+
+
+def _is_renamed_clone_rules_link(link: pathlib.Path, rules_src: pathlib.Path) -> bool:
+    """A rules link into the pre-rename `pi-workflow/templates` clone that no longer matches the current source."""
+    try:
+        raw = os.readlink(link)
+    except OSError:
+        return False
+    target = os.path.normpath(os.path.join(str(link.parent), raw))
+    return target != str(rules_src) and points_into_renamed_clone(target, "templates")
 
 
 def sync_host(
@@ -646,6 +657,11 @@ def _sync_host_locked(
                     continue
                 if not rules_dst.exists() and not rules_dst.is_symlink():
                     if apply:
+                        rules_dst.symlink_to(rules_src)
+                    rules_changed = True
+                elif rules_dst.is_symlink() and _is_renamed_clone_rules_link(rules_dst, rules_src):
+                    if apply:
+                        rules_dst.unlink()
                         rules_dst.symlink_to(rules_src)
                     rules_changed = True
             if rules_changed:

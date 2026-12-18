@@ -1277,6 +1277,57 @@ class TestSyncHost(unittest.TestCase):
             self.assertFalse((home / ".claude" / "CLAUDE.md").is_symlink())
             self.assertEqual((home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8"), "# user rules\n")
 
+    def _old_install(self, tmp):
+        old = pathlib.Path(tmp) / "old-clone" / "pi-workflow"
+        (old / "skills" / "common" / "tmux-yank").mkdir(parents=True)
+        (old / "skills" / "common" / "tmux-yank" / "SKILL.md").write_text("---\nname: tmux-yank\n---\n")
+        (old / "skills" / "common" / "retired-skill").mkdir(parents=True)
+        (old / "templates").mkdir()
+        (old / "templates" / "AGENTS.md").write_text("old rules\n")
+        return old
+
+    def test_links_into_a_renamed_pi_workflow_clone_are_repointed_or_pruned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            old = self._old_install(tmp)
+            for cli_skills in (home / ".claude" / "skills", home / ".codex" / "skills"):
+                cli_skills.mkdir(parents=True, exist_ok=True)
+                (cli_skills / "tmux-yank").symlink_to(old / "skills" / "common" / "tmux-yank")
+                (cli_skills / "retired-skill").symlink_to(old / "skills" / "common" / "retired-skill")
+            (home / ".claude" / "skills" / "mine").symlink_to(pathlib.Path(tmp))
+            res = self.mod.sync_host(
+                repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, apply=True,
+                skip_models=True, skip_env=True, skip_shell_rc=True, skip_hooks=True,
+                install_packages=False,
+            )
+            for cli_skills in (home / ".claude" / "skills", home / ".codex" / "skills"):
+                self.assertEqual((cli_skills / "tmux-yank").resolve(), (REPO_DIR / "skills" / "common" / "tmux-yank").resolve())
+                self.assertFalse((cli_skills / "retired-skill").is_symlink())
+            self.assertTrue((home / ".claude" / "skills" / "mine").is_symlink())
+            self.assertFalse(any("tmux-yank" in w and "user-managed" in w for w in res["warnings"]))
+
+    def test_rules_links_into_a_renamed_pi_workflow_clone_are_repointed_but_foreign_ones_are_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            old = self._old_install(tmp)
+            (home / ".claude" / "CLAUDE.md").symlink_to(old / "templates" / "AGENTS.md")
+            (home / ".codex" / "AGENTS.md").symlink_to(pathlib.Path(tmp) / "my-rules.md")
+            kwargs = dict(
+                repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir,
+                skip_models=True, skip_env=True, skip_shell_rc=True, skip_hooks=True,
+                install_packages=False, with_rules=True,
+            )
+            check = self.mod.sync_host(apply=False, **kwargs)
+            self.assertIn("rules-symlink", check["changed"])
+            self.assertEqual((home / ".claude" / "CLAUDE.md").resolve(), (old / "templates" / "AGENTS.md").resolve())
+            self.mod.sync_host(apply=True, **kwargs)
+            self.assertEqual((home / ".claude" / "CLAUDE.md").resolve(), (REPO_DIR / "templates" / "AGENTS.md").resolve())
+            self.assertEqual(os.readlink(home / ".codex" / "AGENTS.md"), str(pathlib.Path(tmp) / "my-rules.md"))
+            again = self.mod.sync_host(apply=True, **kwargs)
+            self.assertIn("rules-symlink", again["unchanged"])
+
     def test_pi_compaction_merges_non_destructively_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = self._make_fake_home(tmp)
