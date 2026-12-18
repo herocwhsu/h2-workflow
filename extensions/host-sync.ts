@@ -28,6 +28,7 @@ import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 
 const STATE_FILENAME = "h2-workflow-sync-state.json";
+const LEGACY_STATE_FILENAMES = ["pi-workflow-sync-state.json"];
 const HOST_LOCAL_FILENAME = "host-local.json";
 const EXTERNAL_SKILLS_DIRNAME = "external-skills";
 const SYNC_TIMEOUT_MS = 30_000;
@@ -136,14 +137,17 @@ export function computeFingerprint(pkgRoot: string): string {
 }
 
 function readSyncState(agentDir: string): SyncState | null {
-	const raw = readTextOrEmpty(path.join(agentDir, STATE_FILENAME));
-	if (!raw) return null;
-	try {
-		const parsed = JSON.parse(raw);
-		return parsed && typeof parsed === "object" ? (parsed as SyncState) : null;
-	} catch {
-		return null;
+	for (const name of [STATE_FILENAME, ...LEGACY_STATE_FILENAMES]) {
+		const raw = readTextOrEmpty(path.join(agentDir, name));
+		if (!raw) continue;
+		try {
+			const parsed = JSON.parse(raw);
+			if (parsed && typeof parsed === "object") return parsed as SyncState;
+		} catch {
+			// try next candidate
+		}
 	}
+	return null;
 }
 
 export function readHostProfiles(agentDir: string): string[] {
