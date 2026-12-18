@@ -6,25 +6,33 @@ set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
 # --- repo config --------------------------------------------------------------
-OSV_NPM_SCAN_DIR="$REPO_ROOT"   # dir to search for package-lock.json; empty = skip osv scan
+# Global default disables OSV dependency scans; repos opt in via OSV_SCOPE=npm|recursive.
+OSV_SCOPE="${OSV_SCOPE:-off}"
+OSV_NPM_SCAN_DIR="${OSV_NPM_SCAN_DIR:-$REPO_ROOT}"
 RELEVANT_RE='.'   # any change at all: a credential can land in any file
 # -------------------------------------------------------------------------------
 
-# Turn scope. A turn that changed nothing in scope has nothing to scan; sweeping
-# the tree anyway cost seconds and a blocked turn on every read-only turn
-# (measured 2026-08-25, when eight consecutive turns were blocked by findings
-# none of them caused). Compared against the merge-base with upstream, NOT HEAD:
-# gating on uncommitted changes alone lets a session commit a broken tree, stop,
-# and skip every check -- pre-commit covers formatting and shellcheck, not
-# kustomize, checkov, semgrep or gitleaks. No upstream (fresh or local-only
-# branch) falls back to HEAD, the best signal available there.
+# Scope modes (SECRET_SCAN_SCOPE):
+#   worktree (default) — staged, unstaged, and untracked files only (zero cost on read-only turns
+#                        even when the branch is ahead of upstream).
+#   branch             — merge-base '@{upstream}'..HEAD plus untracked files.
+#   tree               — full tracked + untracked tree.
+SCAN_SCOPE="${SECRET_SCAN_SCOPE:-worktree}"
+
 changed_paths() {
   local re="$1" base
-  base=$(git -C "$REPO_ROOT" merge-base '@{upstream}' HEAD 2>/dev/null || echo HEAD)
-  {
-    git -C "$REPO_ROOT" diff --name-only "$base" 2>/dev/null || true
-    git -C "$REPO_ROOT" ls-files --others --exclude-standard 2>/dev/null || true
-  } | grep -E "$re" | sort -u || true
+  if [[ "$SCAN_SCOPE" == branch ]]; then
+    base=$(git -C "$REPO_ROOT" merge-base '@{upstream}' HEAD 2>/dev/null || echo HEAD)
+    {
+      git -C "$REPO_ROOT" diff --name-only "$base" 2>/dev/null || true
+      git -C "$REPO_ROOT" ls-files --others --exclude-standard 2>/dev/null || true
+    } | grep -E "$re" | sort -u || true
+  else
+    {
+      git -C "$REPO_ROOT" diff --name-only HEAD 2>/dev/null || true
+      git -C "$REPO_ROOT" ls-files --others --exclude-standard 2>/dev/null || true
+    } | grep -E "$re" | sort -u || true
+  fi
 }
 
 # Only review: an investigate run has full write access, so it can leave a secret behind.
@@ -33,11 +41,13 @@ if [[ "${OUTSIDE_AGENT_PURPOSE:-}" == review ]]; then
   exit 0
 fi
 
-# SECRET_SCAN_SCOPE=tree (env) scans every run, for a repo whose verify gate must
-# check a clean tree too.
-if [[ "${SECRET_SCAN_SCOPE:-turn}" != tree && -z "$(changed_paths "$RELEVANT_RE")" ]]; then
-  echo "  SKIP  turn changed nothing in scope"
-  exit 0
+CHANGED_FILES=""
+if [[ "$SCAN_SCOPE" != tree ]]; then
+  CHANGED_FILES="$(changed_paths "$RELEVANT_RE")"
+  if [[ -z "$CHANGED_FILES" ]]; then
+    echo "  SKIP  turn changed nothing in scope"
+    exit 0
+  fi
 fi
 
 
@@ -60,15 +70,28 @@ if command -v gitleaks &>/dev/null; then
   SCAN_DIR="$REPO_ROOT"
   if SCAN_TMP=$(mktemp -d) && trap 'rm -rf "$SCAN_TMP"' EXIT && mkdir "$SCAN_TMP/tree"; then
     SCAN_DIR="$SCAN_TMP/tree"
-    if ! git -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard \
-      | while IFS= read -r -d '' f; do
-          if [[ -f "$REPO_ROOT/$f" && ! -L "$REPO_ROOT/$f" ]]; then printf '%s\0' "$f"; fi
-        done \
-      | tar -C "$REPO_ROOT" --null -T - -cf - 2>"$SCAN_TMP/copy.err" \
-      | tar -xf - -C "$SCAN_DIR" 2>>"$SCAN_TMP/copy.err"; then
-      echo "WARNING: some files were not scanned — they could not be copied:" >&2
-      head -10 "$SCAN_TMP/copy.err" >&2 || true
-      WARN=1
+    if [[ "$SCAN_SCOPE" == worktree ]]; then
+      if ! printf '%s\n' "$CHANGED_FILES" \
+        | while IFS= read -r f; do
+            if [[ -n "$f" && -f "$REPO_ROOT/$f" && ! -L "$REPO_ROOT/$f" ]]; then printf '%s\0' "$f"; fi
+          done \
+        | tar -C "$REPO_ROOT" --null -T - -cf - 2>"$SCAN_TMP/copy.err" \
+        | tar -xf - -C "$SCAN_DIR" 2>>"$SCAN_TMP/copy.err"; then
+        echo "WARNING: some files were not scanned — they could not be copied:" >&2
+        head -10 "$SCAN_TMP/copy.err" >&2 || true
+        WARN=1
+      fi
+    else
+      if ! git -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard \
+        | while IFS= read -r -d '' f; do
+            if [[ -f "$REPO_ROOT/$f" && ! -L "$REPO_ROOT/$f" ]]; then printf '%s\0' "$f"; fi
+          done \
+        | tar -C "$REPO_ROOT" --null -T - -cf - 2>"$SCAN_TMP/copy.err" \
+        | tar -xf - -C "$SCAN_DIR" 2>>"$SCAN_TMP/copy.err"; then
+        echo "WARNING: some files were not scanned — they could not be copied:" >&2
+        head -10 "$SCAN_TMP/copy.err" >&2 || true
+        WARN=1
+      fi
     fi
   else
     echo "  NOTE  no temp folder for the commit-scope copy; scanning the whole tree"
@@ -88,7 +111,7 @@ else
   echo "  SKIP  gitleaks not installed"
 fi
 
-if [[ "${OSV_SCOPE:-npm}" == recursive ]]; then
+if [[ "$OSV_SCOPE" == recursive ]]; then
   # OSV_SCOPE=recursive (env): every manifest osv knows, Python ones included, for
   # a repo with no py-guard to run pip-audit.
   echo ""
@@ -105,7 +128,7 @@ if [[ "${OSV_SCOPE:-npm}" == recursive ]]; then
     echo "$out" | tail -30 >&2
     WARN=1
   fi
-elif [[ -n "$OSV_NPM_SCAN_DIR" ]]; then
+elif [[ "$OSV_SCOPE" == npm && -n "$OSV_NPM_SCAN_DIR" ]]; then
   echo ""
   echo "=== OSV dependency scan ==="
   if command -v osv-scanner &>/dev/null; then

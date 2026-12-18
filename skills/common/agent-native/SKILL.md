@@ -1,6 +1,6 @@
 ---
 name: agent-native
-description: Hand off heavy, repeatable, or unattended multi-agent coding pipelines (Plan -> Implement -> Verify -> Review) from Pi to the Rust agent-native orchestrator, and export recorded runs to Langfuse. Use when the user asks to run a durable DAG pipeline, record an evaluation bundle, compare models with record-run.sh, or offload a large multi-stage task out of the main Pi context.
+description: Delegate heavy multi-agent DAG pipelines or eval runs to agent-native and export to Langfuse.
 ---
 
 # agent-native (Durable Multi-Agent Pipeline Handoff)

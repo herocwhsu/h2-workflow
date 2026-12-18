@@ -1,0 +1,12 @@
+rules:
+  - id: h2-ts-eval
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: Avoid dynamic eval(); use safe parsing or explicit dispatch.
+    pattern: eval(...)
+
+  - id: h2-ts-child-process-exec
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: Prefer execFile/execFileSync with argument arrays over shell-interpolated exec().
+    pattern: child_process.exec($CMD, ...)

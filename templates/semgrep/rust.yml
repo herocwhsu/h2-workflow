@@ -1,0 +1,6 @@
+rules:
+  - id: h2-rust-command-sh-c
+    languages: [rust]
+    severity: WARNING
+    message: Avoid spawning sh -c with interpolated strings; pass arguments directly to Command::new.
+    pattern: Command::new("sh").arg("-c")

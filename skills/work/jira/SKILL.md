@@ -1,6 +1,6 @@
 ---
 name: jira
-description: Use to create or close Jira artifacts that anchor the spec-gated workflow. Subcommands generate sub-tasks from a confirmed plan/proposal (subtasks) and verify evidence links before closure (evidence). Reads from ./docs/stories/<JIRA-ID>-<slug>/ and the OpenSpec change folder.
+description: Create Jira subtasks from specs and verify closure evidence links.
 ---
 
 # jira

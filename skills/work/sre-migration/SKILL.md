@@ -1,6 +1,6 @@
 ---
 name: sre-migration
-description: Use when an SRE data-migration or data-patching request needs a tool and a Migration Execution ticket. Subcommands scaffold a six-operation correction tool with one input sample per environment (scaffold), draft the ticket body and per-environment command flow (draft), gate that draft against the checks that got past tickets bounced (lint), and file the SRE issue (ticket). Run them in that order; lint before ticket is the point of the skill.
+description: Scaffold, draft, lint, and file SRE data-migration tools and Migration Execution tickets.
 ---
 
 # sre-migration

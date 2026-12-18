@@ -1,6 +1,6 @@
 ---
 name: polish-input
-description: Manage automatic English prompt polishing in Pi via the /polish extension command. Use when the user asks to enable, disable, test, change display style, toggle replace mode, or change the model used for English sentence polishing.
+description: Manage automatic English prompt polishing in Pi via /polish (enable, mode, style, model).
 ---
 
 # polish-input (Pi Native Extension)

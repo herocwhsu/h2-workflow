@@ -21,6 +21,11 @@ skip() {
   exit 0
 }
 
+# Fast-path: edit hook only checks *.sh files; avoid spawning python3/git on other edits.
+if [[ "$event" == edit && "$input" != *'.sh"'* && "$input" != *".sh'"* ]]; then
+  skip
+fi
+
 dir=$(printf '%s' "$input" | python3 -c '
 import json, os, sys
 try:

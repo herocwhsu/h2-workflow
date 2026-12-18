@@ -4,6 +4,12 @@ set -euo pipefail
 
 input=$(cat)
 
+# Fast-path: skip python3 JSON parsing when payload references no .sh file.
+if [[ "$input" != *'.sh"'* && "$input" != *".sh'"* ]]; then
+  [[ "$input" == *'"toolCall"'* || "$input" == *'"conversationId"'* ]] && echo "{}"
+  exit 0
+fi
+
 is_agy=0
 if printf '%s' "$input" | python3 -c "import json, sys; d=json.load(sys.stdin); sys.exit(0 if 'toolCall' in d or 'conversationId' in d else 1)" 2>/dev/null; then
   is_agy=1

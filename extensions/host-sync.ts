@@ -176,18 +176,51 @@ function isExistingDir(p: string): boolean {
 	}
 }
 
-export function resolveProfileSkillPaths(pkgRoot: string, agentDir: string): string[] {
+function findRepoHarnessSkills(cwd: string): string[] | null {
+	let current = path.resolve(cwd);
+	while (true) {
+		const candidate = path.join(current, "agent-harness.json");
+		if (fs.existsSync(candidate)) {
+			try {
+				const parsed = JSON.parse(fs.readFileSync(candidate, "utf-8")) as { skills?: unknown };
+				if (Array.isArray(parsed?.skills)) {
+					return parsed.skills
+						.filter((s): s is string => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s.trim()))
+						.map((s) => s.trim());
+				}
+				return [];
+			} catch {
+				return null;
+			}
+		}
+		const parent = path.dirname(current);
+		if (parent === current) return null;
+		current = parent;
+	}
+}
+
+export function resolveProfileSkillPaths(pkgRoot: string, agentDir: string, cwd = process.cwd()): string[] {
 	const cfg = loadHostConfig(pkgRoot);
 	const profilesCfg = cfg.profiles;
 	if (!profilesCfg || typeof profilesCfg !== "object") return [];
 	const active = readHostProfiles(agentDir);
+	const repoSkills = process.env.H2_WORKFLOW_WORK_SKILLS === "all" ? null : findRepoHarnessSkills(cwd);
 	const paths: string[] = [];
 	for (const prof of active) {
 		const spec = profilesCfg[prof];
 		if (!spec || typeof spec !== "object") continue;
 		if (typeof spec.skillDir === "string" && spec.skillDir) {
 			const candidate = path.resolve(pkgRoot, spec.skillDir);
-			if (isExistingDir(candidate)) paths.push(candidate);
+			if (isExistingDir(candidate)) {
+				if (prof === "work" && repoSkills !== null) {
+					for (const name of repoSkills) {
+						const skillDir = path.join(candidate, name);
+						if (isExistingDir(skillDir)) paths.push(skillDir);
+					}
+				} else {
+					paths.push(candidate);
+				}
+			}
 		}
 		if (Array.isArray(spec.externalSkills)) {
 			for (const ext of spec.externalSkills) {
@@ -331,9 +364,10 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	pi.on("resources_discover", async () => {
+	pi.on("resources_discover", async (event) => {
 		const agentDir = path.resolve(getAgentDir());
-		const skillPaths = resolveProfileSkillPaths(pkgRoot, agentDir);
+		const cwd = typeof event?.cwd === "string" && event.cwd ? event.cwd : process.cwd();
+		const skillPaths = resolveProfileSkillPaths(pkgRoot, agentDir, cwd);
 		return skillPaths.length > 0 ? { skillPaths } : {};
 	});
 

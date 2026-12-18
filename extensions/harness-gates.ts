@@ -31,6 +31,9 @@ const MAX_OUTPUT_CHARS = 5000;
 
 interface AgentHarnessConfig {
 	project?: { name?: string };
+	stack?: string[];
+	skills?: string[];
+	semgrep?: { enabled?: boolean; extends?: string[]; exclude?: string[]; extraConfig?: string; args?: string[] };
 	verify?: string[];
 }
 
@@ -102,19 +105,35 @@ async function runVerifySuite(
 		}
 	}
 
-	const bundledSecretScan = path.resolve(
-		path.dirname(fileURLToPath(import.meta.url)),
-		"..",
-		"hooks",
-		"secret-scan.sh",
-	);
-	const secretScan = fs.existsSync(bundledSecretScan)
-		? bundledSecretScan
-		: path.join(os.homedir(), ".agent-skills-setup", "hooks", "secret-scan.sh");
-	if (fs.existsSync(secretScan)) {
-		const res = await runCommand(`bash "${secretScan}"`, harness.rootDir, signal, 60_000);
-		if (!res.ok) {
-			return { ok: false, failedCmd: secretScan, exitCode: res.exitCode, output: res.output };
+	const alreadyRunsSemgrep = commands.some((cmd) => /\bsemgrep\b/.test(cmd));
+	if (!alreadyRunsSemgrep && harness.config.semgrep && harness.config.semgrep.enabled !== false) {
+		const bundledSemgrep = path.resolve(
+			path.dirname(fileURLToPath(import.meta.url)),
+			"..",
+			"hooks",
+			"semgrep-runner.sh",
+		);
+		if (fs.existsSync(bundledSemgrep)) {
+			const res = await runCommand(`bash "${bundledSemgrep}"`, harness.rootDir, signal, 90_000);
+			if (!res.ok) {
+				return { ok: false, failedCmd: bundledSemgrep, exitCode: res.exitCode, output: res.output };
+			}
+		}
+	}
+
+	const alreadyScansSecrets = commands.some((cmd) => /\b(gitleaks|secret-scan\.sh)\b/.test(cmd));
+	if (!alreadyScansSecrets) {
+		const bundledSecretScan = path.resolve(
+			path.dirname(fileURLToPath(import.meta.url)),
+			"..",
+			"hooks",
+			"secret-scan.sh",
+		);
+		if (fs.existsSync(bundledSecretScan)) {
+			const res = await runCommand(`bash "${bundledSecretScan}"`, harness.rootDir, signal, 60_000);
+			if (!res.ok) {
+				return { ok: false, failedCmd: bundledSecretScan, exitCode: res.exitCode, output: res.output };
+			}
 		}
 	}
 

@@ -1,0 +1,13 @@
+rules:
+  - id: h2-go-tls-insecure-skip-verify
+    languages: [go]
+    severity: ERROR
+    message: Do not disable TLS verification with InsecureSkipVerify: true.
+    pattern: |
+      &tls.Config{..., InsecureSkipVerify: true, ...}
+
+  - id: h2-go-sql-sprintf
+    languages: [go]
+    severity: ERROR
+    message: Avoid building SQL queries with fmt.Sprintf; use parameterized queries.
+    pattern: $DB.Query(fmt.Sprintf(...), ...)
