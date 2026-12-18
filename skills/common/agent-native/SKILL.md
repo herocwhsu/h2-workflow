@@ -9,7 +9,7 @@ Delegate **one-way** (`Pi -> agent-native -> worker CLIs`). Never have `agent-na
 
 ## When to Use `agent-native` vs. Staying in Pi
 
-- **Stay in Pi (`pi-workflow`)** for: exploring a repo, clarifying requirements/DoD, debugging, quick fixes, or ad-hoc `/intake`, `/plan`, `/tdd`, `/review`.
+- **Stay in Pi (`h2-workflow`)** for: exploring a repo, clarifying requirements/DoD, debugging, quick fixes, or ad-hoc `/intake`, `/plan`, `/tdd`, `/review`.
 - **Hand off to `agent-native`** for:
   - Repeatable multi-stage DAGs (`Plan -> Implement -> Verify -> Cross-Model Review`) with strict `verify_cmd` contracts.
   - Long, unattended, or crash-resumable runs (Postgres checkpoints, retries, budgets, approval gates).
@@ -19,7 +19,7 @@ Delegate **one-way** (`Pi -> agent-native -> worker CLIs`). Never have `agent-na
 
 Assuming `AGENT_NATIVE_DIR="${AGENT_NATIVE_DIR:-$HOME/Project/agent-native}"`:
 
-### 1. Generate `agents.json` from `pi-workflow/catalog.json`
+### 1. Generate `agents.json` from `h2-workflow/catalog.json`
 
 ```bash
 python3 "$AGENT_NATIVE_DIR/scripts/generate-agents-config.py" \

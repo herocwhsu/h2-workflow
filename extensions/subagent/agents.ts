@@ -1,8 +1,8 @@
 /**
- * Agent discovery and configuration for pi-workflow subagents.
+ * Agent discovery and configuration for h2-workflow subagents.
  *
  * Discovery precedence (lowest to highest):
- *   1. Bundled package agents (`<pi-workflow>/agents/*.md`)
+ *   1. Bundled package agents (`<h2-workflow>/agents/*.md`)
  *   2. User agents (`~/.pi/agent/agents/*.md`)
  *   3. Project agents (`<repo>/.pi/agents/*.md`, when scope is "both" or "project")
  *

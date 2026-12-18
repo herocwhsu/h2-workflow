@@ -123,7 +123,7 @@ async function runVerifySuite(
 
 export default function (pi: ExtensionAPI) {
 	let enabledOverride: boolean | null =
-		process.env.PI_WORKFLOW_DISABLE_GATES === "1" ? false : null;
+		process.env.H2_WORKFLOW_DISABLE_GATES === "1" ? false : null;
 	let editedThisRun = false;
 	let editedShellFiles = new Set<string>();
 	let retriesThisRun = 0;

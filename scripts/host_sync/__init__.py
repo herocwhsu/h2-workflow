@@ -1,4 +1,4 @@
-"""Modular host setup and catalog utilities for pi-workflow."""
+"""Modular host setup and catalog utilities for h2-workflow."""
 
 from .catalog import (
     LEGACY_KEY_EXPRS,

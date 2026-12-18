@@ -1,4 +1,4 @@
-"""Canonical model, provider, and pricing catalog loader for pi-workflow."""
+"""Canonical model, provider, and pricing catalog loader for h2-workflow."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ def estimate_cost_usd(
     cache_write: int = 0,
     catalog_path: Optional[pathlib.Path] = None,
 ) -> float:
-    """Estimate USD cost using pricing rules from pi-workflow/catalog.json."""
+    """Estimate USD cost using pricing rules from h2-workflow/catalog.json."""
     in_tok = max(0, int(input_tokens or 0))
     out_tok = max(0, int(output_tokens or 0))
     cr_tok = max(0, int(cache_read or 0))

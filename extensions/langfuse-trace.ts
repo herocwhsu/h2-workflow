@@ -312,8 +312,8 @@ function buildOtlpPayload(events: IngestionEvent[]): Record<string, unknown> | n
 	return {
 		resourceSpans: [
 			{
-				resource: { attributes: [{ key: "service.name", value: { stringValue: "pi-workflow" } }] },
-				scopeSpans: [{ scope: { name: "pi-workflow/langfuse-trace" }, spans }],
+				resource: { attributes: [{ key: "service.name", value: { stringValue: "h2-workflow" } }] },
+				scopeSpans: [{ scope: { name: "h2-workflow/langfuse-trace" }, spans }],
 			},
 		],
 	};
@@ -512,7 +512,7 @@ export default function (pi: ExtensionAPI) {
 		const baseHeaders: Record<string, string> = {
 			"Content-Type": "application/json",
 			Authorization: authHeader(),
-			"User-Agent": "pi-workflow/1.0",
+			"User-Agent": "h2-workflow/1.0",
 			...cfHeaders(),
 		};
 

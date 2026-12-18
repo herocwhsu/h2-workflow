@@ -115,25 +115,27 @@ store_proxy_key() {
   echo '$("${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/bin/agent-cred" get kiro-gateway proxy-key 2>/dev/null)'
 }
 
-BLOCK_START="# >>> pi-workflow kiro-gateway >>>"
-BLOCK_END="# <<< pi-workflow kiro-gateway <<<"
+BLOCK_START="# >>> h2-workflow kiro-gateway >>>"
+BLOCK_END="# <<< h2-workflow kiro-gateway <<<"
 LEGACY_BLOCK_START="# >>> agent-skills-setup kiro-gateway >>>"
 LEGACY_BLOCK_END="# <<< agent-skills-setup kiro-gateway <<<"
+LEGACY_PI_BLOCK_START="# >>> pi-workflow kiro-gateway >>>"
+LEGACY_PI_BLOCK_END="# <<< pi-workflow kiro-gateway <<<"
 
 # Read the current block body (lines between sentinels), if any.
 _read_block() {
   local rc="$1"
   [[ -f "$rc" ]] || return 0
-  awk -v s="$BLOCK_START" -v e="$BLOCK_END" -v ls="$LEGACY_BLOCK_START" -v le="$LEGACY_BLOCK_END" '
-    $0==s || $0==ls {inb=1; next} $0==e || $0==le {inb=0; next} inb {print}' "$rc"
+  awk -v s="$BLOCK_START" -v e="$BLOCK_END" -v ls="$LEGACY_BLOCK_START" -v le="$LEGACY_BLOCK_END" -v ps="$LEGACY_PI_BLOCK_START" -v pe="$LEGACY_PI_BLOCK_END" '
+    $0==s || $0==ls || $0==ps {inb=1; next} $0==e || $0==le || $0==pe {inb=0; next} inb {print}' "$rc"
 }
 
 # Rewrite the rc file with a new block body (may be empty → block removed).
 _write_block() {
   local rc="$1" body="$2" tmp
   tmp="$(mktemp)"
-  awk -v s="$BLOCK_START" -v e="$BLOCK_END" -v ls="$LEGACY_BLOCK_START" -v le="$LEGACY_BLOCK_END" '
-    $0==s || $0==ls {inb=1; next} $0==e || $0==le {inb=0; next} !inb {print}' "$rc" 2>/dev/null > "$tmp"
+  awk -v s="$BLOCK_START" -v e="$BLOCK_END" -v ls="$LEGACY_BLOCK_START" -v le="$LEGACY_BLOCK_END" -v ps="$LEGACY_PI_BLOCK_START" -v pe="$LEGACY_PI_BLOCK_END" '
+    $0==s || $0==ls || $0==ps {inb=1; next} $0==e || $0==le || $0==pe {inb=0; next} !inb {print}' "$rc" 2>/dev/null > "$tmp"
   if [[ -n "$body" ]]; then
     { echo "$BLOCK_START"; printf '%s\n' "$body"; echo "$BLOCK_END"; } >> "$tmp"
   fi

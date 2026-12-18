@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# setup-host.sh — Bootstrap Pi + pi-workflow on macOS or Linux.
+# setup-host.sh — Bootstrap Pi + h2-workflow on macOS or Linux.
 #
 # Delegates host reconciliation (models.json, workflow-env.sh, shell rc fence,
 # CLI Langfuse sync hooks, declared Pi packages) to scripts/sync-host.py so
@@ -9,7 +9,7 @@
 #   bash scripts/setup-host.sh
 #   bash scripts/setup-host.sh --skip-models
 #   bash scripts/setup-host.sh --with-rules
-#   bash scripts/setup-host.sh --git git:github.com/<user>/pi-workflow
+#   bash scripts/setup-host.sh --git git:github.com/<user>/h2-workflow
 #   bash scripts/setup-host.sh --profile work
 #   bash scripts/setup-host.sh --check
 #   bash scripts/setup-host.sh --uninstall   # remove fence, hooks, symlinks (add --check to preview)

@@ -1,4 +1,4 @@
-"""Reverse of sync_host: remove only what pi-workflow installed on this host."""
+"""Reverse of sync_host: remove only what h2-workflow installed on this host."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ from .profiles import EXTERNAL_SKILLS_DIRNAME, _is_managed_skill_link
 from .reconciler import compute_fingerprint
 from .shell_env import WORKFLOW_ENV_FILENAME, detect_shell_rc, remove_shell_rc_fence
 
-ENV_FILE_MARKER = "# Managed by pi-workflow"
+ENV_FILE_MARKER = "# Managed by h2-workflow"
+LEGACY_ENV_FILE_MARKERS = ("# Managed by pi-workflow",)
 
 
 def _link_target(link: pathlib.Path) -> Optional[str]:
@@ -65,8 +66,8 @@ def uninstall_host(
     lib_targets = {v for r in repos for v in _path_variants(r / "lib" / "lib.sh")}
     cred_targets = {v for r in repos for v in _path_variants(r / "scripts" / "credentials" / "agent-cred")}
     rules_targets = {v for r in repos for v in _path_variants(r / "templates" / "AGENTS.md")}
-    if os.environ.get("PI_WORKFLOW_RULES"):
-        rules_targets |= _path_variants(pathlib.Path(os.environ["PI_WORKFLOW_RULES"]))
+    if os.environ.get("H2_WORKFLOW_RULES"):
+        rules_targets |= _path_variants(pathlib.Path(os.environ["H2_WORKFLOW_RULES"]))
     managed_roots = tuple(
         {(r / "skills").resolve() for r in repos} | {(agent_dir / EXTERNAL_SKILLS_DIRNAME).resolve()}
     )
@@ -88,12 +89,12 @@ def uninstall_host(
         env_path = agent_dir / WORKFLOW_ENV_FILENAME
         if env_path.is_file() and not env_path.is_symlink():
             first = env_path.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
-            if first and first[0].startswith(ENV_FILE_MARKER):
+            if first and first[0].startswith((ENV_FILE_MARKER, *LEGACY_ENV_FILE_MARKERS)):
                 if apply:
                     env_path.unlink()
                 changed.append("workflow-env")
             else:
-                warnings.append(f"workflow-env: {env_path} was not written by pi-workflow; kept")
+                warnings.append(f"workflow-env: {env_path} was not written by h2-workflow; kept")
 
         record("claude-hooks", remove_grouped_cli_hooks(home / ".claude" / "settings.json", ("Stop", "SessionEnd"), "claude", apply, warnings, owner_roots))
         record("codex-hooks", remove_grouped_cli_hooks(home / ".codex" / "hooks.json", ("Stop",), "codex", apply, warnings, owner_roots))

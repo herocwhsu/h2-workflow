@@ -719,7 +719,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("agents", {
-		description: "List available pi-workflow subagent roles and their resolved models on this host",
+		description: "List available h2-workflow subagent roles and their resolved models on this host",
 		handler: async (_args, ctx) => {
 			const { agents } = discoverAgents(ctx.cwd, "both");
 			if (agents.length === 0) {

@@ -1,8 +1,8 @@
 /**
  * Automatic Host Setup Sync Extension for Pi (`/workflow-sync`)
  *
- * Keeps every host automatically aligned with `pi-workflow/host-config.json` and
- * `pi-workflow/catalog.json` whenever `pi-workflow` updates (via
+ * Keeps every host automatically aligned with `h2-workflow/host-config.json` and
+ * `h2-workflow/catalog.json` whenever `h2-workflow` updates (via
  * `git pull` or `pi update --extensions`) — no manual re-configuration needed.
  *
  * Behavior:
@@ -10,14 +10,14 @@
  *      into `process.env` so Pi providers (e.g. `pi-agy-provider`) and child CLIs
  *      pick them up immediately without overwriting explicit user env vars.
  *   2. On `session_start` (`startup` | `reload`): compares a fast SHA-256
- *      fingerprint against `~/.pi/agent/pi-workflow-sync-state.json`.
+ *      fingerprint against `~/.pi/agent/h2-workflow-sync-state.json`.
  *      - Unchanged: <1ms no-op.
  *      - Changed: runs `scripts/sync-host.py --apply --no-install-packages --json`
  *        in the background and notifies if anything changed.
  *   3. Commands:
  *      /workflow-sync [status | check | apply | pull]
  *
- * Opt out of automatic reconciliation with `PI_WORKFLOW_DISABLE_AUTO_SYNC=1`.
+ * Opt out of automatic reconciliation with `H2_WORKFLOW_DISABLE_AUTO_SYNC=1`.
  */
 
 import { execFile } from "node:child_process";
@@ -27,7 +27,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 
-const STATE_FILENAME = "pi-workflow-sync-state.json";
+const STATE_FILENAME = "h2-workflow-sync-state.json";
 const HOST_LOCAL_FILENAME = "host-local.json";
 const EXTERNAL_SKILLS_DIRNAME = "external-skills";
 const SYNC_TIMEOUT_MS = 30_000;
@@ -282,7 +282,7 @@ function formatSyncSummary(res: SyncResult, prefix: string): string {
 
 export default function (pi: ExtensionAPI) {
 	const pkgRoot = getPackageRoot();
-	const disabled = process.env.PI_WORKFLOW_DISABLE_AUTO_SYNC === "1";
+	const disabled = process.env.H2_WORKFLOW_DISABLE_AUTO_SYNC === "1";
 
 	// Hydrate unset env defaults synchronously before providers/subprocesses read process.env
 	let hydratedEnv: string[] = [];
@@ -311,14 +311,14 @@ export default function (pi: ExtensionAPI) {
 				SYNC_TIMEOUT_MS,
 			);
 			if (!out.ok || !out.result) {
-				ctx.ui.notify(`[pi-workflow] Auto-sync failed: ${out.error ?? "unknown error"}`, "warning");
+				ctx.ui.notify(`[h2-workflow] Auto-sync failed: ${out.error ?? "unknown error"}`, "warning");
 				return;
 			}
 			const res = out.result;
 			const hasMissing = (res.missingPackages?.length ?? 0) > 0;
 			if (res.changed.length > 0 || res.warnings.length > 0 || hasMissing) {
 				ctx.ui.notify(
-					formatSyncSummary(res, "[pi-workflow] Auto-synced host setup:"),
+					formatSyncSummary(res, "[h2-workflow] Auto-synced host setup:"),
 					res.warnings.length > 0 || hasMissing ? "warning" : "info",
 				);
 			}
@@ -340,7 +340,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("workflow-sync", {
-		description: "Sync pi-workflow host setup (/workflow-sync [status|check|apply|pull|profile <spec>])",
+		description: "Sync h2-workflow host setup (/workflow-sync [status|check|apply|pull|profile <spec>])",
 		handler: async (args, ctx) => {
 			const tokens = args.trim().split(/\s+/).filter(Boolean);
 			const sub = (tokens[0] || "status").toLowerCase();
@@ -353,21 +353,21 @@ export default function (pi: ExtensionAPI) {
 						const active = readHostProfiles(agentDir);
 						const label = active.length > 0 ? `common, ${active.join(", ")}` : "common";
 						ctx.ui.notify(
-							`[pi-workflow] Active skill profiles: ${label} (set with /workflow-sync profile work | private | work,private | off)`,
+							`[h2-workflow] Active skill profiles: ${label} (set with /workflow-sync profile work | private | work,private | off)`,
 							"info",
 						);
 						return;
 					}
 					const out = await runSyncScript(pkgRoot, ["--apply", "--profile", spec], PULL_TIMEOUT_MS);
 					if (!out.ok || !out.result) {
-						ctx.ui.notify(`[pi-workflow] Profile update failed: ${out.error ?? "unknown error"}`, "error");
+						ctx.ui.notify(`[h2-workflow] Profile update failed: ${out.error ?? "unknown error"}`, "error");
 						return;
 					}
 					const res = out.result;
 					const active = res.activeProfiles ?? [];
 					const label = active.length > 0 ? `common, ${active.join(", ")}` : "common";
 					ctx.ui.notify(
-						`${formatSyncSummary(res, `[pi-workflow] Profiles (${label}):`)}`,
+						`${formatSyncSummary(res, `[h2-workflow] Profiles (${label}):`)}`,
 						res.warnings.length > 0 ? "warning" : "info",
 					);
 					return;
@@ -375,11 +375,11 @@ export default function (pi: ExtensionAPI) {
 				case "check": {
 					const out = await runSyncScript(pkgRoot, ["--check"], SYNC_TIMEOUT_MS);
 					if (!out.ok || !out.result) {
-						ctx.ui.notify(`[pi-workflow] Check failed: ${out.error ?? "unknown error"}`, "error");
+						ctx.ui.notify(`[h2-workflow] Check failed: ${out.error ?? "unknown error"}`, "error");
 						return;
 					}
 					ctx.ui.notify(
-						formatSyncSummary(out.result, "[pi-workflow] Check:"),
+						formatSyncSummary(out.result, "[h2-workflow] Check:"),
 						out.result.changed.length > 0 ? "warning" : "info",
 					);
 					return;
@@ -387,12 +387,12 @@ export default function (pi: ExtensionAPI) {
 				case "apply": {
 					const out = await runSyncScript(pkgRoot, ["--apply"], PULL_TIMEOUT_MS);
 					if (!out.ok || !out.result) {
-						ctx.ui.notify(`[pi-workflow] Apply failed: ${out.error ?? "unknown error"}`, "error");
+						ctx.ui.notify(`[h2-workflow] Apply failed: ${out.error ?? "unknown error"}`, "error");
 						return;
 					}
 					hydrateEnvDefaults(loadHostConfig(pkgRoot));
 					ctx.ui.notify(
-						formatSyncSummary(out.result, "[pi-workflow] Apply:"),
+						formatSyncSummary(out.result, "[h2-workflow] Apply:"),
 						out.result.warnings.length > 0 ? "warning" : "info",
 					);
 					return;
@@ -400,12 +400,12 @@ export default function (pi: ExtensionAPI) {
 				case "pull": {
 					const out = await runSyncScript(pkgRoot, ["--pull", "--apply"], PULL_TIMEOUT_MS);
 					if (!out.ok || !out.result) {
-						ctx.ui.notify(`[pi-workflow] Pull+sync failed: ${out.error ?? "unknown error"}`, "error");
+						ctx.ui.notify(`[h2-workflow] Pull+sync failed: ${out.error ?? "unknown error"}`, "error");
 						return;
 					}
 					hydrateEnvDefaults(loadHostConfig(pkgRoot));
 					const res = out.result;
-					const msg = formatSyncSummary(res, "[pi-workflow] Pull+sync:");
+					const msg = formatSyncSummary(res, "[h2-workflow] Pull+sync:");
 					ctx.ui.notify(
 						res.pull?.ok && !res.needsReload ? `${msg} | run /reload if code changed` : msg,
 						res.warnings.length > 0 || res.pull?.ok === false ? "warning" : "info",

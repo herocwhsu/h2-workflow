@@ -158,7 +158,7 @@ def reconcile_runtime_venv(
         return "skipped"
     if (venv / "bin" / "python").exists() and _stamp_matches(venv / VENV_STAMP, digest):
         return "unchanged"
-    if os.environ.get("PI_WORKFLOW_SKIP_RUNTIME_VENV") == "1":
+    if os.environ.get("H2_WORKFLOW_SKIP_RUNTIME_VENV") == "1":
         return "skipped"
     if not allow_network:
         return "skipped"

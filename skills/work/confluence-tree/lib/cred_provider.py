@@ -17,7 +17,7 @@ from pathlib import Path
 
 
 def _load_credstore():
-    """Import credstore from the pi-workflow checkout this skill lives in."""
+    """Import credstore from the h2-workflow checkout this skill lives in."""
     for parent in Path(__file__).resolve().parents:
         cand = parent / "scripts" / "credentials"
         if (cand / "credstore.py").is_file():

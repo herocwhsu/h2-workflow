@@ -1,14 +1,14 @@
 /**
  * Dynamic Kiro Gateway Provider Extension for Pi
  *
- * Registers providers declared in `pi-workflow/catalog.json` (e.g. `kiro-claude`)
+ * Registers providers declared in `h2-workflow/catalog.json` (e.g. `kiro-claude`)
  * directly via `pi.registerProvider()` so every host gets updated model IDs,
  * context windows, headers, and pricing on `/reload` or Pi restart without
  * maintaining static copies in `~/.pi/agent/models.json`.
  *
  * Authentication syntax (`!security ...`, `!secret-tool ...`, `$KIRO_PROXY_KEY`)
  * is resolved dynamically per OS (override with `PI_KIRO_KEY_MODE=keychain|secret-tool|env`).
- * Opt out with `PI_WORKFLOW_DISABLE_KIRO_PROVIDER=1`.
+ * Opt out with `H2_WORKFLOW_DISABLE_KIRO_PROVIDER=1`.
  */
 
 import { execFileSync } from "node:child_process";
@@ -91,7 +91,7 @@ export function loadCatalogProviders(pkgRoot: string): Record<string, ProviderCo
 }
 
 export default function (pi: ExtensionAPI) {
-	if (process.env.PI_WORKFLOW_DISABLE_KIRO_PROVIDER === "1") return;
+	if (process.env.H2_WORKFLOW_DISABLE_KIRO_PROVIDER === "1") return;
 
 	const pkgRoot = getPackageRoot();
 	const providers = loadCatalogProviders(pkgRoot);

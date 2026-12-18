@@ -1,5 +1,5 @@
 /**
- * Shared inter-extension event contracts for `pi-workflow`.
+ * Shared inter-extension event contracts for `h2-workflow`.
  * Imported by extensions — not registered as an extension itself.
  */
 

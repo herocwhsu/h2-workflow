@@ -1,4 +1,4 @@
-"""Core host reconciliation orchestrator for pi-workflow."""
+"""Core host reconciliation orchestrator for h2-workflow."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from .catalog import LEGACY_KEY_EXPRS, detect_key_expr, load_catalog
 from .cli_hooks import reconcile_agy_hooks, reconcile_grouped_cli_hooks
 from .io_utils import (
     DanglingSymlinkError,
+    LEGACY_STATE_FILENAMES,
     STATE_FILENAME,
     SyncLockTimeout,
     atomic_write,
@@ -201,7 +202,7 @@ def pull_latest(repo_dir: pathlib.Path) -> tuple[bool, str]:
     pi_bin = shutil.which("pi")
     if pi_bin:
         child_env = dict(os.environ)
-        child_env["PI_WORKFLOW_DISABLE_AUTO_SYNC"] = "1"
+        child_env["H2_WORKFLOW_DISABLE_AUTO_SYNC"] = "1"
         upd = subprocess.run(
             [pi_bin, "update", "--extensions"],
             env=child_env,
@@ -630,7 +631,7 @@ def _sync_host_locked(
     # 7. Optional AGENTS.md rules symlink (--with-rules) across Pi + installed CLIs
     if with_rules:
         rules_src = pathlib.Path(
-            os.environ.get("PI_WORKFLOW_RULES", str(resolved_repo / "templates" / "AGENTS.md"))
+            os.environ.get("H2_WORKFLOW_RULES", str(resolved_repo / "templates" / "AGENTS.md"))
         )
         if rules_src.is_file():
             rule_targets = [
@@ -678,6 +679,12 @@ def _sync_host_locked(
             state["piCompaction"] = comp_state
         try:
             atomic_write(state_path, json.dumps(state, indent=2) + "\n", default_mode=0o644)
+            for legacy_name in LEGACY_STATE_FILENAMES:
+                for p in (agent_dir / legacy_name, agent_dir / f"{legacy_name}.lock"):
+                    try:
+                        p.unlink()
+                    except FileNotFoundError:
+                        pass
         except DanglingSymlinkError as exc:
             warnings.append(f"state: {exc}")
 

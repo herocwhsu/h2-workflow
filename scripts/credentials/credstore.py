@@ -1,4 +1,4 @@
-"""Credential store shared by every pi-workflow script.
+"""Credential store shared by every h2-workflow script.
 
 Items live under one neutral namespace, not under the name of any repo, so renaming or
 replacing a repo never forces a credential migration again. Reads fall back to the legacy

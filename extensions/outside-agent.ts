@@ -2,7 +2,7 @@
  * Outside Agent Extension for Pi
  *
  * Runs an outside agent (official `agy` CLI, claude, codex, kiro variants) through
- * pi-workflow's `scripts/outside-agent.sh run`, which owns agent
+ * h2-workflow's `scripts/outside-agent.sh run`, which owns agent
  * selection, model table, agy review allowlist, rate-limit state and attempt logging.
  *
  * No OAuth tokens are reused: each outside agent runs as its own official CLI.
@@ -12,7 +12,7 @@
  *
  * Env:
  *   OUTSIDE_AGENT_SH          override script path
- *   PI_WORKFLOW_DISABLE_OUTSIDE=1  disable this extension
+ *   H2_WORKFLOW_DISABLE_OUTSIDE=1  disable this extension
  */
 
 import { spawn } from "node:child_process";
@@ -136,11 +136,11 @@ function lastLine(s: string): string {
 }
 
 export default function (pi: ExtensionAPI) {
-	if (process.env.PI_WORKFLOW_DISABLE_OUTSIDE === "1") return;
+	if (process.env.H2_WORKFLOW_DISABLE_OUTSIDE === "1") return;
 
 	const run = async (a: RunArgs, signal?: AbortSignal) => {
 		if (!fs.existsSync(scriptPath())) {
-			return { ok: false, text: `outside-agent script not found at ${scriptPath()} (check pi-workflow/scripts/outside-agent.sh or set OUTSIDE_AGENT_SH)` };
+			return { ok: false, text: `outside-agent script not found at ${scriptPath()} (check h2-workflow/scripts/outside-agent.sh or set OUTSIDE_AGENT_SH)` };
 		}
 		const r = await runScript(buildArgv(a), effectiveTimeout(a.purpose, a.timeout), signal);
 		if (r.code === 0) {
@@ -161,7 +161,7 @@ export default function (pi: ExtensionAPI) {
 		name: "outside_agent",
 		label: "Outside Agent",
 		description: [
-			"Run an outside agent (official agy/Gemini CLI, claude, codex) via pi-workflow's outside-agent.sh.",
+			"Run an outside agent (official agy/Gemini CLI, claude, codex) via h2-workflow's outside-agent.sh.",
 			"Use for an independent cross-model review, investigation, or delegated task.",
 			"For review/investigate the script prefers a different model family than yours; narrow the pool with `runner` (kiro-cli, kiro-gw, kiro-acp, agy, direct) and/or `family` (claude, gpt, gemini), or pin one with `agent` (e.g. kiro-cli:claude). kiro-acp is read-only.",
 			"On failure, report the error and do not work around it.",
@@ -208,7 +208,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("outside", {
-		description: "Outside agent (agy/claude/codex via pi-workflow): /outside status | /outside <delegate|review|investigate> <prompt>",
+		description: "Outside agent (agy/claude/codex via h2-workflow): /outside status | /outside <delegate|review|investigate> <prompt>",
 		handler: async (args, ctx) => {
 			const text = (args ?? "").trim();
 			if (!text || text === "status") {

@@ -208,7 +208,7 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         text = rc.read_text()
         self.assertNotIn("agent-skills-setup", text)
         self.assertNotIn("security find-generic-password", text)
-        self.assertEqual(text.count("# >>> pi-workflow kiro-gateway >>>"), 1)
+        self.assertEqual(text.count("# >>> h2-workflow kiro-gateway >>>"), 1)
         self.assertIn("get kiro-gateway proxy-key", text)
         self.assertIn("export A=1", text)
         self.assertIn("export B=2", text)

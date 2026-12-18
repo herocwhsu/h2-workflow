@@ -104,7 +104,7 @@ cmd_switch() {
   echo "Switched Langfuse -> '$name' ($host, cf-access=$([[ -n "$cf_id" ]] && echo on || echo off))"
   echo "Next:"
   echo "  - In open Pi sessions: /langfuse reload && /langfuse ping"
-  echo "  - If using kiro-gateway: bash ~/Project/pi-workflow/scripts/kiro-gateway/kiro-gateway.sh update"
+  echo "  - If using kiro-gateway: bash ~/Project/h2-workflow/scripts/kiro-gateway/kiro-gateway.sh update"
 }
 
 case "${1:-status}" in

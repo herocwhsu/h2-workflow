@@ -1,4 +1,4 @@
-"""Per-host skill profile management (common, work, private) for pi-workflow."""
+"""Per-host skill profile management (common, work, private) for h2-workflow."""
 
 from __future__ import annotations
 
@@ -141,7 +141,7 @@ def reconcile_runtime_lib(
     apply: bool,
     warnings: list[str],
 ) -> str:
-    """Ensure ~/.pi/agent/lib.sh points to <pi-workflow>/lib/lib.sh."""
+    """Ensure ~/.pi/agent/lib.sh points to <h2-workflow>/lib/lib.sh."""
     src = (repo_dir / "lib" / "lib.sh").resolve()
     if not src.is_file():
         return "skipped"

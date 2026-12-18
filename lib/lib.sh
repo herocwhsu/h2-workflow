@@ -116,7 +116,7 @@ find_html2md() {
 #   symlinks into this repo, so any hit is the same tree.
 #   Returns 1 with stderr message if not found anywhere.
 # ---------------------------------------------------------------------------
-# Resolve symlink so ~/.pi/agent/lib.sh finds <pi-workflow>/lib cleanly.
+# Resolve symlink so ~/.pi/agent/lib.sh finds <h2-workflow>/lib cleanly.
 _LIB_SOURCE="${BASH_SOURCE[0]:-$0}"
 while [[ -L "$_LIB_SOURCE" ]]; do
   _LIB_LINK=$(readlink "$_LIB_SOURCE")
@@ -126,7 +126,7 @@ while [[ -L "$_LIB_SOURCE" ]]; do
   esac
 done
 _LIB_DIR="$(cd -P "$(dirname "$_LIB_SOURCE")" && pwd)"
-_PI_WORKFLOW_ROOT="$(cd -P "$_LIB_DIR/.." && pwd)"
+_H2_WORKFLOW_ROOT="$(cd -P "$_LIB_DIR/.." && pwd)"
 
 find_skill_dir() {
   local d leaf p
@@ -135,10 +135,10 @@ find_skill_dir() {
     return 1
   fi
   leaf="${1##*/}"
-  for p in "$_PI_WORKFLOW_ROOT/skills/$1" \
-           "$_PI_WORKFLOW_ROOT/skills/common/$leaf" \
-           "$_PI_WORKFLOW_ROOT/skills/work/$leaf" \
-           "$_PI_WORKFLOW_ROOT/skills/private/$leaf"; do
+  for p in "$_H2_WORKFLOW_ROOT/skills/$1" \
+           "$_H2_WORKFLOW_ROOT/skills/common/$leaf" \
+           "$_H2_WORKFLOW_ROOT/skills/work/$leaf" \
+           "$_H2_WORKFLOW_ROOT/skills/private/$leaf"; do
     if [[ -d "$p" ]]; then
       echo "$p"
       return 0
@@ -150,7 +150,7 @@ find_skill_dir() {
       return 0
     fi
   done
-  echo "ERROR: skill '$1' not found in pi-workflow or any agent skills directory." >&2
+  echo "ERROR: skill '$1' not found in h2-workflow or any agent skills directory." >&2
   return 1
 }
 
@@ -210,18 +210,18 @@ _skills_runtime_dir() {
 #   silent fallback is indistinguishable from a match.
 # ---------------------------------------------------------------------------
 setup_repo_dir() {
-  if [[ -d "$_PI_WORKFLOW_ROOT/scripts" ]]; then
-    echo "$_PI_WORKFLOW_ROOT"
+  if [[ -d "$_H2_WORKFLOW_ROOT/scripts" ]]; then
+    echo "$_H2_WORKFLOW_ROOT"
     return 0
   fi
-  echo "ERROR: pi-workflow scripts directory not found under $_PI_WORKFLOW_ROOT." >&2
+  echo "ERROR: h2-workflow scripts directory not found under $_H2_WORKFLOW_ROOT." >&2
   return 1
 }
 
-# Source _store.sh from pi-workflow/scripts/credentials/ (or alongside lib.sh).
-if [[ -f "$_PI_WORKFLOW_ROOT/scripts/credentials/_store.sh" ]]; then
+# Source _store.sh from h2-workflow/scripts/credentials/ (or alongside lib.sh).
+if [[ -f "$_H2_WORKFLOW_ROOT/scripts/credentials/_store.sh" ]]; then
   # shellcheck source=/dev/null
-  source "$_PI_WORKFLOW_ROOT/scripts/credentials/_store.sh"
+  source "$_H2_WORKFLOW_ROOT/scripts/credentials/_store.sh"
 elif [[ -f "$_LIB_DIR/_store.sh" ]]; then
   # shellcheck source=/dev/null
   source "$_LIB_DIR/_store.sh"
@@ -242,7 +242,7 @@ load_config() {
     config="$legacy_cfg"
   else
     echo "ERROR: $pi_cfg not found." >&2
-    echo "  Run: bash $_PI_WORKFLOW_ROOT/scripts/credentials/service.sh <service> add" >&2
+    echo "  Run: bash $_H2_WORKFLOW_ROOT/scripts/credentials/service.sh <service> add" >&2
     return 1
   fi
   # shellcheck source=/dev/null

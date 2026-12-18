@@ -73,8 +73,8 @@ SALT=$SALT
 ENCRYPTION_KEY=$ENCRYPTION_KEY
 LANGFUSE_INIT_ORG_ID=local-org
 LANGFUSE_INIT_ORG_NAME="Local Org"
-LANGFUSE_INIT_PROJECT_ID=pi-workflow
-LANGFUSE_INIT_PROJECT_NAME=pi-workflow
+LANGFUSE_INIT_PROJECT_ID=h2-workflow
+LANGFUSE_INIT_PROJECT_NAME=h2-workflow
 LANGFUSE_INIT_USER_EMAIL=admin@local.dev
 LANGFUSE_INIT_USER_NAME="Local Admin"
 LANGFUSE_INIT_USER_PASSWORD=$ADMIN_PASS
@@ -97,7 +97,7 @@ mkdir -p "$PI_AGENT_DIR"
 if [[ ! -f "$PI_LANGFUSE_ENV" ]]; then
   umask 077
   cat > "$PI_LANGFUSE_ENV" <<EOF
-# Active Langfuse target for Pi (pi-workflow/extensions/langfuse-trace.ts)
+# Active Langfuse target for Pi (h2-workflow/extensions/langfuse-trace.ts)
 # To switch to remote later, replace LANGFUSE_HOST and keys below, then run /langfuse reload in Pi:
 #   LANGFUSE_HOST=https://langfuse.example.com
 LANGFUSE_HOST=http://localhost:${PORT}

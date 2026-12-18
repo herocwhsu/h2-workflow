@@ -86,7 +86,7 @@ def _otlp_attr(key: str, value: Any) -> dict[str, Any] | None:
     return {"key": key, "value": {"stringValue": s}}
 
 
-def events_to_otlp_payload(events: list[dict[str, Any]], service_name: str = "pi-workflow-cli") -> dict[str, Any] | None:
+def events_to_otlp_payload(events: list[dict[str, Any]], service_name: str = "h2-workflow-cli") -> dict[str, Any] | None:
     trace_meta: dict[str, dict[str, Any]] = {}
     for ev in events:
         if ev.get("type") == "trace-create":
@@ -190,7 +190,7 @@ def events_to_otlp_payload(events: list[dict[str, Any]], service_name: str = "pi
     return {
         "resourceSpans": [{
             "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service_name}}]},
-            "scopeSpans": [{"scope": {"name": "pi-workflow/sync-cli-sessions"}, "spans": spans}],
+            "scopeSpans": [{"scope": {"name": "h2-workflow/sync-cli-sessions"}, "spans": spans}],
         }]
     }
 
@@ -200,7 +200,7 @@ def build_http_headers(cfg: dict[str, str]) -> dict[str, str]:
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Basic {auth}",
-        "User-Agent": "pi-workflow/1.0",
+        "User-Agent": "h2-workflow/1.0",
     }
     if cfg.get("cf_client_id") and cfg.get("cf_client_secret"):
         headers["CF-Access-Client-Id"] = cfg["cf_client_id"]

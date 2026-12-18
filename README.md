@@ -1,19 +1,19 @@
-# pi-workflow
+# h2-workflow
 
 A portable **Pi package** (no Pi fork required) that brings a lean, model-agnostic multi-agent workflow to any macOS or Linux host.
 
 ## What's Inside
 
 - **Extensions (`extensions/`)**
-  - `global-rules.ts` — Auto-loads `templates/AGENTS.md` via `systemPromptOptions.sections` when no `~/.pi/agent/AGENTS.md` (or `CLAUDE.md`) exists, so a bare `pi install git:...` works on any new host with zero symlinks and zero double-injection. Set `PI_WORKFLOW_DISABLE_RULES=1` to opt out.
-  - `kiro-provider.ts` — Dynamically registers `kiro-claude` from `catalog.json` via `pi.registerProvider()` (reading the proxy key through `agent-cred`, or `$KIRO_PROXY_KEY` on hosts with no credential store), so `/reload` picks up model, context-window, and pricing updates with zero `models.json` drift. Set `PI_WORKFLOW_DISABLE_KIRO_PROVIDER=1` to opt out.
-  - `host-sync.ts` — Declarative, idempotent host reconciler driven by `host-config.json` + `catalog.json` + `scripts/host_sync/`. On Pi startup/reload, hashes `host-config.json` and `catalog.json` against `~/.pi/agent/pi-workflow-sync-state.json`; when updated (after `git pull` or `pi update --extensions`), automatically prunes stale managed `models.json` overrides, updates `~/.pi/agent/workflow-env.sh` + a single fenced source line in `~/.zshrc`/`~/.bashrc`, and reconciles installed CLI Langfuse sync hooks (`claude`, `codex`, `agy`). Also exposes `/workflow-sync [status|check|apply|pull]`. Set `PI_WORKFLOW_DISABLE_AUTO_SYNC=1` to opt out.
+  - `global-rules.ts` — Auto-loads `templates/AGENTS.md` via `systemPromptOptions.sections` when no `~/.pi/agent/AGENTS.md` (or `CLAUDE.md`) exists, so a bare `pi install git:...` works on any new host with zero symlinks and zero double-injection. Set `H2_WORKFLOW_DISABLE_RULES=1` to opt out.
+  - `kiro-provider.ts` — Dynamically registers `kiro-claude` from `catalog.json` via `pi.registerProvider()` (reading the proxy key through `agent-cred`, or `$KIRO_PROXY_KEY` on hosts with no credential store), so `/reload` picks up model, context-window, and pricing updates with zero `models.json` drift. Set `H2_WORKFLOW_DISABLE_KIRO_PROVIDER=1` to opt out.
+  - `host-sync.ts` — Declarative, idempotent host reconciler driven by `host-config.json` + `catalog.json` + `scripts/host_sync/`. On Pi startup/reload, hashes `host-config.json` and `catalog.json` against `~/.pi/agent/h2-workflow-sync-state.json`; when updated (after `git pull` or `pi update --extensions`), automatically prunes stale managed `models.json` overrides, updates `~/.pi/agent/workflow-env.sh` + a single fenced source line in `~/.zshrc`/`~/.bashrc`, and reconciles installed CLI Langfuse sync hooks (`claude`, `codex`, `agy`). Also exposes `/workflow-sync [status|check|apply|pull]`. Set `H2_WORKFLOW_DISABLE_AUTO_SYNC=1` to opt out.
   - `polish-input.ts` — Rewrites single-line prompts into natural English and renders `[polish] ...` durably in the transcript without entering LLM context. Supports `/polish [status|on|off|replace|display|model|test]`.
   - `work-context.ts` — Source-agnostic work item & phase tracker (`/work [status|<ref>|phase <p>|clear]`) supporting Slack, Jira, GitHub, Linear, git branches, or `PI_WORK_ID` / `PI_WORK_SOURCE` env vars. Auto-updates phase on `/intake`, `/plan`, `/tdd`, `/review`.
   - `subagent/` — Multi-model subagents (`single`, `parallel`, `chain`) with bundled roles, user/project overrides, comma-separated model fallback lists, and `/agents` inspection.
   - `goal-loop.ts` — Provider-agnostic autonomous loop (`/loop [--max N] [--verify "cmd"] <task>`) that works across `kiro-claude`, `antigravity`, and any other Pi provider, auto-scoring `--verify` pass/fail into Langfuse.
   - `harness-gates.ts` — Mechanically runs `agent-harness.json` `verify` commands and shell syntax checks on `agent_before_settle` (`/gates [status|on|off|run]`), auto-scoring gate pass/fail into Langfuse.
-  - `outside-agent.ts` — `outside_agent` tool + `/outside [status|delegate|review|investigate <prompt>]`. Runs outside agents through bundled `scripts/outside-agent.sh` (models from `catalog.json` `outsideAgents`; override the script with `OUTSIDE_AGENT_SH`). Agents are named `<runner>:<family>`; see [Outside agents](#outside-agents). No OAuth reuse, so no Antigravity ToS risk. Disable with `PI_WORKFLOW_DISABLE_OUTSIDE=1`.
+  - `outside-agent.ts` — `outside_agent` tool + `/outside [status|delegate|review|investigate <prompt>]`. Runs outside agents through bundled `scripts/outside-agent.sh` (models from `catalog.json` `outsideAgents`; override the script with `OUTSIDE_AGENT_SH`). Agents are named `<runner>:<family>`; see [Outside agents](#outside-agents). No OAuth reuse, so no Antigravity ToS risk. Disable with `H2_WORKFLOW_DISABLE_OUTSIDE=1`.
   - `langfuse-trace.ts` — Zero-dependency Langfuse exporter (every trace tagged `harness:pi`, plus `work_id`, `work_source`, `phase`, per-turn token/cache usage, tool spans, nested subagents, automatic gate scores, and deterministic efficiency scores: `turns_per_trace`, `tool_calls_per_trace`, `tool_success_rate`, `cache_hit_rate`; `/langfuse [status|ping|reload|on|off|capture|switch|score]`; opt-in `LANGFUSE_API_MODE=otel` sends OTLP/HTTP to `/api/public/otel/v1/traces`, and failed batches are spooled to `~/.pi/agent/langfuse-spool/<host>/` and re-sent on the next flush). Works identically with local Langfuse v2 (`http://localhost:3000`) and remote Langfuse v3 (`https://langfuse.example.com`).
 - **Lean 4-Step Workflow Prompts (`prompts/`)**
   1. `/intake <ref, URL, or topic>` — `scout` subagent gathers context from any source (Slack, Jira, GitHub, Confluence, Apidog, or pasted spec) + repo scan into a compact brief.
@@ -35,7 +35,7 @@ A portable **Pi package** (no Pi fork required) that brings a lean, model-agnost
 # 1. Install Pi (if not installed)
 curl -fsSL https://pi.dev/install.sh | sh
 
-# 2. Local development install (or use git:github.com/<user>/pi-workflow after pushing)
+# 2. Local development install (or use git:github.com/<user>/h2-workflow after pushing)
 bash scripts/setup-host.sh
 
 # Optional: also symlink templates/AGENTS.md (lean Pi-native engineering rules) -> ~/.pi/agent/AGENTS.md
@@ -44,23 +44,23 @@ bash scripts/setup-host.sh --with-rules
 
 Or without `kiro-gateway` models:
 ```bash
-pi install git:github.com/<user>/pi-workflow
+pi install git:github.com/<user>/h2-workflow
 ```
 
-Remove pi-workflow's host changes (shell fence, `workflow-env.sh`, Claude/Codex/agy hooks, managed symlinks, sync state). User-owned files such as `settings.json`, `langfuse.env`, and `host-local.json` are kept and listed:
+Remove h2-workflow's host changes (shell fence, `workflow-env.sh`, Claude/Codex/agy hooks, managed symlinks, sync state). User-owned files such as `settings.json`, `langfuse.env`, and `host-local.json` are kept and listed:
 ```bash
 bash scripts/setup-host.sh --uninstall --check   # preview
 bash scripts/setup-host.sh --uninstall
 pi remove <package-spec>                         # drop the Pi package itself
 ```
-Uninstall leaves a tombstone in `pi-workflow-sync-state.json` so Pi's startup auto-sync does not re-apply the host files. To use pi-workflow again, run `bash scripts/setup-host.sh` or `/workflow-sync apply`. Uninstall removes only hooks whose command points into a pi-workflow checkout, only symlinks that point at pi-workflow files, and `workflow-env.sh` only when it carries the pi-workflow header; anything else is kept and reported as a warning (exit code 1).
+Uninstall leaves a tombstone in `h2-workflow-sync-state.json` so Pi's startup auto-sync does not re-apply the host files. To use h2-workflow again, run `bash scripts/setup-host.sh` or `/workflow-sync apply`. Uninstall removes only hooks whose command points into a h2-workflow checkout, only symlinks that point at h2-workflow files, and `workflow-env.sh` only when it carries the h2-workflow header; anything else is kept and reported as a warning (exit code 1).
 `setup-host.sh` exits 3 and prints `PARTIAL` when `pi` is not installed, after the host files were already written.
 
 Credentials live under the neutral `common.agents` namespace (macOS Keychain, libsecret or `~/.pi/agent/credentials.json`), never under a repo name, so renaming this repo later needs no migration. Every script reads and writes them through `scripts/credentials/credstore.py`, reached as `~/.pi/agent/bin/agent-cred` (`get|put|delete|list|migrate`; sync-host links it). Reads fall back to the legacy `agent-skills-setup:` namespace only when the new name is not found; writes use the new name only. `agent-cred migrate` (add `--apply`, and `--include-keychain` for Keychain items, which can raise an approval prompt; `--item SLUG:ACCOUNT` for libsecret, which cannot be listed) copies legacy items to the new name and never deletes them. A Keychain secret must be ASCII; newlines and very long values are passed on the command line instead of stdin.
 
 Runtime state lives under `~/.pi/agent` (`config.sh`, `outside-agents.conf`, `credentials.json`, `venv/`). Sync handles the rest of the setup:
 - `legacy-runtime` copies `config.sh`, `outside-agents.conf`, `credentials.json` (merged key by key) and `kiro-gateway.state` from a retired `~/.agent-skills-setup` once. It never overwrites or deletes, and it does not run again after a clean pass, so an `agent-cred delete` is not undone by a later sync.
-- `runtime-venv` builds `~/.pi/agent/venv` from `requirements-runtime.txt` (the SDKs polish-input needs). It needs network, so it is skipped by Pi's startup auto-sync (`--no-install-packages`) and runs under `setup-host.sh`, `/workflow-sync apply` and `update-all.sh`. Set `PI_WORKFLOW_SKIP_RUNTIME_VENV=1` on offline hosts.
+- `runtime-venv` builds `~/.pi/agent/venv` from `requirements-runtime.txt` (the SDKs polish-input needs). It needs network, so it is skipped by Pi's startup auto-sync (`--no-install-packages`) and runs under `setup-host.sh`, `/workflow-sync apply` and `update-all.sh`. Set `H2_WORKFLOW_SKIP_RUNTIME_VENV=1` on offline hosts.
 - Outside agents are probed by `bash scripts/outside-agent.sh init`; `setup-host.sh` prints a hint when no `outside-agents.conf` exists.
 
 Update on any host anytime (just sync + restart Pi or `/reload` — no manual re-config):
@@ -82,7 +82,7 @@ bash scripts/update-all.sh --pi              # also update pi itself and model c
 bash scripts/update-all.sh --clis            # also run `update` on claude, codex, agy and kiro-cli, then re-run the permission tests
 bash scripts/update-all.sh --check           # preview only: host-sync changes plus a current vs latest version table for pi, its npm packages, claude, codex, agy and kiro-cli
 ```
-The CLIs are only upgraded with `--clis`, because the outside-agent permission and sandbox behavior was verified against specific versions; the run ends with `test_outside_agent_permissions` and `test_outside_agent_sandbox`, and their failure makes the run exit 1. The permission tests detect which of `claude`, `codex`, `agy` and `kiro-cli` are installed on the host, check that each one's `--help` still lists every flag pi-workflow passes it, and skip the CLIs that are absent. They need no extra Python packages.
+The CLIs are only upgraded with `--clis`, because the outside-agent permission and sandbox behavior was verified against specific versions; the run ends with `test_outside_agent_permissions` and `test_outside_agent_sandbox`, and their failure makes the run exit 1. The permission tests detect which of `claude`, `codex`, `agy` and `kiro-cli` are installed on the host, check that each one's `--help` still lists every flag h2-workflow passes it, and skip the CLIs that are absent. They need no extra Python packages.
 
 External skills stay pinned to a commit, so a plain update never pulls unreviewed upstream changes; `--bump-external` is the explicit opt-in. Pi packages declared in `host-config.json` are only installed by `sync-host.py` when missing; upgrades come from `pi update --extensions`, which `update-all.sh` runs.
 
@@ -232,14 +232,14 @@ Filter by harness with the `harness:*` tag, and by bridge (`bridge:http-gateway`
 
 ## Integrating with `agent-native`
 
-For heavy, crash-resumable, or unattended multi-agent pipelines (`Plan → Implement → Verify → Review`), delegate one-way from Pi to [`agent-native`](../agent-native) while sharing `pi-workflow/catalog.json` and local Langfuse:
+For heavy, crash-resumable, or unattended multi-agent pipelines (`Plan → Implement → Verify → Review`), delegate one-way from Pi to [`agent-native`](../agent-native) while sharing `h2-workflow/catalog.json` and local Langfuse:
 
 - Generate `agent-native`'s roster from `catalog.json`: `python3 ../agent-native/scripts/generate-agents-config.py --backend kiro --out /tmp/agents-kiro.json`
 - Export `agent-native` run bundles into Langfuse: `python3 ../agent-native/scripts/eval/export-langfuse.py <bundle-dir> --push`
-- Full walkthrough: [`agent-native/docs/use-cases.md`](../agent-native/docs/use-cases.md#7-integrating-with-pi-workflow--langfuse)
+- Full walkthrough: [`agent-native/docs/use-cases.md`](../agent-native/docs/use-cases.md#7-integrating-with-h2-workflow--langfuse)
 
 ## Notes
 
 - **Zero hardcoded secrets:** `scripts/sync-host.py` (called by `setup-host.sh` and `host-sync.ts`) writes `~/.pi/agent/models.json` using `!agent-cred get kiro-gateway proxy-key` (the credential store), or `$KIRO_PROXY_KEY`, and never touches `~/.pi/agent/langfuse.env` or `~/.pi/agent/auth.json`.
-- **Idempotent host sync:** CLI hook sync only upserts managed entries for CLIs already present on the host, preserving all other hooks; shell rc sync writes one `# >>> pi-workflow env >>>` fence sourcing `~/.pi/agent/workflow-env.sh` with `${VAR:-default}` so explicit user overrides win.
+- **Idempotent host sync:** CLI hook sync only upserts managed entries for CLIs already present on the host, preserving all other hooks; shell rc sync writes one `# >>> h2-workflow env >>>` fence sourcing `~/.pi/agent/workflow-env.sh` with `${VAR:-default}` so explicit user overrides win.
 - **Subagents skip `polish-input`:** Child `pi` processes spawned by `subagent` automatically set `POLISH_DISABLE=1`.

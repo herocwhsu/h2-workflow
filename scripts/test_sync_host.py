@@ -29,7 +29,7 @@ def load_module():
 class TestSyncHost(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()
-        patcher = unittest.mock.patch.dict(os.environ, {"PI_WORKFLOW_SKIP_RUNTIME_VENV": "1"})
+        patcher = unittest.mock.patch.dict(os.environ, {"H2_WORKFLOW_SKIP_RUNTIME_VENV": "1"})
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -140,8 +140,8 @@ class TestSyncHost(unittest.TestCase):
             # Verify shell rc preserves original lines and has exactly one fence
             rc_text = zshrc.read_text(encoding="utf-8")
             self.assertIn("export FOO=bar", rc_text)
-            self.assertEqual(rc_text.count("# >>> pi-workflow env >>>"), 1)
-            self.assertEqual(rc_text.count("# <<< pi-workflow env <<<"), 1)
+            self.assertEqual(rc_text.count("# >>> h2-workflow env >>>"), 1)
+            self.assertEqual(rc_text.count("# <<< h2-workflow env <<<"), 1)
 
             # Verify all 3 CLI hooks preserved existing hooks and added sync-cli-sessions
             expected_script = str((REPO_DIR / "scripts" / "sync-cli-sessions.py").resolve())
@@ -165,7 +165,7 @@ class TestSyncHost(unittest.TestCase):
             )
 
             # Verify state file written
-            state = json.loads((pi_dir / "pi-workflow-sync-state.json").read_text(encoding="utf-8"))
+            state = json.loads((pi_dir / "h2-workflow-sync-state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["fingerprint"], res1["fingerprint"])
 
             # Snapshot mtimes and run second apply: MUST be strict no-op (no writes!)
@@ -199,13 +199,13 @@ class TestSyncHost(unittest.TestCase):
             zshrc = home / ".zshrc"
             zshrc.write_text(
                 "# top\n"
-                "# >>> pi-workflow env >>>\n"
+                "# >>> h2-workflow env >>>\n"
                 "source /old/path/env.sh\n"
-                "# <<< pi-workflow env <<<\n"
+                "# <<< h2-workflow env <<<\n"
                 "export KEEP_MIDDLE=1\n"
-                "# >>> pi-workflow env >>>\n"
+                "# >>> h2-workflow env >>>\n"
                 "source /duplicate/env.sh\n"
-                "# <<< pi-workflow env <<<\n"
+                "# <<< h2-workflow env <<<\n"
                 "# bottom\n",
                 encoding="utf-8",
             )
@@ -224,8 +224,8 @@ class TestSyncHost(unittest.TestCase):
             )
             self.assertTrue(any(c.startswith("shell-rc:") for c in res["changed"]))
             text = zshrc.read_text(encoding="utf-8")
-            self.assertEqual(text.count("# >>> pi-workflow env >>>"), 1)
-            self.assertEqual(text.count("# <<< pi-workflow env <<<"), 1)
+            self.assertEqual(text.count("# >>> h2-workflow env >>>"), 1)
+            self.assertEqual(text.count("# <<< h2-workflow env <<<"), 1)
             self.assertIn("# top", text)
             self.assertIn("export KEEP_MIDDLE=1", text)
             self.assertIn("# bottom", text)
@@ -297,7 +297,7 @@ class TestSyncHost(unittest.TestCase):
                         "hooks": {
                             "Stop": [
                                 {"hooks": [{"type": "command", "command": "keep-me"}]},
-                                {"hooks": [{"type": "command", "command": "python3 /old/pi-workflow/scripts/sync-cli-sessions.py --hook-bg claude"}]},
+                                {"hooks": [{"type": "command", "command": "python3 /old/h2-workflow/scripts/sync-cli-sessions.py --hook-bg claude"}]},
                                 {"hooks": [{"type": "command", "command": "python3 /other/sync-cli-sessions.py --hook-bg claude"}]},
                             ]
                         }
@@ -359,7 +359,7 @@ class TestSyncHost(unittest.TestCase):
             )
             self.assertIn("models", chk["changed"])
             self.assertFalse((pi_dir / "workflow-env.sh").exists())
-            self.assertFalse((pi_dir / "pi-workflow-sync-state.json").exists())
+            self.assertFalse((pi_dir / "h2-workflow-sync-state.json").exists())
 
             # Apply in static mode with non-default key-mode ("secret-tool" on macOS)
             self.mod.sync_host(
@@ -511,7 +511,7 @@ class TestSyncHost(unittest.TestCase):
             home = self._make_fake_home(tmp)
             pi_dir = home / ".pi" / "agent"
             zshrc = home / ".zshrc"
-            broken = "# before\n# >>> pi-workflow env >>>\nexport X=1\n"
+            broken = "# before\n# >>> h2-workflow env >>>\nexport X=1\n"
             zshrc.write_text(broken, encoding="utf-8")
 
             res = self.mod.sync_host(
@@ -591,13 +591,13 @@ class TestSyncHost(unittest.TestCase):
                 install_packages=False,
             )
             self.assertEqual(res["missingPackages"], ["npm:pi-agy-provider"])
-            state_path = pi_dir / "pi-workflow-sync-state.json"
+            state_path = pi_dir / "h2-workflow-sync-state.json"
             self.assertTrue(state_path.is_file())
             state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(state["fingerprint"], res["fingerprint"])
             self.assertEqual(state["missingPackages"], ["npm:pi-agy-provider"])
             # Lock file exists from cross-process coordination
-            self.assertTrue((pi_dir / "pi-workflow-sync-state.json.lock").exists())
+            self.assertTrue((pi_dir / "h2-workflow-sync-state.json.lock").exists())
 
     def test_agy_hooks_deduplicates_legacy_key_entries(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -615,7 +615,7 @@ class TestSyncHost(unittest.TestCase):
                                 {"type": "command", "command": "echo keep-me"},
                                 {
                                     "type": "command",
-                                    "command": "python3 /old/pi-workflow/scripts/sync-cli-sessions.py --hook-bg agy",
+                                    "command": "python3 /old/h2-workflow/scripts/sync-cli-sessions.py --hook-bg agy",
                                 },
                             ]
                         },
@@ -669,7 +669,7 @@ class TestSyncHost(unittest.TestCase):
                 "SHELL": "/bin/zsh",
                 "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                 "PI_CODING_AGENT_DIR": str(home / ".pi" / "agent"),
-                "PI_WORKFLOW_SKIP_RUNTIME_VENV": "1",
+                "H2_WORKFLOW_SKIP_RUNTIME_VENV": "1",
             }
             proc = subprocess.run(
                 ["/bin/bash", str(REPO_DIR / "scripts" / "setup-host.sh")],
@@ -694,12 +694,12 @@ class TestSyncHost(unittest.TestCase):
                 repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, shell_rc=zshrc,
                 key_mode="env", apply=True, install_packages=False, with_rules=True,
             )
-            self.assertIn("pi-workflow env", zshrc.read_text(encoding="utf-8"))
+            self.assertIn("h2-workflow env", zshrc.read_text(encoding="utf-8"))
             self.assertIn("sync-cli-sessions.py", (home / ".claude" / "settings.json").read_text(encoding="utf-8"))
 
             preview = self.mod.uninstall_host(repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, shell_rc=zshrc, apply=False)
             self.assertTrue(preview["changed"])
-            self.assertIn("pi-workflow env", zshrc.read_text(encoding="utf-8"), "--check must not modify")
+            self.assertIn("h2-workflow env", zshrc.read_text(encoding="utf-8"), "--check must not modify")
 
             res = self.mod.uninstall_host(repo_dir=REPO_DIR, home_dir=home, pi_agent_dir=pi_dir, shell_rc=zshrc)
             self.assertIn("workflow-env", res["changed"])
@@ -1435,7 +1435,7 @@ class TestLegacyRuntime(unittest.TestCase):
         patcher = unittest.mock.patch.dict(os.environ)
         patcher.start()
         self.addCleanup(patcher.stop)
-        os.environ.pop("PI_WORKFLOW_SKIP_RUNTIME_VENV", None)
+        os.environ.pop("H2_WORKFLOW_SKIP_RUNTIME_VENV", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = pathlib.Path(self.tmp.name) / "home"
@@ -1552,11 +1552,11 @@ class TestLegacyRuntime(unittest.TestCase):
         self.assertTrue(any("--clear" in c for c in calls))
 
     def test_skip_env_var_wins_in_check_mode_too_and_only_for_the_value_1(self):
-        os.environ["PI_WORKFLOW_SKIP_RUNTIME_VENV"] = "1"
+        os.environ["H2_WORKFLOW_SKIP_RUNTIME_VENV"] = "1"
         res = self._sync(apply=False, install_packages=True)
         self.assertNotIn("runtime-venv", res["changed"])
         self.assertTrue(any(s.startswith("runtime-venv") for s in res["skipped"]))
-        os.environ["PI_WORKFLOW_SKIP_RUNTIME_VENV"] = "0"
+        os.environ["H2_WORKFLOW_SKIP_RUNTIME_VENV"] = "0"
         self.assertIn("runtime-venv", self._sync(apply=False, install_packages=True)["changed"])
 
     def test_legacy_copy_failure_is_a_warning_and_not_reported_as_changed(self):

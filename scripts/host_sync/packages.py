@@ -1,4 +1,4 @@
-"""Pi package check and installation for pi-workflow host sync."""
+"""Pi package check and installation for h2-workflow host sync."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def reconcile_packages(
 ) -> tuple[list[str], list[str], bool]:
     """Check declared Pi packages; optionally install missing ones via `pi install`.
 
-    Passes PI_WORKFLOW_DISABLE_AUTO_SYNC=1 to child `pi install` processes so a
+    Passes H2_WORKFLOW_DISABLE_AUTO_SYNC=1 to child `pi install` processes so a
     nested Pi invocation cannot re-enter the host-sync lock.
     """
     if not desired_packages:
@@ -69,7 +69,7 @@ def reconcile_packages(
         return ([], missing, False)
 
     child_env = dict(os.environ)
-    child_env["PI_WORKFLOW_DISABLE_AUTO_SYNC"] = "1"
+    child_env["H2_WORKFLOW_DISABLE_AUTO_SYNC"] = "1"
     installed_now: list[str] = []
     still_missing: list[str] = []
     for pkg in missing:

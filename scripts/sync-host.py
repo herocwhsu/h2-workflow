@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI entrypoint for idempotent pi-workflow host setup reconciliation."""
+"""CLI entrypoint for idempotent h2-workflow host setup reconciliation."""
 
 from __future__ import annotations
 
@@ -39,12 +39,12 @@ from host_sync import (  # noqa: E402
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Idempotently sync pi-workflow host setup.")
+    parser = argparse.ArgumentParser(description="Idempotently sync h2-workflow host setup.")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--apply", action="store_true", help="Apply updates idempotently (default)")
     mode_group.add_argument("--check", action="store_true", help="Dry-run; report pending changes only")
     parser.add_argument("--uninstall", action="store_true", help="Remove the shell fence, workflow-env.sh, CLI hooks, and managed symlinks (add --check to preview)")
-    parser.add_argument("--pull", action="store_true", help="Pull latest pi-workflow before applying")
+    parser.add_argument("--pull", action="store_true", help="Pull latest h2-workflow before applying")
     parser.add_argument("--repo-dir", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parent.parent)
     parser.add_argument("--home", type=pathlib.Path, default=None)
     parser.add_argument("--pi-agent-dir", type=pathlib.Path, default=None)

@@ -1,4 +1,4 @@
-"""Atomic I/O and cross-process locking utilities for pi-workflow host sync."""
+"""Atomic I/O and cross-process locking utilities for h2-workflow host sync."""
 
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ import time
 from datetime import datetime, timezone
 from typing import Iterator, Optional
 
-STATE_FILENAME = "pi-workflow-sync-state.json"
+STATE_FILENAME = "h2-workflow-sync-state.json"
+LEGACY_STATE_FILENAMES = ("pi-workflow-sync-state.json",)
 DEFAULT_LOCK_TIMEOUT_S = 15.0
 
 

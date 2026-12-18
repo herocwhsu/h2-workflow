@@ -438,7 +438,7 @@ def _load_hook_json(cfg_path: pathlib.Path, label: str, warnings: list[str]) -> 
 
 
 def _owned(match_fn: Callable[[Any], bool], owner_roots: tuple[str, ...]) -> Callable[[Any], bool]:
-    """Match only commands that also reference a pi-workflow checkout, so a user's own
+    """Match only commands that also reference a h2-workflow checkout, so a user's own
     script with the same file name is never removed."""
     return lambda cmd: bool(match_fn(cmd)) and any(root in cmd for root in owner_roots)
 
@@ -451,7 +451,7 @@ def remove_grouped_cli_hooks(
     warnings: list[str],
     owner_roots: tuple[str, ...],
 ) -> str:
-    """Remove the pi-workflow-managed hooks (sync, polish, safety) for a grouped-hook CLI."""
+    """Remove the h2-workflow-managed hooks (sync, polish, safety) for a grouped-hook CLI."""
     data = _load_hook_json(cfg_path, f"{agent}-hooks", warnings)
     if data is None:
         return "absent"

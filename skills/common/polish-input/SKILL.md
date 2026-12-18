@@ -5,7 +5,7 @@ description: Manage automatic English prompt polishing in Pi via the /polish ext
 
 # polish-input (Pi Native Extension)
 
-`pi-workflow` includes `extensions/polish-input.ts`, which intercepts single-line non-slash user prompts and rewrites them into natural English as a learning side-channel (without spending main-conversation context tokens).
+`h2-workflow` includes `extensions/polish-input.ts`, which intercepts single-line non-slash user prompts and rewrites them into natural English as a learning side-channel (without spending main-conversation context tokens).
 
 ## Commands
 

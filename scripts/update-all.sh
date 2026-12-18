@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# update-all.sh — one-touch update of pi-workflow and everything it manages.
+# update-all.sh — one-touch update of h2-workflow and everything it manages.
 #
 # Usage:
 #   bash scripts/update-all.sh                  # pull, sync host, update Pi packages, gateways
@@ -124,9 +124,9 @@ else
   fi
   if command -v pi >/dev/null 2>&1; then
     if [[ $PI_SELF -eq 1 ]]; then
-      step "update pi and packages" env PI_WORKFLOW_DISABLE_AUTO_SYNC=1 pi update --all
+      step "update pi and packages" env H2_WORKFLOW_DISABLE_AUTO_SYNC=1 pi update --all
     else
-      step "update Pi packages" env PI_WORKFLOW_DISABLE_AUTO_SYNC=1 pi update --extensions
+      step "update Pi packages" env H2_WORKFLOW_DISABLE_AUTO_SYNC=1 pi update --extensions
     fi
   else
     echo "-- pi not on PATH; skipping package update"
