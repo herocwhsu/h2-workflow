@@ -17,7 +17,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
@@ -35,7 +35,31 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { type AgentConfig, type AgentScope, type AgentSource, discoverAgents } from "./agents.ts";
+import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import {
+	candidatesOf,
+	type DispatchDefaults,
+	limitedOut,
+	noteSkips,
+	resolveCandidateModel,
+	resolveOneModel,
+} from "./models.ts";
+import {
+	aggregateUsage,
+	classifyExit,
+	createUnstartedResult,
+	type DisplayItem,
+	getDisplayItems,
+	getFailureSummary,
+	getFinalOutput,
+	getResultOutput,
+	isFailedResult,
+	madeToolCalls,
+	type ProcessOutcome,
+	type SingleResult,
+	type SubagentDetails,
+	truncateParallelOutput,
+} from "./results.ts";
 import { isInside, unsandboxedFallback } from "./sandbox.ts";
 import { findAgentByName } from "../lib/agent-names.ts";
 import { modelUnavailable, overloaded } from "../lib/child-failure.ts";
@@ -53,7 +77,6 @@ import {
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
 const COLLAPSED_ITEM_COUNT = 10;
-const PER_TASK_OUTPUT_CAP = 50 * 1024;
 const TRUNCATION_NOTICE_RESERVE = 256;
 
 function formatTokens(count: number): string {
@@ -154,102 +177,6 @@ function formatToolCall(
 	}
 }
 
-interface UsageStats {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	cost: number;
-	contextTokens: number;
-	turns: number;
-}
-
-type ChildStatus = "pending" | "running" | "completed" | "failed" | "aborted";
-
-interface SingleResult {
-	agent: string;
-	agentSource: AgentSource | "unknown";
-	task: string;
-	status: ChildStatus;
-	exitCode: number | null;
-	messages: Message[];
-	stderr: string;
-	usage: UsageStats;
-	model?: string;
-	/** `agent → provider/model [family, …]`, set once the model is picked. */
-	modelLabel?: string;
-	stopReason?: string;
-	errorMessage?: string;
-	/** The provider's own error from the child's last message, unlike the synthesized exit-code text. */
-	providerError?: string;
-	terminationSignal?: NodeJS.Signals;
-	step?: number;
-}
-
-interface SubagentDetails {
-	mode: "single" | "parallel" | "chain";
-	results: SingleResult[];
-	isError: boolean;
-}
-
-function getFinalOutput(messages: Message[]): string {
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const msg = messages[i];
-		if (msg.role === "assistant") {
-			for (const part of msg.content) {
-				if (part.type === "text") return part.text;
-			}
-		}
-	}
-	return "";
-}
-
-function isFailedResult(result: SingleResult): boolean {
-	return result.status === "failed" || result.status === "aborted";
-}
-
-function getFailureEvidence(result: SingleResult): string {
-	const evidence: string[] = [];
-	const seen = new Set<string>();
-	const add = (label: string, value: string | undefined) => {
-		const text = value?.trim();
-		if (!text || seen.has(text)) return;
-		seen.add(text);
-		evidence.push(`${label}: ${text}`);
-	};
-
-	add("Error", result.errorMessage);
-	add("Signal", result.terminationSignal);
-	add("stderr", result.stderr);
-	add("Assistant output", getFinalOutput(result.messages));
-	return evidence.join("\n\n") || "(no output)";
-}
-
-function getFailureSummary(result: SingleResult): string {
-	return (
-		result.errorMessage?.trim() ||
-		(result.terminationSignal ? `Terminated by signal ${result.terminationSignal}` : "") ||
-		result.stderr.trim() ||
-		getFinalOutput(result.messages) ||
-		"(no output)"
-	);
-}
-
-function getResultOutput(result: SingleResult): string {
-	return isFailedResult(result) ? getFailureEvidence(result) : getFinalOutput(result.messages) || "(no output)";
-}
-
-function truncateParallelOutput(output: string): string {
-	const byteLength = Buffer.byteLength(output, "utf8");
-	if (byteLength <= PER_TASK_OUTPUT_CAP) return output;
-
-	let truncated = output.slice(0, PER_TASK_OUTPUT_CAP);
-	while (Buffer.byteLength(truncated, "utf8") > PER_TASK_OUTPUT_CAP) {
-		truncated = truncated.slice(0, -1);
-	}
-	return `${truncated}\n\n[Output truncated: ${byteLength - Buffer.byteLength(truncated, "utf8")} bytes omitted. Full output preserved in tool details.]`;
-}
-
 function truncateModelOutput(output: string): string {
 	const initial = truncateHead(output);
 	if (!initial.truncated) return output;
@@ -261,21 +188,6 @@ function truncateModelOutput(output: string): string {
 	const omittedBytes = initial.totalBytes - body.outputBytes;
 	const notice = `[Output truncated: ${omittedBytes} bytes omitted. Full output preserved in tool details.]`;
 	return body.content ? `${body.content}\n\n${notice}` : notice;
-}
-
-type DisplayItem = { type: "text"; text: string } | { type: "toolCall"; name: string; args: Record<string, any> };
-
-function getDisplayItems(messages: Message[]): DisplayItem[] {
-	const items: DisplayItem[] = [];
-	for (const msg of messages) {
-		if (msg.role === "assistant") {
-			for (const part of msg.content) {
-				if (part.type === "text") items.push({ type: "text", text: part.text });
-				else if (part.type === "toolCall") items.push({ type: "toolCall", name: part.name, args: part.arguments });
-			}
-		}
-	}
-	return items;
 }
 
 async function mapWithConcurrencyLimit<TIn, TOut>(
@@ -366,27 +278,6 @@ export function readonlyRepoRoots(cwd: string): string[] {
 
 type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
 
-interface DispatchDefaults {
-	model?: string;
-	thinkingLevel?: ThinkingLevel;
-	resolveModel?: (candidates?: string[]) => string | undefined;
-	/** What this host can run; when set, models are allocated from it. */
-	allocation?: HostAllocation;
-}
-
-function resolveOneModel(defaults: DispatchDefaults): (spec: string) => string | undefined {
-	if (defaults.allocation) {
-		const allocation = defaults.allocation;
-		return (spec) => allocation.resolve(spec);
-	}
-	return (spec) => (defaults.resolveModel ? defaults.resolveModel([spec]) : spec);
-}
-
-function candidatesOf(defaults: DispatchDefaults, agent: AgentConfig | undefined): string[] | undefined {
-	if (!agent) return undefined;
-	return defaults.allocation ? defaults.allocation.candidatesFor(agent) : agent.models;
-}
-
 function subagentCatalog(): SubagentCatalog {
 	try {
 		const file = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "catalog.json");
@@ -456,21 +347,6 @@ async function checkLimits(specs: string[], allocation?: HostAllocation): Promis
 	return parseCheckOutput(run.stdout);
 }
 
-/** A pick that skipped usage-limited candidates says which and until when. */
-function noteSkips(pick: ModelPick, allocation: HostAllocation | undefined, agent: AgentConfig | undefined): ModelPick {
-	if (!allocation || !agent) return pick;
-	const skipped = allocation.skippedFor(agent);
-	const specs = Object.keys(skipped).filter((s) => s !== pick.model);
-	if (specs.length === 0) return pick;
-	const notes = Object.fromEntries(specs.map((s) => [s, `rate-limited until ${untilLabel(skipped[s])}`]));
-	return {
-		...pick,
-		fallback: true,
-		retriedAfter: [...(pick.retriedAfter ?? []), ...specs],
-		failureNotes: { ...pick.failureNotes, ...notes },
-	};
-}
-
 function hostModelsFile(): string {
 	return path.join(getAgentDir(), "state", "host-models.json");
 }
@@ -493,40 +369,6 @@ function resultLabel(r: SingleResult): string {
 	return r.modelLabel ?? r.agent;
 }
 
-function resolveCandidateModel(
-	candidates: string[] | undefined,
-	registry: ExtensionContext["modelRegistry"],
-): string | undefined {
-	if (!candidates || candidates.length === 0) return undefined;
-	const available = registry.getAvailable();
-	for (const raw of candidates) {
-		const spec = raw.trim();
-		if (!spec) continue;
-		const slash = spec.indexOf("/");
-		if (slash > 0) {
-			const provider = spec.slice(0, slash);
-			const id = spec.slice(slash + 1);
-			const exact = registry.find(provider, id);
-			if (exact && registry.hasConfiguredAuth(exact)) {
-				return `${exact.provider}/${exact.id}`;
-			}
-		}
-		const match = available.find(
-			(m) =>
-				`${m.provider}/${m.id}`.toLowerCase() === spec.toLowerCase() ||
-				m.id.toLowerCase() === spec.toLowerCase(),
-		);
-		if (match) return `${match.provider}/${match.id}`;
-	}
-	return undefined;
-}
-
-interface ProcessOutcome {
-	code: number | null;
-	signal: NodeJS.Signals | null;
-	spawnError?: Error;
-}
-
 interface ResolvedAgent {
 	agent?: AgentConfig;
 	available: AgentConfig[];
@@ -541,46 +383,6 @@ function resolveAgent(defaultCwd: string, scope: AgentScope, name: string, cwd?:
 		available: discovery.agents,
 		cwd: effectiveCwd,
 	};
-}
-
-function createUnstartedResult(
-	agent: string,
-	task: string,
-	step: number | undefined,
-	status: "aborted" | "failed",
-	errorMessage?: string,
-): SingleResult {
-	return {
-		agent,
-		agentSource: "unknown",
-		task,
-		status,
-		exitCode: null,
-		messages: [],
-		stderr: "",
-		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
-		errorMessage,
-		step,
-	};
-}
-
-/** Every candidate and the session model are usage-limited: say so instead of running anyway. */
-function limitedOut(defaults: DispatchDefaults, pick: ModelPick): string | undefined {
-	const allocation = defaults.allocation;
-	const skipped = pick.retriedAfter ?? [];
-	if (!allocation || skipped.length === 0) return undefined;
-	const sessionUntil = defaults.model ? allocation.blockedUntil(defaults.model) : undefined;
-	if (defaults.model && !sessionUntil) return undefined;
-	const untils = skipped.map((s) => allocation.blockedUntil(s)).filter((u): u is string => !!u);
-	if (sessionUntil) untils.push(sessionUntil);
-	const earliest = untils.sort((a, b) => Date.parse(a) - Date.parse(b))[0];
-	return `All candidate models are usage-limited${earliest ? `; earliest reset ${untilLabel(earliest)}` : ""}. Not started.`;
-}
-
-function madeToolCalls(result: SingleResult): boolean {
-	return result.messages.some(
-		(m) => m.role === "toolResult" || (m.role === "assistant" && m.content.some((part) => part.type === "toolCall")),
-	);
 }
 
 /** Families other cross-family tasks in the same dispatch hold, and a way to record a re-pick. */
@@ -917,25 +719,9 @@ async function runSingleAgentOnce(
 		currentResult.exitCode = outcome.code;
 		currentResult.terminationSignal = outcome.signal ?? undefined;
 
-		if (wasAborted) {
-			currentResult.status = "aborted";
-			currentResult.errorMessage ||= "Subagent was aborted";
-		} else if (outcome.spawnError) {
-			currentResult.status = "failed";
-			currentResult.errorMessage = `Failed to spawn subagent: ${outcome.spawnError.message}`;
-		} else if (outcome.signal) {
-			currentResult.status = "failed";
-			currentResult.errorMessage ||= `Subagent terminated by signal ${outcome.signal}`;
-		} else if (outcome.code !== 0) {
-			currentResult.status = "failed";
-			currentResult.errorMessage ||= `Subagent exited with code ${outcome.code}`;
-		} else if (currentResult.stopReason === "aborted") {
-			currentResult.status = "aborted";
-		} else if (currentResult.stopReason === "error") {
-			currentResult.status = "failed";
-		} else {
-			currentResult.status = "completed";
-		}
+		const final = classifyExit(currentResult, outcome, wasAborted);
+		currentResult.status = final.status;
+		currentResult.errorMessage = final.errorMessage;
 		return currentResult;
 	} finally {
 		if (tmpPromptPath) {
@@ -1470,27 +1256,6 @@ export default function (pi: ExtensionAPI) {
 				if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
 				return new Text(text, 0, 0);
 			}
-
-			const aggregateUsage = (results: SingleResult[]): UsageStats => {
-				const total: UsageStats = {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					cost: 0,
-					contextTokens: 0,
-					turns: 0,
-				};
-				for (const result of results) {
-					total.input += result.usage.input;
-					total.output += result.usage.output;
-					total.cacheRead += result.usage.cacheRead;
-					total.cacheWrite += result.usage.cacheWrite;
-					total.cost += result.usage.cost;
-					total.turns += result.usage.turns;
-				}
-				return total;
-			};
 
 			if (details.mode === "chain") {
 				const successCount = details.results.filter((result) => result.status === "completed").length;
