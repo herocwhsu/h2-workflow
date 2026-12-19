@@ -216,7 +216,7 @@ class AnthropicKeychainProvider(AuthProvider):
                         break
 
             return _stored_credential("anthropic", user)
-        except OSError:
+        except (OSError, ValueError):
             return None
 
 
@@ -241,7 +241,7 @@ class GeminiKeychainProvider(AuthProvider):
                         break
 
             return _stored_credential("gemini", user)
-        except OSError:
+        except (OSError, ValueError):
             return None
 
 

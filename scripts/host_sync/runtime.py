@@ -59,7 +59,7 @@ def _merge_credentials(src: pathlib.Path, dst: pathlib.Path, warnings: list[str]
     try:
         cur = _load_json_object(dst)
         cur.update(missing)
-        agentfs.atomic_write_text(dst, json.dumps(cur, indent=2))
+        agentfs.atomic_write_text(dst, json.dumps(cur, indent=2), mode=0o600)
         return True
     except (OSError, ValueError) as exc:
         warnings.append(f"legacy-runtime: cannot merge credentials.json: {exc}")

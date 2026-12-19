@@ -199,9 +199,11 @@ def _run_sync(args: argparse.Namespace, cfg: dict[str, str], state_path: pathlib
     state: dict[str, Any] = {}
     if state_path.is_file():
         try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-        except Exception:
-            state = {}
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = None
+        if isinstance(loaded, dict):
+            state = loaded
 
     prior_backoff_at: float | None = None
     if isinstance(state.get("_backoff"), dict):

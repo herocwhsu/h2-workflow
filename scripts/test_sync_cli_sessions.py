@@ -863,6 +863,10 @@ class TestSyncCliSessions(unittest.TestCase):
         self.assertEqual(gen_attrs["langfuse.observation.type"]["stringValue"], "generation")
         self.assertEqual(gen_attrs["langfuse.observation.model.name"]["stringValue"], "kiro-claude/claude-sonnet-5.5")
 
+    def test_otlp_ids_and_timestamps_have_fallbacks(self):
+        self.assertRegex(self.mod._to_hex_id("zz", 16), r"^[0-9a-f]{16}$")
+        self.assertTrue(self.mod._iso_to_unix_nano(None).isdigit())
+
     def test_malformed_json_shapes_are_skipped_not_fatal(self):
         with tempfile.TemporaryDirectory() as tmp:
             sdir = pathlib.Path(tmp) / "sess_bad"

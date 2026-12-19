@@ -250,8 +250,7 @@ def sync_host(
 ) -> dict[str, Any]:
     resolved_repo = repo_dir.resolve()
     home = (home_dir or pathlib.Path.home()).resolve()
-    agent_dir = (
-pi_agent_dir or agentfs.agent_dir(home)).resolve()
+    agent_dir = (pi_agent_dir or agentfs.agent_dir(home)).resolve()
 
     if apply:
         try:
