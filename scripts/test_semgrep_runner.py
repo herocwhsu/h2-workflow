@@ -189,8 +189,117 @@ class TestSemgrepRunnerScope(unittest.TestCase):
             self.assertFalse(any("shell.yml" in c or "yaml.yml" in c for c in out["configs"]))
 
 
+    def test_include_limits_changed_files_to_matching_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_pushed_repo(pathlib.Path(td), {
+                "stack": [],
+                "semgrep": {
+                    "rulesets": ["p/kubernetes"],
+                    "include": ["services/**/*.yaml", "cluster/**/*.yml", "**/*.sh"],
+                },
+            })
+            for rel in ["services/a/deploy.yaml", "services/b.yaml", "cluster/x/y/z.yml", "docs/conf.yaml",
+                        "run.sh", "tools/deep/x.sh", "README2.md"]:
+                f = repo / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("a: 1\n", encoding="utf-8")
+            res = _dry_run(repo)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            out = json.loads(res.stdout)
+            self.assertEqual(out["targets"], ["cluster/x/y/z.yml", "run.sh", "services/a/deploy.yaml", "services/b.yaml", "tools/deep/x.sh"])
+
+    def test_include_and_exclude_use_gitignore_rules_like_semgrep(self) -> None:
+        files = ["run.sh", "deep/d/z.sh", "services/b.yaml", "services/a/c.yml", "services/vendor/v.yaml", "docs/x.yaml"]
+        cases = [
+            ({"include": ["*.sh"]}, ["deep/d/z.sh", "run.sh"]),
+            ({"include": ["services"]}, ["services/a/c.yml", "services/b.yaml", "services/vendor/v.yaml"]),
+            ({"include": ["services/"], "exclude": ["vendor"]}, ["services/a/c.yml", "services/b.yaml"]),
+            ({"include": ["services/*"]}, ["services/a/c.yml", "services/b.yaml", "services/vendor/v.yaml"]),
+            ({"exclude": ["services/**", "*.sh"]}, ["docs/x.yaml"]),
+            ({"include": ["services/*/"]}, ["services/a/c.yml", "services/vendor/v.yaml"]),
+            ({"include": ["run.sh/"]}, []),
+            ({"exclude": ["*/"]}, ["run.sh"]),
+        ]
+        for semgrep, want in cases:
+            with tempfile.TemporaryDirectory() as td:
+                repo = _init_pushed_repo(pathlib.Path(td), {"stack": [], "semgrep": {"rulesets": ["p/x"], **semgrep}})
+                for rel in files:
+                    f = repo / rel
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_text("a: 1\n", encoding="utf-8")
+                res = _dry_run(repo)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(json.loads(res.stdout)["targets"] if want else [], want, (semgrep, res.stdout))
+
+    def test_include_applies_to_full_scans(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_pushed_repo(pathlib.Path(td), {"stack": ["python"], "semgrep": {"include": ["src/**", "lib"]}})
+            res = subprocess.run(["bash", str(RUNNER), "--dry-run", "--all", str(repo)], text=True, capture_output=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            cmd = json.loads(res.stdout)["cmd"]
+            self.assertEqual([cmd[i + 1] for i, a in enumerate(cmd) if a == "--include"], ["src/**", "lib"])
+
+    def test_patterns_outside_the_shared_glob_subset_fail_loudly(self) -> None:
+        bad_values = [
+            ["/etc/**"], ["../x/**"], "src/**", ["!app.py"], ["src/\u0000x.py"], ["src/**\n*"], ["-x"],
+            ["a**b.py"], ["src/[ah]it.py"], ["./src/**"], ["   "], ["src//x"], ["x" * 300], ["#x.py"],
+        ]
+        for key in ("include", "exclude"):
+            for bad in bad_values:
+                with tempfile.TemporaryDirectory() as td:
+                    repo = _init_pushed_repo(pathlib.Path(td), {"stack": ["python"], "semgrep": {key: bad}})
+                    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+                    res = _dry_run(repo)
+                    self.assertEqual(res.returncode, 2, (key, bad, res.stdout, res.stderr))
+
+    def test_matching_stays_fast_on_deep_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_pushed_repo(pathlib.Path(td), {"stack": ["python"], "semgrep": {
+                "include": ["**/a/" * 30 + "b", "*a" * 60 + "*b", "**/x.py"],
+            }})
+            f = repo / ("a/" * 40) / ("a" * 200 + ".py")
+            f.parent.mkdir(parents=True)
+            f.write_text("x = 1\n", encoding="utf-8")
+            res = subprocess.run(["bash", str(RUNNER), "--dry-run", str(repo)], text=True, capture_output=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_file_under_a_symlinked_directory_is_not_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as outside:
+            repo = _init_pushed_repo(pathlib.Path(td), {"stack": ["python"], "semgrep": {}})
+            (pathlib.Path(outside) / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "src").mkdir()
+            (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "src/app.py")
+            _git(repo, "commit", "-q", "-m", "src")
+            shutil.rmtree(repo / "src")
+            (repo / "src").symlink_to(outside)
+            res = _dry_run(repo)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("SKIP", res.stdout)
+
 @unittest.skipUnless(shutil.which("semgrep"), "semgrep not installed")
 class TestSemgrepRunnerLive(unittest.TestCase):
+    def test_include_and_exclude_select_what_semgrep_selects(self) -> None:
+        files = ["run.sh", "deep/d/z.sh", "services/b.yaml", "services/a/c.yml", "src/x.py/y.py", "src/d.py", "foo.sh"]
+        cases = [("include", "services/*/"), ("include", "src/**/"), ("include", "*.sh"), ("exclude", "*/"),
+                 ("exclude", "foo.sh/"), ("include", "**/src"), ("exclude", "services")]
+        with tempfile.TemporaryDirectory() as rd:
+            rule = pathlib.Path(rd) / "r.yml"
+            rule.write_text("rules:\n- id: none\n  pattern-regex: zz-never\n  message: m\n  languages: [generic]\n  severity: ERROR\n")
+            for key, pat in cases:
+                with tempfile.TemporaryDirectory() as td:
+                    repo = _init_pushed_repo(pathlib.Path(td), {"stack": [], "semgrep": {"rulesets": ["p/x"], key: [pat]}})
+                    for rel in files:
+                        f = repo / rel
+                        f.parent.mkdir(parents=True, exist_ok=True)
+                        f.write_text("a\n", encoding="utf-8")
+                    res = _dry_run(repo)
+                    mine = set(json.loads(res.stdout)["targets"]) if res.stdout.startswith("{") else set()
+                    ls = subprocess.run(["semgrep", "scan", "--x-ls", "--config", str(rule), f"--{key}", pat, "--", "."],
+                                        cwd=repo, text=True, capture_output=True)
+                    theirs = {line.strip().removeprefix("./") for line in ls.stdout.splitlines()} & set(files)
+                    self.assertEqual(mine, theirs, (key, pat))
+
     def test_new_finding_blocks_with_detail_on_stderr(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _init_pushed_repo(pathlib.Path(td), {"stack": ["python"], "semgrep": {}})

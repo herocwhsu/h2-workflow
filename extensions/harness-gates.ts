@@ -33,7 +33,15 @@ interface AgentHarnessConfig {
 	project?: { name?: string };
 	stack?: string[];
 	skills?: string[];
-	semgrep?: { enabled?: boolean; extends?: string[]; exclude?: string[]; extraConfig?: string; args?: string[] };
+	semgrep?: {
+		enabled?: boolean;
+		extends?: string[];
+		rulesets?: string[];
+		include?: string[];
+		exclude?: string[];
+		extraConfig?: string;
+		args?: string[];
+	};
 	verify?: string[];
 }
 

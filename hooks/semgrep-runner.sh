@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # semgrep-runner.sh — Repo-local Semgrep runner driven by <repo>/agent-harness.json.
 # Never runs multi-language scans: only loads templates declared in `semgrep.extends`
-# and only scans changed files whose extensions match the repo's declared stack.
+# and only scans changed files whose extensions match the repo's declared stack
+# (and, when `semgrep.include` lists globs, whose path matches one of them).
 #
 # Usage: bash semgrep-runner.sh [--dry-run] [--all] [repo_dir]
 set -euo pipefail
@@ -110,7 +111,100 @@ for rs in str_list(sg, "rulesets"):
         fail(f"invalid ruleset {rs!r} (want p/<name> or r/<id>)")
     configs.append(rs)
 
-excludes = str_list(sg, "exclude")
+MAX_PATTERNS = 50
+MAX_PATTERN_LEN = 200
+
+
+def path_patterns(key: str) -> list[str]:
+    """Repo-relative globs in the subset where this runner and semgrep's gitignore-style
+    --include/--exclude agree: `*`, `?`, `**` as a whole segment, a trailing `/`.
+    Anything else fails loudly rather than scanning a different set in one mode."""
+    raw = sg.get(key)
+    if raw is not None and (not isinstance(raw, list) or not all(isinstance(v, str) and v.strip() for v in raw)):
+        fail(f"{key} must be a list of non-empty strings")
+    pats = str_list(sg, key)
+    if len(pats) > MAX_PATTERNS:
+        fail(f"{key} has more than {MAX_PATTERNS} patterns")
+    for pat in pats:
+        body = pat.rstrip("/")
+        segments = body.split("/")
+        if (
+            len(pat) > MAX_PATTERN_LEN
+            or not body
+            or pat.startswith(("/", "-", "!", "#", "./"))
+            or any(ord(c) < 0x20 or ord(c) == 0x7F or c in "[]{}\\" for c in pat)
+            or ".." in segments
+            or "" in segments
+            or any("**" in seg and seg != "**" for seg in segments)
+        ):
+            fail(f"invalid {key} pattern {pat!r} (want a repo-relative glob: *, ?, ** as a whole segment)")
+    return pats
+
+
+def segment_match(pat: str, name: str) -> bool:
+    """`*` and `?` within one path segment; greedy with one backtrack point, so no blowup."""
+    p = n = 0
+    star, mark = -1, 0
+    while n < len(name):
+        if p < len(pat) and pat[p] in ("?", name[n]):
+            p, n = p + 1, n + 1
+        elif p < len(pat) and pat[p] == "*":
+            star, mark, p = p, n, p + 1
+        elif star >= 0:
+            mark += 1
+            p, n = star + 1, mark
+        else:
+            return False
+    while p < len(pat) and pat[p] == "*":
+        p += 1
+    return p == len(pat)
+
+
+def segments_match(pats: list[str], parts: list[str]) -> bool:
+    """`**` spans zero or more segments (one or more when last); a table, not backtracking."""
+    np_, ns = len(pats), len(parts)
+    ok = [[False] * (ns + 1) for _ in range(np_ + 1)]
+    ok[np_][ns] = True
+    for i in range(np_ - 1, -1, -1):
+        for j in range(ns, -1, -1):
+            if pats[i] == "**":
+                ok[i][j] = (j < ns and (ok[i][j + 1] or ok[i + 1][j + 1])) if i == np_ - 1 else (
+                    ok[i + 1][j] or (j < ns and ok[i][j + 1]))
+            else:
+                ok[i][j] = j < ns and ok[i + 1][j + 1] and segment_match(pats[i], parts[j])
+    return ok[0][0]
+
+
+def compile_pattern(pat: str) -> tuple[list[str], bool, bool]:
+    """(segments, anchored, directory-only). gitignore-style: no `/` inside matches at any depth."""
+    body = pat.rstrip("/")
+    segs: list[str] = []
+    for seg in body.split("/"):
+        if not (seg == "**" and segs and segs[-1] == "**"):
+            segs.append(seg)
+    dir_only = pat.endswith("/")
+    if dir_only and len(segs) > 1 and segs[-1] == "**":
+        segs.pop()  # `src/**/` names src and every directory below it, as `src/` does
+    return segs, "/" in body, dir_only
+
+
+def matches(rel: str, compiled: list[tuple[list[str], bool, bool]]) -> bool:
+    """A pattern matching a parent directory covers everything below it; `x/` matches directories only."""
+    parts = rel.split("/")
+    for segs, anchored, dir_only in compiled:
+        depth = len(parts) - 1 if dir_only else len(parts)
+        if anchored:
+            if any(segments_match(segs, parts[:k]) for k in range(1, depth + 1)):
+                return True
+        elif any(segment_match(segs[0], part) for part in parts[:depth]):
+            return True
+    return False
+
+
+excludes = path_patterns("exclude")
+includes = path_patterns("include")
+exclude_res = [compile_pattern(x) for x in excludes]
+include_res = [compile_pattern(x) for x in includes]
 extra_args = str_list(sg, "args")
 if len(extra_args) % 2 or any(
     extra_args[i] not in ALLOWED_ARGS or extra_args[i + 1].startswith("-")
@@ -150,14 +244,19 @@ else:
         listed = git("ls-files", "-z", "--cached", "--others", "--exclude-standard").stdout
     for rel in sorted({x for x in listed.split("\0") if x}):
         p = repo_root / rel
-        if p.is_symlink() or not p.is_file():
+        if p.is_symlink() or not p.is_file() or not p.resolve().is_relative_to(repo_root):
             continue
         if allowed_exts and p.suffix.lower() not in allowed_exts:
+            continue
+        # semgrep ignores --include/--exclude for files named as targets, so filter here.
+        if include_res and not matches(rel, include_res):
+            continue
+        if exclude_res and matches(rel, exclude_res):
             continue
         targets.append(rel)
 
 if not targets:
-    print("  SKIP  no changed files matching declared stack")
+    print("  SKIP  no changed files matching declared stack and include")
     sys.exit(0)
 
 cmd = ["semgrep", "scan", "--error", "--quiet"]
@@ -167,6 +266,9 @@ for c in configs:
     cmd += ["--config", c]
 for ex in excludes:
     cmd += ["--exclude", ex]
+if scan_all:
+    for inc in includes:
+        cmd += ["--include", inc]
 cmd += extra_args
 cmd += ["--", *targets]
 
