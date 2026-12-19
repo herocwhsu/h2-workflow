@@ -113,5 +113,50 @@ class TestCheckRepoHarness(unittest.TestCase):
         self.assertTrue(all(p.parent == REPO_ROOT.parent for p in listed))
 
 
+class TestCheckRepoHarnessEdges(unittest.TestCase):
+    def test_missing_or_non_git_path_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plain = pathlib.Path(td) / "plain"
+            plain.mkdir()
+            (plain / "AGENTS.md").write_text("~/.agent-skills-setup/x\n", encoding="utf-8")
+            for target in (pathlib.Path(td) / "nope", plain):
+                res = _check(target)
+                self.assertEqual(res.returncode, 1, res.stdout)
+                self.assertIn("not a git repo", res.stdout)
+
+    def test_history_file_with_non_ascii_name_or_grep_color_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repo(pathlib.Path(td), "hist", {
+                "agent-harness.json": GOOD,
+                "docs/archive/\u7b46\u8a18.md": "~/.agent-skills-setup/old.sh\n",
+                "docs/archive/old.md": "~/.agent-skills-setup/foo\n",
+            })
+            subprocess.run(["git", "-C", str(repo), "config", "color.grep", "always"], check=True)
+            res = _check(repo)
+            self.assertEqual(res.returncode, 0, res.stdout)
+
+    def test_colon_in_filename_is_reported_intact(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repo(pathlib.Path(td), "colon", {"agent-harness.json": GOOD, "notes:2026.md": "~/.agent-skills-setup/x\n"})
+            res = _check(repo)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("notes:2026.md:1: retired path", res.stdout)
+
+    def test_skill_outside_work_dir_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for i, bad in enumerate(["../common/agent-native", str(REPO_ROOT / "skills/common/agent-native")]):
+                repo = _repo(pathlib.Path(td), f"trav{i}", {"agent-harness.json": json.dumps({"skills": [bad]})})
+                res = _check(repo)
+                self.assertEqual(res.returncode, 1, res.stdout)
+                self.assertIn("unknown skill", res.stdout)
+
+    def test_non_object_semgrep_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repo(pathlib.Path(td), "badsg", {"agent-harness.json": json.dumps({"semgrep": ["p/python"]})})
+            res = _check(repo)
+            self.assertEqual(res.returncode, 1, res.stdout)
+            self.assertIn("semgrep must be an object", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -59,10 +59,13 @@ def check_harness(repo: pathlib.Path) -> tuple[list[str], list[str]]:
         if not isinstance(skills, list):
             errors.append("agent-harness.json: skills must be a list")
         else:
+            known = {d.parent.name for d in WORK_SKILLS.glob("*/SKILL.md")}
             for name in skills:
-                if not isinstance(name, str) or not (WORK_SKILLS / name / "SKILL.md").is_file():
+                if name not in known:
                     errors.append(f"agent-harness.json: unknown skill {name!r}")
-    if "semgrep" in cfg:
+    if "semgrep" in cfg and not isinstance(cfg["semgrep"], dict):
+        errors.append("agent-harness.json: semgrep must be an object")
+    elif "semgrep" in cfg:
         res = subprocess.run(
             ["bash", str(SEMGREP_RUNNER), "--dry-run", str(repo)], text=True, capture_output=True,
         )
@@ -78,12 +81,15 @@ def is_history(rel: str) -> bool:
 
 def check_retired_paths(repo: pathlib.Path) -> list[str]:
     res = subprocess.run(
-        ["git", "-C", str(repo), "grep", "-nI", "-E", RETIRED_PATH_RE.pattern],
-        text=True, capture_output=True,
+        ["git", "-C", str(repo), "-c", "core.quotepath=false", "grep", "--no-color", "-z", "-nI", "-E",
+         RETIRED_PATH_RE.pattern],
+        capture_output=True,
     )
+    if res.returncode not in (0, 1):
+        return [f"git grep failed: {res.stderr.decode(errors='replace').strip()}"]
     errors = []
-    for line in res.stdout.splitlines():
-        rel, lineno, text = line.split(":", 2)
+    for line in res.stdout.decode(errors="replace").splitlines():
+        rel, lineno, text = line.split("\0", 2)
         if not is_history(rel):
             errors.append(f"{rel}:{lineno}: retired path: {text.strip()[:120]}")
     return errors
@@ -100,6 +106,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     failed = False
     for repo in repos:
+        if not (repo / ".git").exists():
+            failed = True
+            print(f"{repo.name}: FAIL\n  not a git repo: {repo}")
+            continue
         errors, infos = check_harness(repo)
         errors += check_retired_paths(repo)
         if errors:
