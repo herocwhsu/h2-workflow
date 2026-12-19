@@ -863,6 +863,26 @@ class TestSyncCliSessions(unittest.TestCase):
         self.assertEqual(gen_attrs["langfuse.observation.type"]["stringValue"], "generation")
         self.assertEqual(gen_attrs["langfuse.observation.model.name"]["stringValue"], "kiro-claude/claude-sonnet-5.5")
 
+    def test_malformed_json_shapes_are_skipped_not_fatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = pathlib.Path(tmp) / "sess_bad"
+            sdir.mkdir()
+            (sdir / "session.json").write_text("[1, 2]", encoding="utf-8")
+            msg_file = sdir / "messages.jsonl"
+            msg_file.write_text(
+                "[1]\n\"text\"\nnot json\n"
+                + json.dumps({"timestamp": "2026-12-16T02:00:01Z", "payload": {"type": "user", "content": "hi"}})
+                + "\n",
+                encoding="utf-8",
+            )
+            events = self.mod.parse_kiro_session(msg_file, capture="sanitized")
+            self.assertTrue(any(e["type"] == "trace-create" for e in events))
+
+            state_path = pathlib.Path(tmp) / "state.json"
+            state_path.write_text("[]", encoding="utf-8")
+            self.mod.save_state(state_path, {"k": [1]})
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["k"], [1])
+
     def test_parse_kiro_session_emits_harness_tag_and_credits(self):
         with tempfile.TemporaryDirectory() as tmp:
             sdir = pathlib.Path(tmp) / "sess_test123"

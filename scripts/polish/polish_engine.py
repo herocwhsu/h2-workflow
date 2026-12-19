@@ -145,13 +145,10 @@ class ClaudeSessionProvider(AuthProvider):
                 timeout=2,
             )
             if result.returncode == 0 and result.stdout.strip():
-                data = json.loads(result.stdout.strip())
-                oauth = data.get("claudeAiOauth", {})
-                token = oauth.get("accessToken")
-                expires_at_ms = oauth.get("expiresAt", 0)
-                if token and time.time() * 1000 < expires_at_ms:
+                token = _live_oauth_token(json.loads(result.stdout.strip()))
+                if token:
                     return token
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError):
             pass
 
         # 2. Legacy/fallback credentials.json file
@@ -159,15 +156,21 @@ class ClaudeSessionProvider(AuthProvider):
         if not creds_path.exists():
             return None
         try:
-            data = json.loads(creds_path.read_text())
-            oauth = data.get("claudeAiOauth", {})
-            token = oauth.get("accessToken")
-            expires_at_ms = oauth.get("expiresAt", 0)
-            if token and time.time() * 1000 < expires_at_ms:
-                return token
-        except Exception:
-            pass
+            return _live_oauth_token(json.loads(creds_path.read_text()))
+        except (OSError, ValueError):
+            return None
+
+
+def _live_oauth_token(data: object) -> str | None:
+    """The Claude Code OAuth access token in `data`, if it has not expired."""
+    oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
+    if not isinstance(oauth, dict):
         return None
+    token = oauth.get("accessToken")
+    expires_at_ms = oauth.get("expiresAt", 0)
+    if isinstance(token, str) and token and isinstance(expires_at_ms, (int, float)) and time.time() * 1000 < expires_at_ms:
+        return token
+    return None
 
 
 class AnthropicKeyProvider(AuthProvider):
@@ -213,9 +216,8 @@ class AnthropicKeychainProvider(AuthProvider):
                         break
 
             return _stored_credential("anthropic", user)
-        except Exception:
-            pass
-        return None
+        except OSError:
+            return None
 
 
 class GeminiKeychainProvider(AuthProvider):
@@ -239,9 +241,8 @@ class GeminiKeychainProvider(AuthProvider):
                         break
 
             return _stored_credential("gemini", user)
-        except Exception:
-            pass
-        return None
+        except OSError:
+            return None
 
 
 # ---------------------------------------------------------------------------

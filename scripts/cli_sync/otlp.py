@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import re
@@ -260,7 +261,7 @@ def _post_json_batch(
                         n_err = min(rejected, batch_len)
                         return batch_len - n_err, n_err
             return batch_len, 0
-    except Exception:
+    except (OSError, http.client.HTTPException, ValueError):
         return 0, batch_len
 
 

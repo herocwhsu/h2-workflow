@@ -106,9 +106,11 @@ def save_state(
         current: dict[str, Any] = {}
         if state_path.is_file():
             try:
-                current = json.loads(state_path.read_text(encoding="utf-8"))
-            except Exception:
-                current = {}
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                loaded = None
+            if isinstance(loaded, dict):
+                current = loaded
         if prune_missing:
             for k in list(current.keys()):
                 if not k.startswith("_") and not pathlib.Path(k).exists():

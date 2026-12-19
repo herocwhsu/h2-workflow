@@ -67,7 +67,7 @@ def format_payload(value: Any, capture: str) -> Any:
             return {"length": len(value)}
         try:
             return {"bytes": len(json.dumps(value, ensure_ascii=False))}
-        except Exception:
+        except (TypeError, ValueError):
             return {"type": type(value).__name__}
 
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)

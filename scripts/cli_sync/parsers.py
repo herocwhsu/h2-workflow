@@ -497,12 +497,12 @@ def _codex_output_is_error(output: Any) -> bool:
         return True
     try:
         parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            meta = parsed.get("metadata") or {}
-            if isinstance(meta, dict) and meta.get("exit_code") not in (None, 0):
-                return True
-    except Exception:
-        pass
+    except ValueError:
+        return False
+    if isinstance(parsed, dict):
+        meta = parsed.get("metadata") or {}
+        if isinstance(meta, dict) and meta.get("exit_code") not in (None, 0):
+            return True
     return False
 
 
@@ -1131,9 +1131,10 @@ def parse_kiro_session(path: pathlib.Path, capture: str = "sanitized") -> list[d
     session_meta: dict[str, Any] = {}
     if meta_file.is_file():
         try:
-            session_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        except Exception:
-            session_meta = {}
+            loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = None
+        session_meta = loaded if isinstance(loaded, dict) else {}
 
     sess_id = str(session_meta.get("id") or path.parent.name)
     workspaces = session_meta.get("workspacePaths") or session_meta.get("rootPaths") or []
@@ -1154,7 +1155,9 @@ def parse_kiro_session(path: pathlib.Path, capture: str = "sanitized") -> list[d
             continue
         try:
             rec = json.loads(line)
-        except Exception:
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
             continue
         payload = rec.get("payload")
         if not isinstance(payload, dict):
