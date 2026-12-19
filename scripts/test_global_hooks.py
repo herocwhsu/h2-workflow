@@ -212,5 +212,32 @@ class TestGlobalStopLargePayload(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
 
 
+SYSTEM_BASH = pathlib.Path("/bin/bash")
+
+
+@unittest.skipUnless(SYSTEM_BASH.exists(), "no /bin/bash")
+class TestHooksUnderSystemBash(unittest.TestCase):
+    """macOS /bin/bash is 3.2; hooks may be started by it rather than a newer bash on PATH."""
+
+    def test_every_hook_parses(self) -> None:
+        for hook in sorted((REPO_ROOT / "hooks").glob("*.sh")):
+            res = subprocess.run([str(SYSTEM_BASH), "-n", str(hook)], text=True, capture_output=True)
+            self.assertEqual(res.returncode, 0, f"{hook.name}: {res.stderr}")
+
+    def test_stop_on_repo_with_own_config_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = _init_repo_ahead_of_origin(pathlib.Path(td))
+            subprocess.run(["git", "-C", str(work), "push", "-q"], check=True)
+            (work / ".claude").mkdir()
+            (work / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+                {"type": "command", "command": "bash .claude/hooks/secret-scan.sh"}]}]}}), encoding="utf-8")
+            res = subprocess.run(
+                [str(SYSTEM_BASH), str(GLOBAL_HOOK), "claude", "stop"],
+                input=json.dumps({"cwd": str(work)}), text=True, capture_output=True,
+                env={k: v for k, v in os.environ.items() if k != "OUTSIDE_AGENT_PURPOSE"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

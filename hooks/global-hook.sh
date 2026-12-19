@@ -49,54 +49,26 @@ case "$agent" in
   agy)    own=(.agents/hooks.json) ;;
   codex)  own=(.codex/hooks.json) ;;
 esac
-# Names of the hooks this repo's own agent config runs on this event. Only commands
-# under the event's key count, so a deny rule or an edit hook naming a script
-# does not suppress the global stop hook.
+# Hooks this repo's own agent config runs on this event (see owned-hooks.py).
 case "$event" in
   edit) event_key=PostToolUse ;;
   stop) event_key=Stop ;;
 esac
-owned_names=$(python3 - "$event_key" "${own[@]}" <<'PY' 2>/dev/null
-import json, re, sys
-event, files = sys.argv[1], sys.argv[2:]
-cmds = []
-def under_event(node):
-    if isinstance(node, dict):
-        if isinstance(node.get("command"), str):
-            cmds.append(node["command"])
-        for v in node.values():
-            under_event(v)
-    elif isinstance(node, list):
-        for v in node:
-            under_event(v)
-def find(node):
-    if isinstance(node, dict):
-        for k, v in node.items():
-            if k == event:
-                under_event(v)
-            else:
-                find(v)
-    elif isinstance(node, list):
-        for v in node:
-            find(v)
-for f in files:
-    try:
-        with open(f, encoding="utf-8") as fh:
-            find(json.load(fh))
-    except (OSError, ValueError):
-        continue
-for c in cmds:
-    for m in re.finditer(r"""(?:^|[\s/"'])([A-Za-z0-9_.-]+\.sh)(?=$|[\s"';&|)])""", c):
-        print(m.group(1))
-PY
-)
+present=()
+for f in "${own[@]}"; do
+  [[ -f "$f" ]] && present+=("$f")
+done
+owned_names=""
+if [[ ${#present[@]} -gt 0 ]]; then
+  owned_names=$'\n'$(python3 "$here/owned-hooks.py" "$event_key" "${present[@]}" 2>/dev/null)$'\n'
+fi
 owned() {
-  local n
-  local names=("$1")
-  [[ "$1" == semgrep-runner.sh ]] && names+=(semgrep-guard.sh)
-  for n in "${names[@]}"; do
-    grep -qxF "$n" <<< "$owned_names" && return 0
-  done
+  case "$owned_names" in
+    *$'\n'"$1"$'\n'*) return 0 ;;
+  esac
+  [[ "$1" == semgrep-runner.sh ]] && case "$owned_names" in
+    *$'\n'semgrep-guard.sh$'\n'*) return 0 ;;
+  esac
   return 1
 }
 run=()
