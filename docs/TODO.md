@@ -19,9 +19,7 @@ Handover list for the next session. Remove an item when it is done.
 1. **C11, shared hooks.** hangar and atelier `.claude/hooks` copies differ only in their config blocks. Promote `verify-gate`, `placeholder-guard`, `checkov-guard` and the secret-scan OSV config to h2-workflow, configured from `agent-harness.json` like `semgrep`. First step: a `semgrep.include` path filter so hangar can drop its own `semgrep-guard.sh`.
 2. **Smaller items.**
    - Split `README.md` (quick start plus `docs/`).
-   - hangar and atelier `AGENTS.md` cite exceptions to a commit rule the global rules no longer have.
-   - `sync-host.py --doctor` for missing gitleaks, semgrep, shellcheck and sandbox support.
-   - Test suite speed (~70 s; live semgrep, sandbox and credstore subprocesses).
+   - hangar branch `docs/hooks-shared-note` (worktree `../hangar-wt/docs-hooks-note`, now also restating the commit format in `AGENTS.md`) and atelier branch `docs/commit-format` (worktree `../atelier-wt/docs-commit-format`) wait to be pushed to their `main`.
    - The typecheck in `scripts/test_ts_units.py` skips without `tsc` (repo `node_modules/.bin` or `PATH`); install it on each host, e.g. `npm i --no-save --no-package-lock typescript@5`.
    - `polish-input` pads its entry with a fixed 1: Pi 1.10 does not pass `outputPad` to entry renderers.
 3. **Legacy pi-workflow / agent-skills-setup code** (about 15 places, e.g. `migrate-from-pi-workflow.sh`, fallbacks in `host_sync/`, `lib/lib.sh`, `kiro-gateway.sh`). Remove only after every host shows: `~/.pi/agent/.legacy-runtime-migrated` exists, `agent-cred list` has no legacy entries, shell rc files have no `pi-workflow` lines, and `~/Project/pi-workflow` is gone.

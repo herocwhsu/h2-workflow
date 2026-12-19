@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import shutil
@@ -244,11 +245,13 @@ class TestSemgrepRunnerScope(unittest.TestCase):
             ["/etc/**"], ["../x/**"], "src/**", ["!app.py"], ["src/\u0000x.py"], ["src/**\n*"], ["-x"],
             ["a**b.py"], ["src/[ah]it.py"], ["./src/**"], ["   "], ["src//x"], ["x" * 300], ["#x.py"],
         ]
-        for key in ("include", "exclude"):
-            for bad in bad_values:
-                with tempfile.TemporaryDirectory() as td:
-                    repo = _init_pushed_repo(pathlib.Path(td), {"stack": ["python"], "semgrep": {key: bad}})
-                    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_pushed_repo(pathlib.Path(td), {"stack": ["python"], "semgrep": {}})
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            for key in ("include", "exclude"):
+                for bad in bad_values:
+                    (repo / "agent-harness.json").write_text(
+                        json.dumps({"stack": ["python"], "semgrep": {key: bad}}), encoding="utf-8")
                     res = _dry_run(repo)
                     self.assertEqual(res.returncode, 2, (key, bad, res.stdout, res.stderr))
 
@@ -286,7 +289,9 @@ class TestSemgrepRunnerLive(unittest.TestCase):
         with tempfile.TemporaryDirectory() as rd:
             rule = pathlib.Path(rd) / "r.yml"
             rule.write_text("rules:\n- id: none\n  pattern-regex: zz-never\n  message: m\n  languages: [generic]\n  severity: ERROR\n")
-            for key, pat in cases:
+
+            def compare(case: tuple[str, str]) -> tuple[set, set]:
+                key, pat = case
                 with tempfile.TemporaryDirectory() as td:
                     repo = _init_pushed_repo(pathlib.Path(td), {"stack": [], "semgrep": {"rulesets": ["p/x"], key: [pat]}})
                     for rel in files:
@@ -297,8 +302,12 @@ class TestSemgrepRunnerLive(unittest.TestCase):
                     mine = set(json.loads(res.stdout)["targets"]) if res.stdout.startswith("{") else set()
                     ls = subprocess.run(["semgrep", "scan", "--x-ls", "--config", str(rule), f"--{key}", pat, "--", "."],
                                         cwd=repo, text=True, capture_output=True)
-                    theirs = {line.strip().removeprefix("./") for line in ls.stdout.splitlines()} & set(files)
-                    self.assertEqual(mine, theirs, (key, pat))
+                    return mine, {line.strip().removeprefix("./") for line in ls.stdout.splitlines()} & set(files)
+
+            # Each semgrep start costs seconds; run the cases side by side.
+            with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
+                for case, (mine, theirs) in zip(cases, pool.map(compare, cases)):
+                    self.assertEqual(mine, theirs, case)
 
     def test_new_finding_blocks_with_detail_on_stderr(self) -> None:
         with tempfile.TemporaryDirectory() as td:
