@@ -49,13 +49,53 @@ case "$agent" in
   agy)    own=(.agents/hooks.json) ;;
   codex)  own=(.codex/hooks.json) ;;
 esac
+# Names of the hooks this repo's own agent config runs on this event. Only commands
+# under the event's key count, so a deny rule or an edit hook naming a script
+# does not suppress the global stop hook.
+case "$event" in
+  edit) event_key=PostToolUse ;;
+  stop) event_key=Stop ;;
+esac
+owned_names=$(python3 - "$event_key" "${own[@]}" <<'PY' 2>/dev/null
+import json, re, sys
+event, files = sys.argv[1], sys.argv[2:]
+cmds = []
+def under_event(node):
+    if isinstance(node, dict):
+        if isinstance(node.get("command"), str):
+            cmds.append(node["command"])
+        for v in node.values():
+            under_event(v)
+    elif isinstance(node, list):
+        for v in node:
+            under_event(v)
+def find(node):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == event:
+                under_event(v)
+            else:
+                find(v)
+    elif isinstance(node, list):
+        for v in node:
+            find(v)
+for f in files:
+    try:
+        with open(f, encoding="utf-8") as fh:
+            find(json.load(fh))
+    except (OSError, ValueError):
+        continue
+for c in cmds:
+    for m in re.finditer(r"""(?:^|[\s/"'])([A-Za-z0-9_.-]+\.sh)(?=$|[\s"';&|)])""", c):
+        print(m.group(1))
+PY
+)
 owned() {
-  local names=("$1") f n
+  local n
+  local names=("$1")
   [[ "$1" == semgrep-runner.sh ]] && names+=(semgrep-guard.sh)
-  for f in "${own[@]}"; do
-    for n in "${names[@]}"; do
-      grep -qsE "(^|[/\" ])${n//./\\.}([\"\\ ]|$)" "$f" && return 0
-    done
+  for n in "${names[@]}"; do
+    grep -qxF "$n" <<< "$owned_names" && return 0
   done
   return 1
 }

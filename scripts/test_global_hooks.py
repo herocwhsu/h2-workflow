@@ -152,6 +152,40 @@ class TestGlobalStopSemgrep(unittest.TestCase):
             self.assertEqual(reply.get("decision"), "continue")
             self.assertIn("h2-python-subprocess-shell-true", reply.get("reason", ""))
 
+    def _write(self, work: pathlib.Path, rel: str, data: dict) -> None:
+        f = work / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_single_quoted_repo_stop_hook_counts_as_owned(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = _semgrep_repo(pathlib.Path(td))
+            self._write(work, ".claude/settings.json", {"hooks": {"Stop": [{"hooks": [
+                {"type": "command", "command": "bash '.claude/hooks/semgrep-guard.sh'; true"}]}]}})
+            res = self._stop("claude", work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_hook_named_outside_the_stop_event_is_not_owned(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = _semgrep_repo(pathlib.Path(td))
+            self._write(work, ".claude/settings.json", {
+                "permissions": {"deny": ["Bash(bash hooks/semgrep-runner.sh *)"]},
+                "hooks": {"PostToolUse": [{"hooks": [
+                    {"type": "command", "command": "bash .claude/hooks/semgrep-guard.sh"}]}]},
+            })
+            res = self._stop("claude", work)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("h2-python-subprocess-shell-true", res.stderr)
+
+    def test_agy_block_format_stop_hook_counts_as_owned(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = _semgrep_repo(pathlib.Path(td))
+            self._write(work, ".agents/hooks.json", {"harness-stop": {"Stop": [
+                {"type": "command", "command": "bash .claude/hooks/agent-hook.sh agy stop .claude/hooks/semgrep-guard.sh"}]}})
+            res = self._stop("agy", work)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(res.stdout), {})
+
     def test_repo_owned_semgrep_guard_skips_global_semgrep(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             work = _semgrep_repo(pathlib.Path(td))
