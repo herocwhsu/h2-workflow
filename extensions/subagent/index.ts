@@ -37,6 +37,8 @@ import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, type AgentSource, discoverAgents } from "./agents.ts";
 import { isInside, unsandboxedFallback } from "./sandbox.ts";
+import { findAgentByName } from "../lib/agent-names.ts";
+import { formatModelLabel, type ModelPick, modelFamily, pickModels } from "../lib/model-family.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -164,6 +166,8 @@ interface SingleResult {
 	stderr: string;
 	usage: UsageStats;
 	model?: string;
+	/** `agent → provider/model [family, …]`, set once the model is picked. */
+	modelLabel?: string;
 	stopReason?: string;
 	errorMessage?: string;
 	terminationSignal?: NodeJS.Signals;
@@ -356,6 +360,15 @@ interface DispatchDefaults {
 	resolveModel?: (candidates?: string[]) => string | undefined;
 }
 
+function resolveOneModel(defaults: DispatchDefaults): (spec: string) => string | undefined {
+	return (spec) => (defaults.resolveModel ? defaults.resolveModel([spec]) : spec);
+}
+
+/** Header text: the role plus the model and family it actually runs on. */
+function resultLabel(r: SingleResult): string {
+	return r.modelLabel ?? r.agent;
+}
+
 function resolveCandidateModel(
 	candidates: string[] | undefined,
 	registry: ExtensionContext["modelRegistry"],
@@ -400,7 +413,7 @@ function resolveAgent(defaultCwd: string, scope: AgentScope, name: string, cwd?:
 	const effectiveCwd = path.resolve(defaultCwd, cwd ?? ".");
 	const discovery = discoverAgents(effectiveCwd, scope);
 	return {
-		agent: discovery.agents.find((candidate) => candidate.name === name),
+		agent: findAgentByName(discovery.agents, name),
 		available: discovery.agents,
 		cwd: effectiveCwd,
 	};
@@ -436,6 +449,7 @@ async function runSingleAgent(
 	signal: AbortSignal | undefined,
 	onUpdate: OnUpdateCallback | undefined,
 	makeDetails: (results: SingleResult[]) => SubagentDetails,
+	pick?: ModelPick,
 ): Promise<SingleResult> {
 	if (signal?.aborted) {
 		return createUnstartedResult(agentName, task, step, "aborted", "Subagent was aborted before starting");
@@ -455,11 +469,10 @@ async function runSingleAgent(
 	}
 
 	const args: string[] = ["--mode", "json", "-p", "--no-session"];
-	const resolvedAgentModel = dispatchDefaults.resolveModel
-		? dispatchDefaults.resolveModel(agent.models)
-		: agent.models?.[0];
-	const inheritsDispatchConfig = !resolvedAgentModel;
-	const model = resolvedAgentModel ?? dispatchDefaults.model;
+	const modelPick =
+		pick ?? pickModels([{ candidates: agent.models }], resolveOneModel(dispatchDefaults), dispatchDefaults.model)[0];
+	const inheritsDispatchConfig = !modelPick.model;
+	const model = modelPick.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
 	const thinking = agent.thinking ?? (inheritsDispatchConfig ? dispatchDefaults.thinkingLevel : undefined);
 	if (thinking) {
@@ -487,6 +500,7 @@ async function runSingleAgent(
 		stderr: "",
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
 		model,
+		modelLabel: formatModelLabel(agent.name, modelPick, dispatchDefaults.model),
 		step,
 	};
 
@@ -601,7 +615,13 @@ async function runSingleAgent(
 				proc = spawn(invocation.command, invocation.args, {
 					cwd: effectiveCwd,
 					shell: false,
-					env: { ...process.env, POLISH_DISABLE: "1", PI_LANGFUSE_AGENT_NAME: agent.name },
+					env: {
+						...process.env,
+						POLISH_DISABLE: "1",
+						PI_LANGFUSE_AGENT_NAME: agent.name,
+						PI_LANGFUSE_MODEL_FAMILY: modelFamily(model),
+						PI_LANGFUSE_MODEL_FALLBACK: modelPick.fallback ? "1" : "0",
+					},
 					stdio: ["ignore", "pipe", "pipe"],
 				});
 			} catch (error) {
@@ -728,9 +748,14 @@ export default function (pi: ExtensionAPI) {
 			}
 			const fallback = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "(session default)";
 			const lines = agents.map((agent) => {
-				const resolved = resolveCandidateModel(agent.models, ctx.modelRegistry) ?? `${fallback} (fallback)`;
-				const thinking = agent.thinking ? `:${agent.thinking}` : "";
-				return `- ${agent.name} [${agent.source}] -> ${resolved}${thinking}`;
+				const pick = pickModels(
+					[{ candidates: agent.models }],
+					(spec) => resolveCandidateModel([spec], ctx.modelRegistry),
+					ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+				)[0];
+				const thinking = agent.thinking ? ` thinking:${agent.thinking}` : "";
+				const cross = agent.crossFamily ? " cross-family" : "";
+				return `- ${formatModelLabel(agent.name, pick, fallback)} (${agent.source}${cross}${thinking})`;
 			});
 			ctx.ui.notify(`Subagents:\n${lines.join("\n")}`, "info");
 		},
@@ -903,9 +928,19 @@ export default function (pi: ExtensionAPI) {
 				// Track all results for streaming updates
 				const allResults: SingleResult[] = new Array(params.tasks.length);
 
+				const picks = pickModels(
+					resolvedTasks.map((r) => ({ candidates: r.agent?.models, crossFamily: r.agent?.crossFamily })),
+					resolveOneModel(dispatchDefaults),
+					dispatchDefaults.model,
+				);
+
 				// Initialize placeholder results
 				for (let i = 0; i < params.tasks.length; i++) {
+					const placeholderAgent = resolvedTasks[i].agent;
 					allResults[i] = {
+						modelLabel: placeholderAgent
+							? formatModelLabel(placeholderAgent.name, picks[i], dispatchDefaults.model)
+							: undefined,
 						agent: params.tasks[i].agent,
 						agentSource: "unknown",
 						task: params.tasks[i].task,
@@ -950,6 +985,7 @@ export default function (pi: ExtensionAPI) {
 							}
 						},
 						makeDetails("parallel"),
+						picks[index],
 					);
 					allResults[index] = result;
 					emitParallelUpdate();
@@ -963,7 +999,7 @@ export default function (pi: ExtensionAPI) {
 						isFailedResult(r) && r.stopReason && r.stopReason !== "end"
 							? `${r.status} (${r.stopReason})`
 							: r.status;
-					return `### [${r.agent}] ${status}\n\n${output}`;
+					return `### [${resultLabel(r)}] ${status}\n\n${output}`;
 				});
 				return {
 					content: [
@@ -1004,7 +1040,9 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: truncateModelOutput(getFinalOutput(result.messages) || "(no output)"),
+							text: truncateModelOutput(
+								`[${resultLabel(result)}]\n\n${getFinalOutput(result.messages) || "(no output)"}`,
+							),
 						},
 					],
 					details: makeDetails("single")([result]),
@@ -1105,7 +1143,7 @@ export default function (pi: ExtensionAPI) {
 
 				if (expanded) {
 					const container = new Container();
-					let header = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
+					let header = `${icon} ${theme.fg("toolTitle", theme.bold(resultLabel(r)))}${theme.fg("muted", ` (${r.agentSource})`)}`;
 					if (isRunning) header += ` ${theme.fg("warning", `[${r.status}]`)}`;
 					else if (isError) header += ` ${theme.fg("error", `[${r.stopReason ?? r.status}]`)}`;
 					container.addChild(new Text(header, 0, 0));
@@ -1145,7 +1183,7 @@ export default function (pi: ExtensionAPI) {
 					return container;
 				}
 
-				let text = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
+				let text = `${icon} ${theme.fg("toolTitle", theme.bold(resultLabel(r)))}${theme.fg("muted", ` (${r.agentSource})`)}`;
 				if (isRunning) text += ` ${theme.fg("warning", `[${r.status}]`)}`;
 				else if (isError) text += ` ${theme.fg("error", `[${r.stopReason ?? r.status}]`)}`;
 				if (isError && r.errorMessage) text += `\n${theme.fg("error", `Error: ${r.errorMessage}`)}`;
@@ -1210,7 +1248,7 @@ export default function (pi: ExtensionAPI) {
 						container.addChild(new Spacer(1));
 						container.addChild(
 							new Text(
-								`${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", r.agent)} ${rIcon}`,
+								`${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", resultLabel(r))} ${rIcon}`,
 								0,
 								0,
 							),
@@ -1263,7 +1301,7 @@ export default function (pi: ExtensionAPI) {
 				for (const r of details.results) {
 					const rIcon = resultIcon(r);
 					const displayItems = getDisplayItems(r.messages);
-					text += `\n\n${theme.fg("muted", `─── Step ${r.step}: `)}${theme.fg("accent", r.agent)} ${rIcon}`;
+					text += `\n\n${theme.fg("muted", `─── Step ${r.step}: `)}${theme.fg("accent", resultLabel(r))} ${rIcon}`;
 					if (displayItems.length === 0) {
 						const failed = isFailedResult(r);
 						const summary = failed ? getFailureSummary(r) : "(no output)";
@@ -1308,7 +1346,7 @@ export default function (pi: ExtensionAPI) {
 
 						container.addChild(new Spacer(1));
 						container.addChild(
-							new Text(`${theme.fg("muted", "─── ") + theme.fg("accent", r.agent)} ${rIcon}`, 0, 0),
+							new Text(`${theme.fg("muted", "─── ") + theme.fg("accent", resultLabel(r))} ${rIcon}`, 0, 0),
 						);
 						container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", r.task), 0, 0));
 						if (isFailedResult(r) && r.errorMessage)
@@ -1354,7 +1392,7 @@ export default function (pi: ExtensionAPI) {
 				for (const r of details.results) {
 					const rIcon = resultIcon(r);
 					const displayItems = getDisplayItems(r.messages);
-					text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}`;
+					text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", resultLabel(r))} ${rIcon}`;
 					if (displayItems.length === 0) {
 						const failed = isFailedResult(r);
 						let summary = "(no output)";

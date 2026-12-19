@@ -30,6 +30,8 @@ export interface AgentConfig {
 	/** Ordered fallback list of `provider/modelId` or `modelId` specs. */
 	models?: string[];
 	thinking?: ThinkingLevel;
+	/** Parallel tasks with this flag are steered onto distinct model families. */
+	crossFamily?: boolean;
 	systemPrompt: string;
 	source: AgentSource;
 	filePath: string;
@@ -47,6 +49,7 @@ type AgentFrontmatter = {
 	sandbox?: unknown;
 	model?: unknown;
 	thinking?: unknown;
+	crossFamily?: unknown;
 };
 
 const VALID_THINKING: ReadonlySet<string> = new Set([
@@ -116,6 +119,7 @@ function loadAgentsFromDir(dir: string, source: AgentSource): AgentConfig[] {
 				: undefined,
 			models: parseStringList(frontmatter.model),
 			thinking: parseThinking(frontmatter.thinking),
+			crossFamily: frontmatter.crossFamily === true || frontmatter.crossFamily === "true",
 			systemPrompt: body,
 			source,
 			filePath,

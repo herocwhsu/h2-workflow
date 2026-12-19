@@ -1,7 +1,7 @@
 /**
  * Outside Agent Extension for Pi
  *
- * Runs an outside agent (official `agy` CLI, claude, codex, kiro variants) through
+ * Runs an outside agent (whichever of agy, claude, codex, kiro variants this host enables) through
  * h2-workflow's `scripts/outside-agent.sh run`, which owns agent
  * selection, model table, agy review allowlist, rate-limit state and attempt logging.
  *
@@ -15,13 +15,15 @@
  *   H2_WORKFLOW_DISABLE_OUTSIDE=1  disable this extension
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { modelFamily } from "./lib/model-family.ts";
+import { describeOutsideAgents, parseUsedLine, usedHeader } from "./lib/outside-text.ts";
 
 type Purpose = "delegate" | "review" | "investigate";
 type Family = "claude" | "openai" | "gemini";
@@ -49,11 +51,30 @@ function scriptPath(): string {
 
 /** Map the current pi model to outside-agent.sh's `--from` family (so it picks a different agent). */
 export function familyOf(provider?: string, id?: string): Family {
-	const s = `${provider ?? ""}/${id ?? ""}`.toLowerCase();
-	if (/claude|anthropic|opus|sonnet|haiku/.test(s)) return "claude";
-	if (/gemini|google|antigravity|agy/.test(s)) return "gemini";
-	if (/gpt|openai|codex|o\d/.test(s)) return "openai";
-	return "claude";
+	const f = modelFamily(`${provider ?? ""}/${id ?? ""}`);
+	return f === "gpt" ? "openai" : f === "gemini" ? "gemini" : "claude";
+}
+
+interface HostOutsideAgents {
+	agents: string[];
+	families: string[];
+	runners: string[];
+}
+
+/** Agents enabled in this host's outside-agents.conf; read once at load (`/reload` after editing it). */
+function readHostOutsideAgents(): HostOutsideAgents | undefined {
+	try {
+		const out = execFileSync("bash", [scriptPath(), "status", "--json"], {
+			encoding: "utf-8",
+			timeout: 5000,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		const parsed = JSON.parse(out) as Partial<HostOutsideAgents>;
+		if (!Array.isArray(parsed.agents)) return undefined;
+		return { agents: parsed.agents, families: parsed.families ?? [], runners: parsed.runners ?? [] };
+	} catch {
+		return undefined;
+	}
 }
 
 interface RunArgs {
@@ -145,7 +166,9 @@ export default function (pi: ExtensionAPI) {
 		const r = await runScript(buildArgv(a), effectiveTimeout(a.purpose, a.timeout), signal);
 		if (r.code === 0) {
 			const t = truncateHead(r.stdout.trim(), { maxBytes: MAX_OUTPUT_BYTES });
-			return { ok: true, text: t.content + (t.truncated ? "\n[output truncated]" : "") };
+			const used = parseUsedLine(r.stderr);
+			const header = used ? `${usedHeader(used)}\n` : "";
+			return { ok: true, text: header + t.content + (t.truncated ? "\n[output truncated]" : "") };
 		}
 		// Exit 2 = no outside agent worked: report its stderr line, do not work around it.
 		const why = lastLine(r.stderr) || lastLine(r.stdout) || `exit ${r.code}`;
@@ -157,21 +180,25 @@ export default function (pi: ExtensionAPI) {
 		if ((event.details as { isError?: boolean } | undefined)?.isError) return { isError: true };
 	});
 
+	const host = readHostOutsideAgents();
+	const hostList = (items: string[] | undefined) => (items && items.length > 0 ? items.join(", ") : "none on this host");
+
 	pi.registerTool({
 		name: "outside_agent",
 		label: "Outside Agent",
 		description: [
-			"Run an outside agent (official agy/Gemini CLI, claude, codex) via h2-workflow's outside-agent.sh.",
+			"Run an outside agent via h2-workflow's outside-agent.sh.",
+			describeOutsideAgents(host),
 			"Use for an independent cross-model review, investigation, or delegated task.",
-			"For review/investigate the script prefers a different model family than yours; narrow the pool with `runner` (kiro-cli, kiro-gw, kiro-acp, agy, direct) and/or `family` (claude, gpt, gemini), or pin one with `agent` (e.g. kiro-cli:claude). kiro-acp is read-only.",
-			"On failure, report the error and do not work around it.",
+			"For review/investigate the script prefers a different model family than yours; narrow the pool with `runner` and/or `family`, or pin one with `agent`.",
+			"The result starts with the agent and model that actually ran. On failure, report the error and do not work around it.",
 		].join(" "),
 		parameters: Type.Object({
 			purpose: StringEnum(PURPOSES, { description: "delegate | review | investigate" }),
 			prompt: Type.String({ description: "Self-contained prompt: request, acceptance checks, diff/test output as needed" }),
-			runner: Type.Optional(Type.String({ description: "Filter by runner/transport (kiro-cli, kiro-gw, kiro-acp, agy, direct)" })),
-			family: Type.Optional(Type.String({ description: "Filter by model family (claude, gpt, gemini)" })),
-			agent: Type.Optional(Type.String({ description: "Force a specific agent (e.g. kiro-cli:claude, kiro-gw:gpt, or legacy alias)" })),
+			runner: Type.Optional(Type.String({ description: `Filter by runner/transport (${hostList(host?.runners)})` })),
+			family: Type.Optional(Type.String({ description: `Filter by model family (${hostList(host?.families)})` })),
+			agent: Type.Optional(Type.String({ description: `Force a specific agent (${hostList(host?.agents)})` })),
 			tier: Type.Optional(StringEnum(["better", "normal"] as const, { description: "Model tier override (better | normal). Default: review/investigate=better, delegate=normal" })),
 			model: Type.Optional(Type.String({ description: "agy model name; runs agy only" })),
 			effort: Type.Optional(StringEnum(["low", "medium", "high", "xhigh", "max"] as const, { description: "agy effort; needs model" })),
@@ -208,7 +235,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("outside", {
-		description: "Outside agent (agy/claude/codex via h2-workflow): /outside status | /outside <delegate|review|investigate> <prompt>",
+		description: `Outside agent via h2-workflow (${hostList(host?.agents)}): /outside status | /outside <delegate|review|investigate> <prompt>`,
 		handler: async (args, ctx) => {
 			const text = (args ?? "").trim();
 			if (!text || text === "status") {

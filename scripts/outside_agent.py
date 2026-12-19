@@ -1202,7 +1202,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             fresh["last_used"][name] = _now().astimezone(UTC).isoformat()
             save_state(fresh)
             used = (
-                f"used={name}{f' tier={tier}' if tier else ''}{f' model={model}' if model else ''} skipped={','.join(notes) or '-'}"
+                f"used={name}{f' tier={tier}' if tier else ''}{f' model={resolved_model}' if resolved_model else ''} skipped={','.join(notes) or '-'}"
             )
             # Owner decision 2026-10-20: a fresh context makes a reviewer independent,
             # whatever its model family.
@@ -1339,7 +1339,22 @@ def _kiro_models_status(table: dict[str, dict[str, str]]) -> list[str]:
     return [f"models: {p}" for p in kiro_table_problems(table, listed)] or ["models: ok"]
 
 
+def _status_json() -> int:
+    try:
+        listed = read_conf()
+        out: dict = {"agents": listed}
+    except ConfError as e:
+        listed, out = [], {"agents": [], "error": str(e)}
+    fam = {"openai": "gpt"}
+    out["families"] = sorted({fam.get(KINDS[n].family, KINDS[n].family) for n in listed})
+    out["runners"] = sorted({KINDS[n].runner for n in listed})
+    print(json.dumps(out))
+    return 0
+
+
 def cmd_status(a: argparse.Namespace) -> int:
+    if getattr(a, "json", False):
+        return _status_json()
     now = _now()
     listed: list[str] | None = None
     try:
@@ -1506,7 +1521,8 @@ def main(argv: list[str]) -> int:
     r.add_argument("prompt")
     i = sub.add_parser("init")
     i.add_argument("--force", action="store_true")
-    sub.add_parser("status")
+    st = sub.add_parser("status")
+    st.add_argument("--json", action="store_true", help="print enabled agents, families and runners as JSON (no probes)")
     s = sub.add_parser("reset")
     s.add_argument("target", nargs="?")
     sub.add_parser("allow-agy")

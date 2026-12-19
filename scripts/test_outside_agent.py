@@ -162,11 +162,16 @@ class TestOutsideAgentTimeout(unittest.TestCase):
             unittest.mock.patch.object(self.mod, "_log_outside_run", side_effect=fake_log_run),
             unittest.mock.patch.object(self.mod, "_spawn_kiro_langfuse_sync") as mock_sync,
         ):
-            rc = self.mod.main([
-                "run", "--purpose", "delegate", "--from", "gemini",
-                "--agent", "kiro-cli:claude", "--tier", "better", "hard task",
-            ])
+            import contextlib
+            import io
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = self.mod.main([
+                    "run", "--purpose", "delegate", "--from", "gemini",
+                    "--agent", "kiro-cli:claude", "--tier", "better", "hard task",
+                ])
         self.assertEqual(rc, 0)
+        self.assertIn("used=kiro-cli:claude tier=better model=claude-opus-5.5 ", err.getvalue())
         self.assertEqual(seen, {"name": "kiro-cli:claude", "tier": "better", "model": None})
         self.assertEqual(logged.get("model"), "claude-opus-5.5")
         mock_sync.assert_called_once()
@@ -204,6 +209,32 @@ class TestStatusKiroModels(unittest.TestCase):
         out, kiro = self._status(["direct:claude", "kiro-gw:claude"])
         kiro.assert_called_once()
         self.assertIn("models: ok", out)
+
+
+class TestStatusJson(unittest.TestCase):
+    """`status --json` tells the Pi extension which agents this host has enabled."""
+
+    def _run(self, conf_text):
+        import json, os, subprocess, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            if conf_text is not None:
+                pathlib.Path(td, "outside-agents.conf").write_text(conf_text, encoding="utf-8")
+            env = {**os.environ, "OUTSIDE_AGENT_DIR": td}
+            res = subprocess.run(["python3", str(SCRIPT_PATH), "status", "--json"],
+                                 text=True, capture_output=True, env=env, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return json.loads(res.stdout)
+
+    def test_lists_enabled_agents_with_families_and_runners(self):
+        out = self._run("# comment\nagy\nclaude\n")
+        self.assertEqual(out["agents"], ["agy:gemini", "direct:claude"])
+        self.assertEqual(out["families"], ["claude", "gemini"])
+        self.assertEqual(out["runners"], ["agy", "direct"])
+
+    def test_missing_conf_reports_no_agents_and_the_reason(self):
+        out = self._run(None)
+        self.assertEqual(out["agents"], [])
+        self.assertIn("outside-agent.sh init", out["error"])
 
 
 if __name__ == "__main__":

@@ -19,9 +19,9 @@ A portable **Pi package** (no Pi fork required) that brings a lean, model-agnost
   1. `/intake <ref, URL, or topic>` — `scout` subagent gathers context from any source (Slack, Jira, GitHub, Confluence, Apidog, or pasted spec) + repo scan into a compact brief.
   2. `/plan [focus]` — `planner` subagent (stronger model, read-only) produces Design + TDD Test Plan.
   3. `/tdd [task]` — Single focused `tdd-worker` subagent implements RED → GREEN → REFACTOR in an isolated context.
-  4. `/review [base-ref]` — Runs `reviewer-claude` and `reviewer-codex` **in parallel** for two independent cross-model reviews.
+  4. `/review [base-ref]` — Runs `reviewer-spec` (spec/logic) and `reviewer-edge` (edge cases/security) **in parallel**; both are `crossFamily: true`, so they land on different model families when the host has more than one, and each result header shows the model and family that ran.
 - **Bundled Subagent Roles (`agents/`)**
-  - `scout.md`, `planner.md`, `tdd-worker.md`, `reviewer-claude.md`, `reviewer-codex.md`
+  - `scout.md`, `planner.md`, `tdd-worker.md`, `reviewer-spec.md`, `reviewer-edge.md` (the old names `reviewer-claude` / `reviewer-codex` still resolve to them)
   - Override any role globally in `~/.pi/agent/agents/<name>.md` or per-repo in `.pi/agents/<name>.md`.
 - **Profile-Scoped Skills (`skills/`)** — load only what each host needs (stored per host in `~/.pi/agent/host-local.json`, never overwritten by `git pull`):
   - `common` (always loaded): `agent-native`, `polish-input`, `tmux-yank`
@@ -131,7 +131,7 @@ Canonical IDs are `<runner>:<family>`. Legacy names still work everywhere (`--ag
 
 ### Pi subagents
 
-Agent files in `agents/*.md` list `tools:` that Pi enforces. `bash` can write, so an agent that has `bash` and no `edit`/`write` (`scout`, `reviewer-claude`, `reviewer-codex`) is read-only and runs in a sandbox. The `subagent` extension derives that from `tools:`, so a typo in `sandbox:`, a missing field, or a user or project override of the same name cannot switch it off; `sandbox: readonly-repo` only forces it for an agent without `bash`. The agent's `pi` process runs under the same `sandbox-exec` profile as `outside-agent.sh run --allow-exec` (`outside-agent.sh sandbox-profile --cwd <dir>` prints it).
+Agent files in `agents/*.md` list `tools:` that Pi enforces. `bash` can write, so an agent that has `bash` and no `edit`/`write` (`scout`, `reviewer-spec`, `reviewer-edge`) is read-only and runs in a sandbox. The `subagent` extension derives that from `tools:`, so a typo in `sandbox:`, a missing field, or a user or project override of the same name cannot switch it off; `sandbox: readonly-repo` only forces it for an agent without `bash`. The agent's `pi` process runs under the same `sandbox-exec` profile as `outside-agent.sh run --allow-exec` (`outside-agent.sh sandbox-profile --cwd <dir>` prints it).
 
 - The profile protects the outermost git repo around `cwd`, so a `cwd` in a nested repo or submodule does not leave the parent writable. It also denies `~/.pi/agent/agents` and `~/.pi/agent/extensions` (or `$PI_CODING_AGENT_DIR`), so a sandboxed agent cannot rewrite an agent definition for the next run.
 - On macOS an agent in a sandbox refuses to start outside a git repository.
@@ -203,7 +203,7 @@ flowchart TD
   SB --> C{status changed or unreadable?}
   C -->|yes| E3[error, result discarded]
   C -->|no| OK[return result]
-  SA[Pi subagent: bash and no edit/write<br/>scout, reviewer-claude, reviewer-codex] --> SM{macOS?}
+  SA[Pi subagent: bash and no edit/write<br/>scout, reviewer-spec, reviewer-edge] --> SM{macOS?}
   SM -->|no| NB[run without bash, warn on stderr]
   SM -->|yes| SG{inside a git repo?}
   SG -->|no| E5[refuse to start]

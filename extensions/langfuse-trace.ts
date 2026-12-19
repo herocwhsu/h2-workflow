@@ -437,6 +437,13 @@ function inferSkillAndTask(promptText: string, cwd: string): { skillName: string
 	return { skillName: `pi:${path.basename(cwd) || "session"}`, taskType: "interactive" };
 }
 
+/** Subagent role names do not say which model family ran; the parent passes what actually did. */
+function subagentModelMeta(): { model_family?: string; model_fallback?: boolean } {
+	const family = process.env.PI_LANGFUSE_MODEL_FAMILY?.trim();
+	if (!family) return {};
+	return { model_family: family, model_fallback: process.env.PI_LANGFUSE_MODEL_FALLBACK === "1" };
+}
+
 function extractAssistantText(msg: AssistantMessage): string {
 	const textParts: string[] = [];
 	const toolCalls: string[] = [];
@@ -481,6 +488,9 @@ export default function (pi: ExtensionAPI) {
 		const tags = ["pi", "harness:pi", `project:${project}`, `skill:${skillName}`, `phase:${work.phase}`];
 		if (work.workId) tags.push(`work:${work.workId}`);
 		if (work.workSource) tags.push(`source:${work.workSource}`);
+		const meta = subagentModelMeta();
+		if (meta.model_family) tags.push(`model_family:${meta.model_family}`);
+		if (meta.model_fallback) tags.push("model_fallback");
 		return tags;
 	};
 
@@ -754,6 +764,7 @@ export default function (pi: ExtensionAPI) {
 						...(work.workId ? { work_id: work.workId } : {}),
 						...(work.workSource ? { work_source: work.workSource } : {}),
 						phase: work.phase,
+						...subagentModelMeta(),
 					},
 				},
 				now,
@@ -930,6 +941,7 @@ export default function (pi: ExtensionAPI) {
 						...(work.workId ? { work_id: work.workId } : {}),
 						...(work.workSource ? { work_source: work.workSource } : {}),
 						phase: work.phase,
+						...subagentModelMeta(),
 					},
 				},
 				now,

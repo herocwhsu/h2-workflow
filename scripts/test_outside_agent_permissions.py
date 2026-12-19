@@ -129,7 +129,7 @@ class TestPiSubagentDefinitions(unittest.TestCase):
 
     def test_the_agent_files_are_found_and_parsed(self):
         names = {self.meta(f)["name"] for f in self.AGENTS.glob("*.md")}
-        self.assertEqual(names, {"planner", "scout", "reviewer-claude", "reviewer-codex", "tdd-worker"})
+        self.assertEqual(names, {"planner", "scout", "reviewer-spec", "reviewer-edge", "tdd-worker"})
 
     def test_only_agents_that_may_edit_can_use_bash_without_the_repo_sandbox(self):
         checked = 0

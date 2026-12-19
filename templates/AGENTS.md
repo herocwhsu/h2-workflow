@@ -32,11 +32,11 @@ Follow these rules across all repositories. Repo-specific `AGENTS.md` / `CLAUDE.
   1. `/intake` (`scout`) — gather Jira/Confluence/Apidog + repo context into a compact brief.
   2. `/plan` (`planner`, stronger model, read-only) — Design + TDD test plan; get approval (use `/fork` if splitting subtasks).
   3. `/tdd` (`tdd-worker`) — single-agent RED → GREEN → REFACTOR in an isolated context.
-  4. `/review` (`reviewer-claude` + `reviewer-codex`) — fresh-context review on the cumulative diff before finishing.
+  4. `/review` (`reviewer-spec` + `reviewer-edge`) — fresh-context review on the cumulative diff before finishing.
 - **Scale reviews to risk:**
   - Docs, wording, state files, test-only changes → no subagent review needed.
   - Ordinary code with failing-first tests → 1 fresh-context reviewer.
-  - Hooks, gates, permissions, security, data models, or external API contracts → 2 parallel cross-model reviewers (`reviewer-claude` for spec/logic + `reviewer-codex` for edge cases/security).
+  - Hooks, gates, permissions, security, data models, or external API contracts → 2 parallel reviewers (`reviewer-spec` for spec/logic + `reviewer-edge` for edge cases/security); they run on different model families when the host has more than one, and the result header says when they could not.
 - **Keep reviews sharp and independent:** Give reviewers the diff, acceptance criteria, and already-run test output (so they don't waste turns re-running suites). Omit your own reasoning or claims of verification.
 - **Reviewers can confirm, not just read:** `reviewer-*` subagents and `outside_agent` with `allowExec: true` run commands in a sandbox where the repo is write-protected (macOS; elsewhere `reviewer-*` lose `bash` and `allowExec` is refused). Ask them to reproduce a suspected defect before reporting it. They cannot edit files.
 - **Verify subagent output directly:** Inspect `git diff` / `git show --stat` and test results yourself. Require `file:line` references and concrete failure scenarios for defects. Keep concurrent subagents `<= 3`.

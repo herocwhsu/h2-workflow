@@ -11,12 +11,13 @@
  * Opt out with `H2_WORKFLOW_DISABLE_KIRO_PROVIDER=1`.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
+import { keyResolves } from "./lib/kiro-key.ts";
 
 interface CatalogFile {
 	providers?: Record<string, ProviderConfig>;
@@ -96,9 +97,19 @@ export default function (pi: ExtensionAPI) {
 	const pkgRoot = getPackageRoot();
 	const providers = loadCatalogProviders(pkgRoot);
 	const keyExpr = detectKiroKeyExpr();
+	let keyOk: boolean | undefined;
+	// A provider whose key cannot resolve would still count as configured, so subagent
+	// model fallback would pick it and then fail at request time instead of moving on.
+	const kiroKeyUsable = () =>
+		(keyOk ??= keyResolves(
+			keyExpr,
+			(cmd) => execSync(cmd, { encoding: "utf-8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }),
+			process.env,
+		));
 
 	for (const [providerName, rawConfig] of Object.entries(providers)) {
 		if (!rawConfig || typeof rawConfig !== "object") continue;
+		if (rawConfig.apiKey === "__KIRO_API_KEY_EXPR__" && !kiroKeyUsable()) continue;
 		const config: ProviderConfig = {
 			...rawConfig,
 			apiKey: rawConfig.apiKey === "__KIRO_API_KEY_EXPR__" ? keyExpr : rawConfig.apiKey,
