@@ -34,6 +34,8 @@ export interface ModelPick {
 	fallback: boolean;
 	/** crossFamily task that could only get a family another crossFamily task already has. */
 	collision: boolean;
+	/** Models tried first that this host could not use. */
+	retriedAfter?: string[];
 }
 
 export function pickModels(
@@ -81,11 +83,36 @@ export function pickModels(
 	return picks;
 }
 
+/**
+ * Next candidate after `failed` models were unusable. Prefers the same family, then any
+ * family not in `avoid` (held by other cross-family tasks); flags a collision otherwise.
+ */
+export function pickRetry(
+	candidates: string[] | undefined,
+	failed: string[],
+	resolve: (spec: string) => string | undefined,
+	preferFamily: ModelFamily,
+	avoid: ModelFamily[] = [],
+): ModelPick | undefined {
+	const usable: string[] = [];
+	for (const c of candidates ?? []) {
+		const r = resolve(c.trim());
+		if (r && !failed.includes(r) && !usable.includes(r)) usable.push(r);
+	}
+	const free = (m: string) => !avoid.includes(modelFamily(m));
+	const model =
+		usable.find((m) => modelFamily(m) === preferFamily && free(m)) ?? usable.find(free) ?? usable[0];
+	if (!model) return undefined;
+	const family = modelFamily(model);
+	return { model, family, fallback: true, collision: avoid.includes(family), retriedAfter: [...failed] };
+}
+
 export function formatModelLabel(agent: string, pick: ModelPick, sessionModel?: string): string {
 	const model = pick.model ?? sessionModel ?? "(session default)";
 	const notes: string[] = [pick.model ? pick.family : modelFamily(sessionModel)];
 	if (!pick.model) notes.push("session default");
 	else if (pick.fallback) notes.push("fallback");
 	if (pick.collision) notes.push("same family as another cross-family task");
+	for (const m of pick.retriedAfter ?? []) notes.push(`${m} unavailable`);
 	return `${agent} → ${model} [${notes.join(", ")}]`;
 }

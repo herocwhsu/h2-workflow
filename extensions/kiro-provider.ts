@@ -97,6 +97,7 @@ export default function (pi: ExtensionAPI) {
 	const pkgRoot = getPackageRoot();
 	const providers = loadCatalogProviders(pkgRoot);
 	const keyExpr = detectKiroKeyExpr();
+	const unusable: string[] = [];
 	let keyOk: boolean | undefined;
 	// A provider whose key cannot resolve would still count as configured, so subagent
 	// model fallback would pick it and then fail at request time instead of moving on.
@@ -109,11 +110,20 @@ export default function (pi: ExtensionAPI) {
 
 	for (const [providerName, rawConfig] of Object.entries(providers)) {
 		if (!rawConfig || typeof rawConfig !== "object") continue;
-		if (rawConfig.apiKey === "__KIRO_API_KEY_EXPR__" && !kiroKeyUsable()) continue;
+		if (rawConfig.apiKey === "__KIRO_API_KEY_EXPR__" && !kiroKeyUsable()) {
+			unusable.push(providerName);
+			continue;
+		}
 		const config: ProviderConfig = {
 			...rawConfig,
 			apiKey: rawConfig.apiKey === "__KIRO_API_KEY_EXPR__" ? keyExpr : rawConfig.apiKey,
 		};
 		pi.registerProvider(providerName, config);
 	}
+
+	// `/reload` keeps providers an earlier load registered, and unregistering during load
+	// only touches this load's pending list; drop now-unusable ones once bound.
+	pi.on("session_start", () => {
+		for (const name of unusable) pi.unregisterProvider(name);
+	});
 }

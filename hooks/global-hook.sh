@@ -22,7 +22,9 @@ skip() {
 }
 
 # Fast-path: edit hook only checks *.sh files; avoid spawning python3/git on other edits.
-if [[ "$event" == edit && "$input" != *'.sh"'* && "$input" != *".sh'"* ]]; then
+# `.sh` followed by a non-identifier character: a Codex apply_patch names files inside
+# patch text (`foo.sh\n`), not quoted; `.shift()` or `.shape` must not count.
+if [[ "$event" == edit && "$input" != *.sh[!A-Za-z0-9_]* && "$input" != *.sh ]]; then
   skip
 fi
 

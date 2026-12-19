@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatModelLabel, modelFamily, pickModels } from "./model-family.ts";
+import { formatModelLabel, modelFamily, pickModels, pickRetry } from "./model-family.ts";
 
 test("modelFamily classifies by provider and id", () => {
 	assert.equal(modelFamily("kiro-claude/claude-opus-5.5"), "claude");
@@ -123,4 +123,44 @@ test("a cross-family task on the session default counts toward collisions", () =
 test("every path segment before the model id counts as the provider", () => {
 	assert.equal(modelFamily("openrouter/anthropic/some-model"), "claude");
 	assert.equal(modelFamily("openrouter/openai/o3"), "gpt");
+});
+
+test("pickRetry skips failed models and prefers the same family", () => {
+	const avail = usable(["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon", "anthropic/claude-opus-4-5"]);
+	const candidates = ["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon", "anthropic/claude-opus-4-5"];
+	const p = pickRetry(candidates, ["kiro-claude/claude-opus-5.5"], avail, "claude");
+	assert.equal(p?.model, "anthropic/claude-opus-4-5");
+	assert.deepEqual(p?.retriedAfter, ["kiro-claude/claude-opus-5.5"]);
+	assert.equal(p?.fallback, true);
+});
+
+test("pickRetry falls back to another family, then gives up", () => {
+	const avail = usable(["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon"]);
+	const candidates = ["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon"];
+	assert.equal(pickRetry(candidates, ["kiro-claude/claude-opus-5.5"], avail, "claude")?.model, "antigravity/gemini-4-neon");
+	assert.equal(pickRetry(candidates, ["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon"], avail, "claude"), undefined);
+});
+
+test("formatModelLabel names the models that were unavailable", () => {
+	assert.equal(
+		formatModelLabel("planner", {
+			model: "antigravity/gemini-4-neon",
+			family: "gemini",
+			fallback: true,
+			collision: false,
+			retriedAfter: ["kiro-claude/claude-opus-5.5"],
+		}),
+		"planner → antigravity/gemini-4-neon [gemini, fallback, kiro-claude/claude-opus-5.5 unavailable]",
+	);
+});
+
+test("pickRetry avoids families other cross-family tasks hold, and flags it when it cannot", () => {
+	const avail = usable(["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon", "openai-codex/gpt-5.3-codex"]);
+	const candidates = ["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon", "openai-codex/gpt-5.3-codex"];
+	const p = pickRetry(candidates, ["kiro-claude/claude-opus-5.5"], avail, "claude", ["gemini"]);
+	assert.equal(p?.model, "openai-codex/gpt-5.3-codex");
+	assert.equal(p?.collision, false);
+	const q = pickRetry(candidates.slice(0, 2), ["kiro-claude/claude-opus-5.5"], avail, "claude", ["gemini"]);
+	assert.equal(q?.model, "antigravity/gemini-4-neon");
+	assert.equal(q?.collision, true);
 });

@@ -38,7 +38,15 @@ import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, type AgentSource, discoverAgents } from "./agents.ts";
 import { isInside, unsandboxedFallback } from "./sandbox.ts";
 import { findAgentByName } from "../lib/agent-names.ts";
-import { formatModelLabel, type ModelPick, modelFamily, pickModels } from "../lib/model-family.ts";
+import { modelUnavailable } from "../lib/child-failure.ts";
+import {
+	formatModelLabel,
+	type ModelFamily,
+	type ModelPick,
+	modelFamily,
+	pickModels,
+	pickRetry,
+} from "../lib/model-family.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -440,7 +448,66 @@ function createUnstartedResult(
 	};
 }
 
+function madeToolCalls(result: SingleResult): boolean {
+	return result.messages.some(
+		(m) => m.role === "toolResult" || (m.role === "assistant" && m.content.some((part) => part.type === "toolCall")),
+	);
+}
+
+/** Families other cross-family tasks in the same dispatch hold, and a way to record a re-pick. */
+interface CrossFamilyPeers {
+	others: () => ModelFamily[];
+	update: (pick: ModelPick) => void;
+}
+
+/** Runs the agent; when the picked model turns out unusable on this host, retries the next candidate. */
 async function runSingleAgent(
+	dispatchDefaults: DispatchDefaults,
+	resolvedAgent: ResolvedAgent,
+	agentName: string,
+	task: string,
+	step: number | undefined,
+	signal: AbortSignal | undefined,
+	onUpdate: OnUpdateCallback | undefined,
+	makeDetails: (results: SingleResult[]) => SubagentDetails,
+	pick?: ModelPick,
+	peers?: CrossFamilyPeers,
+): Promise<SingleResult> {
+	const agent = resolvedAgent.agent;
+	const resolve = resolveOneModel(dispatchDefaults);
+	let current =
+		pick ?? (agent ? pickModels([{ candidates: agent.models }], resolve, dispatchDefaults.model)[0] : undefined);
+	const failed: string[] = [];
+	for (;;) {
+		const result = await runSingleAgentOnce(
+			dispatchDefaults,
+			resolvedAgent,
+			agentName,
+			task,
+			step,
+			signal,
+			onUpdate,
+			makeDetails,
+			current,
+		);
+		if (!agent || !current?.model || signal?.aborted) return result;
+		const unavailable = modelUnavailable({
+			failed: result.status === "failed",
+			madeToolCalls: madeToolCalls(result),
+			// Not the assistant's text: a reply that mentions "unauthorized" is not an auth failure.
+			evidence: [result.errorMessage ?? "", result.stderr].join("\n"),
+		});
+		if (!unavailable) return result;
+		failed.push(current.model);
+		const avoid = agent.crossFamily && peers ? peers.others() : [];
+		const next = pickRetry(agent.models, failed, resolve, current.family, avoid);
+		if (!next) return result;
+		current = next;
+		peers?.update(next);
+	}
+}
+
+async function runSingleAgentOnce(
 	dispatchDefaults: DispatchDefaults,
 	resolvedAgent: ResolvedAgent,
 	agentName: string,
@@ -986,6 +1053,13 @@ export default function (pi: ExtensionAPI) {
 						},
 						makeDetails("parallel"),
 						picks[index],
+						{
+							others: () =>
+								picks.filter((_, j) => j !== index && resolvedTasks[j].agent?.crossFamily).map((p) => p.family),
+							update: (p) => {
+								picks[index] = p;
+							},
+						},
 					);
 					allResults[index] = result;
 					emitParallelUpdate();

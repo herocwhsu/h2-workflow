@@ -78,6 +78,29 @@ class TestGlobalHooks(unittest.TestCase):
             self.assertEqual(res.returncode, 2, res.stdout)
             self.assertIn("syntax error", res.stderr.lower())
 
+    def test_codex_apply_patch_on_broken_sh_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(["git", "init", "-q", td], check=True)
+            (pathlib.Path(td) / "broken.sh").write_text("#!/usr/bin/env bash\nif true; then\n", encoding="utf-8")
+            patch = "*** Begin Patch\n*** Update File: broken.sh\n@@\n-x\n+y\n*** End Patch\n"
+            payload = json.dumps({"cwd": td, "tool_input": {"input": patch}})
+            res = subprocess.run(["bash", str(GLOBAL_HOOK), "codex", "edit"], input=payload, text=True, capture_output=True)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("syntax error", res.stderr.lower())
+
+    def test_edit_fast_path_ignores_sh_lookalikes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stub = pathlib.Path(td) / "bin"
+            stub.mkdir()
+            marker = pathlib.Path(td) / "ran"
+            (stub / "python3").write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+            (stub / "python3").chmod(0o755)
+            env = {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}"}
+            payload = json.dumps({"cwd": td, "tool_input": {"file_path": f"{td}/a.js", "new_string": "arr.shift(); x.shape"}})
+            res = subprocess.run(["bash", str(GLOBAL_HOOK), "claude", "edit"], input=payload, text=True, capture_output=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(marker.exists(), "fast path should skip edits that only mention .shift/.shape")
+
     def test_stop_ahead_of_upstream_clean_worktree_skips(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             work = _init_repo_ahead_of_origin(pathlib.Path(td))

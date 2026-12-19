@@ -1,7 +1,7 @@
 /**
  * Harness Gates Extension for Pi
  *
- * Bridges existing `agent-harness.json` verify commands (from `agent-skills-setup`)
+ * Bridges a repo's `agent-harness.json` verify commands
  * into Pi's mechanical `agent_before_settle` lifecycle, plus quick shell-syntax checks
  * on `.sh` edits.
  *
@@ -9,7 +9,7 @@
  *   - Auto-activates in repos containing `agent-harness.json` (zero friction in other repos).
  *   - Tracks whether `edit` or `write` modified files during the current run.
  *   - Before settling after file edits, runs `verify` commands from `agent-harness.json`
- *     (and optionally `secret-scan.sh` if installed at `~/.agent-skills-setup/hooks/`).
+ *     plus the bundled `hooks/semgrep-runner.sh` and `hooks/secret-scan.sh`.
  *   - On failure, feeds error output back to the model and continues automatically
  *     (up to MAX_GATE_RETRIES per run to avoid infinite loops).
  *
@@ -19,10 +19,10 @@
 
 import { exec } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { EditTracker } from "./lib/edit-tracker.ts";
 import { type GateResultEvent, WORKFLOW_EVENTS } from "./workflow-events.ts";
 
 const MAX_GATE_RETRIES = 2;
@@ -181,18 +181,16 @@ export default function (pi: ExtensionAPI) {
 		retriesThisRun = 0;
 	});
 
+	const editTracker = new EditTracker();
+	pi.on("tool_execution_start", (event) => {
+		editTracker.start(event.toolCallId, event.toolName, event.args);
+	});
+
 	pi.on("tool_execution_end", async (event, ctx) => {
-		if (event.isError) return;
-		if (event.toolName !== "edit" && event.toolName !== "write") return;
+		const { edited, path: filePath } = editTracker.end(event.toolCallId, event.toolName, event.isError);
+		if (!edited) return;
 
 		editedThisRun = true;
-		const filePath =
-			typeof event.args?.path === "string"
-				? event.args.path
-				: typeof event.args?.file_path === "string"
-					? event.args.file_path
-					: undefined;
-
 		if (filePath && filePath.endsWith(".sh")) {
 			const resolved = path.resolve(ctx.cwd, filePath);
 			editedShellFiles.add(resolved);
