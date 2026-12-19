@@ -12,7 +12,7 @@
  * Uses JSON mode to capture structured output from subagents.
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -39,6 +39,7 @@ import { type AgentConfig, type AgentScope, type AgentSource, discoverAgents } f
 import { isInside, unsandboxedFallback } from "./sandbox.ts";
 import { findAgentByName } from "../lib/agent-names.ts";
 import { modelUnavailable } from "../lib/child-failure.ts";
+import { HostAllocation, type SubagentCatalog } from "../lib/subagent-allocation.ts";
 import {
 	formatModelLabel,
 	type ModelFamily,
@@ -366,10 +367,61 @@ interface DispatchDefaults {
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
 	resolveModel?: (candidates?: string[]) => string | undefined;
+	/** What this host can run; when set, models are allocated from it. */
+	allocation?: HostAllocation;
 }
 
 function resolveOneModel(defaults: DispatchDefaults): (spec: string) => string | undefined {
+	if (defaults.allocation) {
+		const allocation = defaults.allocation;
+		return (spec) => allocation.resolve(spec);
+	}
 	return (spec) => (defaults.resolveModel ? defaults.resolveModel([spec]) : spec);
+}
+
+function candidatesOf(defaults: DispatchDefaults, agent: AgentConfig | undefined): string[] | undefined {
+	if (!agent) return undefined;
+	return defaults.allocation ? defaults.allocation.candidatesFor(agent) : agent.models;
+}
+
+function subagentCatalog(): SubagentCatalog {
+	try {
+		const file = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "catalog.json");
+		const c = JSON.parse(fs.readFileSync(file, "utf-8")) as {
+			subagentTiers?: Record<string, string[]>;
+			subagentProviderOrder?: string[];
+		};
+		return { tiers: c.subagentTiers ?? {}, providerOrder: c.subagentProviderOrder ?? [] };
+	} catch {
+		return { tiers: {}, providerOrder: [] };
+	}
+}
+
+/** What a freshly started child pi can use: its `--list-models`, not this session's registry. */
+function listModelsFresh(): Promise<string | undefined> {
+	const inv = getPiInvocation(["--list-models"]);
+	return new Promise((resolve) => {
+		execFile(
+			inv.command,
+			inv.args,
+			{ timeout: 60_000, maxBuffer: 1 << 20, env: { ...process.env, POLISH_DISABLE: "1" } },
+			(error, stdout) => resolve(error ? undefined : stdout),
+		);
+	});
+}
+
+function hostModelsFile(): string {
+	return path.join(getAgentDir(), "state", "host-models.json");
+}
+
+function loadAllocation(registry: ExtensionContext["modelRegistry"]): Promise<HostAllocation> {
+	return HostAllocation.load({
+		file: hostModelsFile(),
+		sessionInventory: registry.getAvailable().map((m) => `${m.provider}/${m.id}`),
+		listModels: listModelsFresh,
+		now: () => new Date().toISOString(),
+		catalog: subagentCatalog(),
+	});
 }
 
 /** Header text: the role plus the model and family it actually runs on. */
@@ -476,7 +528,8 @@ async function runSingleAgent(
 	const agent = resolvedAgent.agent;
 	const resolve = resolveOneModel(dispatchDefaults);
 	let current =
-		pick ?? (agent ? pickModels([{ candidates: agent.models }], resolve, dispatchDefaults.model)[0] : undefined);
+		pick ??
+		(agent ? pickModels([{ candidates: candidatesOf(dispatchDefaults, agent) }], resolve, dispatchDefaults.model)[0] : undefined);
 	const failed: string[] = [];
 	for (;;) {
 		const result = await runSingleAgentOnce(
@@ -491,16 +544,21 @@ async function runSingleAgent(
 			current,
 		);
 		if (!agent || !current?.model || signal?.aborted) return result;
+		// Not the assistant's text: a reply that mentions "unauthorized" is not an auth failure.
+		const evidence = [result.errorMessage ?? "", result.stderr].join("\n");
 		const unavailable = modelUnavailable({
 			failed: result.status === "failed",
 			madeToolCalls: madeToolCalls(result),
-			// Not the assistant's text: a reply that mentions "unauthorized" is not an auth failure.
-			evidence: [result.errorMessage ?? "", result.stderr].join("\n"),
+			evidence,
 		});
 		if (!unavailable) return result;
 		failed.push(current.model);
+		// Record it so later dispatches skip it, and re-probe what this host can run.
+		await dispatchDefaults.allocation?.markUnusable(current.model, evidence.trim(), {
+			reprobe: /model "[^"]+" not found/i.test(evidence),
+		});
 		const avoid = agent.crossFamily && peers ? peers.others() : [];
-		const next = pickRetry(agent.models, failed, resolve, current.family, avoid);
+		const next = pickRetry(candidatesOf(dispatchDefaults, agent), failed, resolve, current.family, avoid);
 		if (!next) return result;
 		current = next;
 		peers?.update(next);
@@ -537,7 +595,12 @@ async function runSingleAgentOnce(
 
 	const args: string[] = ["--mode", "json", "-p", "--no-session"];
 	const modelPick =
-		pick ?? pickModels([{ candidates: agent.models }], resolveOneModel(dispatchDefaults), dispatchDefaults.model)[0];
+		pick ??
+		pickModels(
+			[{ candidates: candidatesOf(dispatchDefaults, agent) }],
+			resolveOneModel(dispatchDefaults),
+			dispatchDefaults.model,
+		)[0];
 	const inheritsDispatchConfig = !modelPick.model;
 	const model = modelPick.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
@@ -814,17 +877,27 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const fallback = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "(session default)";
-			const lines = agents.map((agent) => {
-				const pick = pickModels(
-					[{ candidates: agent.models }],
-					(spec) => resolveCandidateModel([spec], ctx.modelRegistry),
-					ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-				)[0];
+			const defaults: DispatchDefaults = {
+				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+				allocation: await loadAllocation(ctx.modelRegistry),
+			};
+			const picks = pickModels(
+				agents.map((agent) => ({ candidates: candidatesOf(defaults, agent), crossFamily: agent.crossFamily })),
+				resolveOneModel(defaults),
+				defaults.model,
+			);
+			const lines = agents.map((agent, i) => {
+				const pick = picks[i];
 				const thinking = agent.thinking ? ` thinking:${agent.thinking}` : "";
 				const cross = agent.crossFamily ? " cross-family" : "";
 				return `- ${formatModelLabel(agent.name, pick, fallback)} (${agent.source}${cross}${thinking})`;
 			});
-			ctx.ui.notify(`Subagents:\n${lines.join("\n")}`, "info");
+			const usable = defaults.allocation?.usable() ?? [];
+			const probed = defaults.allocation?.probedAt() ?? "not probed";
+			ctx.ui.notify(
+				`Subagents:\n${lines.join("\n")}\n\nHost models: ${usable.length} usable (probed ${probed}; ${hostModelsFile()})`,
+				"info",
+			);
 		},
 	});
 
@@ -845,6 +918,7 @@ export default function (pi: ExtensionAPI) {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
 				resolveModel: (candidates) => resolveCandidateModel(candidates, ctx.modelRegistry),
+				allocation: await loadAllocation(ctx.modelRegistry),
 			};
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			const agents = discovery.agents;
@@ -996,7 +1070,7 @@ export default function (pi: ExtensionAPI) {
 				const allResults: SingleResult[] = new Array(params.tasks.length);
 
 				const picks = pickModels(
-					resolvedTasks.map((r) => ({ candidates: r.agent?.models, crossFamily: r.agent?.crossFamily })),
+					resolvedTasks.map((r) => ({ candidates: candidatesOf(dispatchDefaults, r.agent), crossFamily: r.agent?.crossFamily })),
 					resolveOneModel(dispatchDefaults),
 					dispatchDefaults.model,
 				);

@@ -27,8 +27,10 @@ export interface AgentConfig {
 	tools?: string[];
 	/** `readonly-repo`: run under the OS sandbox that write-protects the git repo (macOS). */
 	sandbox?: "readonly-repo";
-	/** Ordered fallback list of `provider/modelId` or `modelId` specs. */
+	/** Ordered fallback list of `provider/modelId` or `modelId` specs; overrides `tier`. */
 	models?: string[];
+	/** Model tier (`catalog.json` `subagentTiers`), allocated from what this host can run. */
+	tier?: string;
 	thinking?: ThinkingLevel;
 	/** Parallel tasks with this flag are steered onto distinct model families. */
 	crossFamily?: boolean;
@@ -48,6 +50,7 @@ type AgentFrontmatter = {
 	tools?: unknown;
 	sandbox?: unknown;
 	model?: unknown;
+	tier?: unknown;
 	thinking?: unknown;
 	crossFamily?: unknown;
 };
@@ -118,6 +121,7 @@ function loadAgentsFromDir(dir: string, source: AgentSource): AgentConfig[] {
 				? "readonly-repo"
 				: undefined,
 			models: parseStringList(frontmatter.model),
+			tier: typeof frontmatter.tier === "string" && frontmatter.tier.trim() ? frontmatter.tier.trim() : undefined,
 			thinking: parseThinking(frontmatter.thinking),
 			crossFamily: frontmatter.crossFamily === true || frontmatter.crossFamily === "true",
 			systemPrompt: body,

@@ -136,6 +136,11 @@
       "normal": "gemini-4-hydrogen-medium"
     }
   },
+  "subagentTiers": {
+    "strong": ["claude-opus-5.5", "claude-opus-5-5", "gpt-5.6-terra", "gemini-4-neon", "gpt-5.3-codex", "claude-opus-4-5"],
+    "fast": ["claude-sonnet-5.5", "claude-sonnet-5-5", "gpt-6-luna", "gemini-4-hydrogen", "claude-sonnet-4-5"]
+  },
+  "subagentProviderOrder": ["kiro-claude", "kiro-codex", "anthropic", "openai-codex", "antigravity"],
   "providers": {
     "kiro-claude": {
       "name": "Kiro Gateway (Claude)",

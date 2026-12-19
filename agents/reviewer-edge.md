@@ -3,7 +3,7 @@ name: reviewer-edge
 description: Independent adversarial reviewer focused on edge cases, security, error handling, and regressions
 tools: read, grep, find, ls, bash
 sandbox: readonly-repo
-model: kiro-codex/gpt-5.6-terra, antigravity/gemini-4-neon, openai-codex/gpt-5.3-codex, kiro-claude/claude-opus-5.5, anthropic/claude-opus-4-5
+tier: strong
 thinking: high
 crossFamily: true
 ---

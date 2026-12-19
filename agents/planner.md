@@ -2,7 +2,7 @@
 name: planner
 description: Architecture and TDD planner using a stronger reasoning model (read-only)
 tools: read, grep, find, ls
-model: kiro-claude/claude-opus-5.5, antigravity/gemini-4-neon, kiro-codex/gpt-5.6-terra, anthropic/claude-opus-4-5
+tier: strong
 thinking: high
 ---
 
