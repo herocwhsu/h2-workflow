@@ -10,6 +10,8 @@ import shutil
 import subprocess
 from typing import Any, Optional
 
+import agentfs
+
 from .catalog import LEGACY_KEY_EXPRS, detect_key_expr, load_catalog
 from .cli_hooks import reconcile_agy_hooks, reconcile_grouped_cli_hooks
 from .io_utils import (
@@ -249,9 +251,7 @@ def sync_host(
     resolved_repo = repo_dir.resolve()
     home = (home_dir or pathlib.Path.home()).resolve()
     agent_dir = (
-        pi_agent_dir
-        or pathlib.Path(os.environ.get("PI_CODING_AGENT_DIR", str(home / ".pi" / "agent")))
-    ).resolve()
+pi_agent_dir or agentfs.agent_dir(home)).resolve()
 
     if apply:
         try:

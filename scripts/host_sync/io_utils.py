@@ -5,12 +5,12 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
-import os
 import pathlib
-import tempfile
 import time
 from datetime import datetime, timezone
 from typing import Iterator, Optional
+
+import agentfs
 
 STATE_FILENAME = "h2-workflow-sync-state.json"
 LEGACY_STATE_FILENAMES = ("pi-workflow-sync-state.json",)
@@ -44,29 +44,7 @@ def atomic_write(path: pathlib.Path, content: str, default_mode: Optional[int] =
     else:
         target = path
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    mode = None
-    if target.exists():
-        mode = target.stat().st_mode & 0o777
-    elif default_mode is not None:
-        mode = default_mode
-
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-    tmp_path = pathlib.Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if mode is not None:
-            os.chmod(tmp_path, mode)
-        os.replace(tmp_path, target)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    agentfs.atomic_write_text(target, content, None if target.exists() else default_mode)
 
 
 @contextlib.contextmanager

@@ -10,8 +10,10 @@ import pathlib
 import re
 import subprocess
 import sys
-import tempfile
 from typing import Callable
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import agentfs  # noqa: E402
 
 SAFE_REPO = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 SHA = re.compile(r"\A[0-9a-f]{40}\Z")
@@ -50,20 +52,6 @@ def bump(text: str, resolve: Callable[[str], str]) -> tuple[str, list[tuple[str,
     return json.dumps(cfg, indent=2) + "\n", changes
 
 
-def _atomic_write(path: pathlib.Path, content: str) -> None:
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", default=str(pathlib.Path(__file__).resolve().parent.parent / "host-config.json"))
@@ -79,7 +67,7 @@ def main(argv: list[str]) -> int:
             print(f"[bump-external-skills] {name}: {old[:8]} -> {new[:8]}")
         if a.check:
             return 0
-        _atomic_write(path, new_text)
+        agentfs.atomic_write_text(path, new_text)
     except subprocess.CalledProcessError as e:
         detail = (e.stderr or "").strip() or str(e)
         print(f"[bump-external-skills] {detail}", file=sys.stderr)

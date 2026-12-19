@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import agentfs
+
 def sandbox_available() -> bool:
     return sys.platform == "darwin" and shutil.which("sandbox-exec") is not None
 
@@ -191,7 +193,7 @@ def _outermost_repo_root(cwd: str | None) -> str | None:
 
 def _pi_protected_paths() -> list[str]:
     """Pi config that decides what later agents may do; a sandboxed agent must not rewrite it."""
-    base = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent")
+    base = agentfs.agent_dir()
     paths = [base / name for name in ("agents", "extensions")]
     paths += [Path.home() / ".gitconfig", Path.home() / ".config" / "git"]
     return [os.path.realpath(x) for x in paths]

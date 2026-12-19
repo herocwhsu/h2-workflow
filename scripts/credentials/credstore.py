@@ -12,9 +12,12 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
+import sys
 from pathlib import Path
 from typing import Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import agentfs  # noqa: E402
 
 NAMESPACE = "common.agents"
 LEGACY_NAMESPACES = ("agent-skills-setup",)
@@ -33,10 +36,6 @@ class CredError(Exception):
 
 def service(slug: str, namespace: str = NAMESPACE) -> str:
     return f"{namespace}:{slug}"
-
-
-def _agent_dir() -> Path:
-    return Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent")
 
 
 def _run(cmd: list[str], stdin: Optional[str] = None) -> subprocess.CompletedProcess:
@@ -163,7 +162,7 @@ class FileStore:
 
     @staticmethod
     def path() -> Path:
-        return _agent_dir() / "credentials.json"
+        return agentfs.agent_dir() / "credentials.json"
 
     def _load(self) -> dict:
         try:
@@ -177,16 +176,7 @@ class FileStore:
         return data
 
     def _save(self, data: dict) -> None:
-        p = self.path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".credentials.", suffix=".tmp", dir=p.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, indent=2)
-            os.replace(tmp, p)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        agentfs.atomic_write_text(self.path(), json.dumps(data, indent=2), mode=0o600)
 
     def read(self, svc: str, account: str) -> Optional[str]:
         val = self._load().get(f"{svc}:{account}")

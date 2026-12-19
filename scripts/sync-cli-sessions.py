@@ -26,6 +26,7 @@ _SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import agentfs  # noqa: E402
 from cli_sync.adapters import ADAPTERS, AgentAdapter, discover_files, prune_synced_sessions  # noqa: E402,F401
 from cli_sync.common import (  # noqa: E402,F401
     BATCH_SIZE,
@@ -164,7 +165,7 @@ def main() -> int:
             print("Langfuse credentials not configured (~/.pi/agent/langfuse.env).", file=sys.stderr)
         return 0
 
-    agent_dir = pathlib.Path(os.getenv("PI_CODING_AGENT_DIR", str(pathlib.Path.home() / ".pi" / "agent")))
+    agent_dir = agentfs.agent_dir()
     state_path = state_path_for_host(agent_dir, cfg["host"])
 
     run_lock_fh = None

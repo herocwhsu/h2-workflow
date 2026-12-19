@@ -7,6 +7,8 @@ import os
 import pathlib
 from typing import Any, Optional
 
+import agentfs
+
 from .cli_hooks import remove_agy_hooks, remove_grouped_cli_hooks
 from .io_utils import STATE_FILENAME, atomic_write, iso_now, sync_lock
 from .profiles import EXTERNAL_SKILLS_DIRNAME, _is_managed_skill_link
@@ -53,9 +55,7 @@ def uninstall_host(
     repo = repo_dir.resolve()
     home = (home_dir or pathlib.Path.home()).resolve()
     agent_dir = (
-        pi_agent_dir
-        or pathlib.Path(os.environ.get("PI_CODING_AGENT_DIR", str(home / ".pi" / "agent")))
-    ).resolve()
+pi_agent_dir or agentfs.agent_dir(home)).resolve()
 
     repos = [repo]
     prev_repo = _previous_repo_dir(agent_dir)

@@ -19,26 +19,12 @@ import time
 from pathlib import Path
 
 
-def _repo_id(start: str) -> str:
-    """Repo id from the nearest .skills-repo-id at or above `start`.
-
-    Mirrors _skills_repo_id in lib/lib.sh. Two repos installed on one machine
-    must not share a keychain prefix; absent a marker, keep the historical name.
-    """
-    d = Path(start).resolve()
-    for cand in (d, *d.parents):
-        marker = cand / ".skills-repo-id"
-        if marker.is_file():
-            return marker.read_text().split("\n")[0].strip() or "agent-skills-setup"
-    return "agent-skills-setup"
-
-
-import site
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "credentials"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import credstore  # noqa: E402
-
-_LEGACY_RUNTIME_ID = _repo_id(__file__)
+from runtime_paths import LEGACY_RUNTIME_ID as _LEGACY_RUNTIME_ID  # noqa: E402,F401
+from runtime_paths import add_runtime_site_packages as _add_runtime_site_packages  # noqa: E402
+from runtime_paths import runtime_dirs as _runtime_dirs  # noqa: E402
 
 
 def _stored_credential(slug: str, user: str) -> str | None:
@@ -46,24 +32,6 @@ def _stored_credential(slug: str, user: str) -> str | None:
         return credstore.get(slug, user)
     except credstore.CredError:
         return None
-
-
-def _runtime_dirs() -> list[Path]:
-    primary = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent")
-    legacy = Path.home() / f".{_LEGACY_RUNTIME_ID}"
-    return [primary] if primary == legacy else [primary, legacy]
-
-
-def _add_runtime_site_packages() -> None:
-    """Add isolated runtime venv site-packages to sys.path so installed SDKs are importable."""
-    for rt_dir in _runtime_dirs():
-        for venv_name in ("venv", ".venv"):
-            vdir = rt_dir / venv_name
-            if vdir.is_dir():
-                sps = list(vdir.glob("lib/python*/site-packages")) + list(vdir.glob("Lib/site-packages"))
-                for sp in sps:
-                    if sp.is_dir():
-                        site.addsitedir(str(sp))
 
 
 _add_runtime_site_packages()

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import platform
 import re
 import shlex
 import shutil
 from typing import Any, Optional
+
+import agentfs
 
 _EFFORT_SUFFIX_RE = re.compile(r"(?:-(?:l|m|h|xh|low|medium|high|xhigh)|:(?:low|medium|high|xhigh))$")
 _DEFAULT_CATALOG_PATH = pathlib.Path(__file__).resolve().parent.parent.parent / "catalog.json"
@@ -93,7 +94,7 @@ LEGACY_KEY_EXPRS = (
 def _agent_dir(agent_dir: Optional[pathlib.Path]) -> pathlib.Path:
     if agent_dir is not None:
         return pathlib.Path(agent_dir)
-    return pathlib.Path(os.environ.get("PI_CODING_AGENT_DIR") or pathlib.Path.home() / ".pi" / "agent")
+    return agentfs.agent_dir()
 
 
 def _agent_cred_expr(agent_dir: pathlib.Path) -> str:

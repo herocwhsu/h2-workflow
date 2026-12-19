@@ -5,11 +5,12 @@ from __future__ import annotations
 import fcntl
 import json
 import math
-import os
 import pathlib
 import re
 import time
 from typing import Any
+
+import agentfs
 
 def state_path_for_host(agent_dir: pathlib.Path, host: str) -> pathlib.Path:
     norm = host.strip().rstrip("/").lower()
@@ -121,8 +122,6 @@ def save_state(
         for k in deletes or ():
             current.pop(k, None)
         current.update(updates)
-        tmp = state_path.with_name(state_path.name + ".tmp")
-        tmp.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, state_path)
+        agentfs.atomic_write_text(state_path, json.dumps(current, indent=2) + "\n")
 
 

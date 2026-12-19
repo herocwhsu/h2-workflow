@@ -24,11 +24,13 @@ import os
 import random
 import re
 import sys
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agentfs  # noqa: E402
 
 JITTER_S = 600
 BURST_MIN = timedelta(minutes=2)
@@ -338,20 +340,7 @@ def record(path: Path, key: str, n: datetime, kind: str, reason: str, source: st
 
 
 def _write(path: Path, limits: dict) -> None:
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".limits.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"schemaVersion": 1, "limits": limits}, f, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    agentfs.atomic_write_text(path, json.dumps({"schemaVersion": 1, "limits": limits}, indent=2) + "\n")
 
 
 def clear(path: Path, keys: list[str] | None = None) -> None:
@@ -372,12 +361,8 @@ def blocking(path: Path, keys: list[str], now: datetime) -> dict | None:
     return max(hits, key=lambda e: datetime.fromisoformat(e["until"]), default=None)
 
 
-def _agent_dir() -> Path:
-    return Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent")
-
-
 def default_path() -> Path:
-    return Path(os.environ.get("H2_LIMITS_FILE") or _agent_dir() / "state" / "limits.json")
+    return Path(os.environ.get("H2_LIMITS_FILE") or agentfs.agent_dir() / "state" / "limits.json")
 
 
 def load_catalog() -> dict:
@@ -391,7 +376,7 @@ def load_catalog() -> dict:
 def auth_type(provider: str) -> str | None:
     """`oauth` (a subscription shared with its CLI) or `api_key`, from Pi's auth.json."""
     try:
-        entry = json.loads((_agent_dir() / "auth.json").read_text(encoding="utf-8")).get(provider)
+        entry = json.loads((agentfs.agent_dir() / "auth.json").read_text(encoding="utf-8")).get(provider)
     except (OSError, ValueError, AttributeError):
         return None
     if not isinstance(entry, dict):

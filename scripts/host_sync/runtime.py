@@ -13,6 +13,8 @@ import tempfile
 import uuid
 from typing import Optional
 
+import agentfs
+
 LEGACY_RUNTIME_DIRNAME = ".agent-skills-setup"
 LEGACY_MIGRATED_MARKER = ".legacy-runtime-migrated"
 LEGACY_RUNTIME_FILES = ("config.sh", "outside-agents.conf", "credentials.json", "kiro-gateway.state")
@@ -54,19 +56,13 @@ def _merge_credentials(src: pathlib.Path, dst: pathlib.Path, warnings: list[str]
     missing = _missing_credentials(src, dst)
     if not missing:
         return False
-    tmp_name = None
     try:
         cur = _load_json_object(dst)
         cur.update(missing)
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(cur, fh, indent=2)
-        os.replace(tmp_name, dst)
+        agentfs.atomic_write_text(dst, json.dumps(cur, indent=2))
         return True
     except (OSError, ValueError) as exc:
         warnings.append(f"legacy-runtime: cannot merge credentials.json: {exc}")
-        if tmp_name:
-            pathlib.Path(tmp_name).unlink(missing_ok=True)
         return False
 
 

@@ -5,17 +5,18 @@ from __future__ import annotations
 import base64
 import json
 import os
-import pathlib
 import re
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
+import agentfs
+
 from .common import BATCH_SIZE, HTTP_TIMEOUT_S, _parse_iso
 
 def load_langfuse_config() -> dict[str, str]:
-    env_file = pathlib.Path(os.getenv("PI_CODING_AGENT_DIR", str(pathlib.Path.home() / ".pi" / "agent"))) / "langfuse.env"
+    env_file = agentfs.agent_dir() / "langfuse.env"
     file_vars: dict[str, str] = {}
     if env_file.is_file():
         for line in env_file.read_text(encoding="utf-8").splitlines():

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agentfs  # noqa: E402
 import limits as qlimits  # noqa: E402  (shared with Pi subagents: ~/.pi/agent/state/limits.json)
 
 # macOS system Python 3.9 compatibility (datetime.UTC was added in 3.11)
@@ -837,7 +838,7 @@ def runtime_dir() -> Path:
     override = os.environ.get("OUTSIDE_AGENT_DIR")
     if override:
         return Path(override)
-    return Path(os.environ.get("PI_CODING_AGENT_DIR", os.path.expanduser("~/.pi/agent")))
+    return agentfs.agent_dir()
 
 
 def conf_path() -> Path:
@@ -913,11 +914,7 @@ def _migrate_groups(groups: dict) -> None:
 
 
 def save_state(d: dict) -> None:
-    p = state_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(d, indent=2))
-    os.replace(tmp, p)
+    agentfs.atomic_write_text(state_path(), json.dumps(d, indent=2))
 
 
 def record_auth(name: str, until: datetime) -> None:
@@ -1459,11 +1456,7 @@ def cmd_allow_agy(a: argparse.Namespace) -> int:
     added = [r for r in AGY_REVIEW_ALLOW if r not in allow]
     if added or removed:
         allow[:] = [r for r in allow if r not in removed] + added
-        tmp = f.with_name(f.name + ".tmp")
-        tmp.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
-        if f.exists():
-            tmp.chmod(f.stat().st_mode & 0o777)
-        os.replace(tmp, f)
+        agentfs.atomic_write_text(f, json.dumps(d, indent=2) + "\n")
     _say(
         f"agy review allowlist: {len(added)} rule(s) added, {len(removed)} rule(s) removed",
         sys.stdout,
