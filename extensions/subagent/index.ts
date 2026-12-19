@@ -60,6 +60,7 @@ import {
 	type SubagentDetails,
 	truncateParallelOutput,
 } from "./results.ts";
+import { killProcessTree, OWN_PROCESS_GROUP, stopGroupOnExit } from "./process.ts";
 import { isInside, unsandboxedFallback } from "./sandbox.ts";
 import { findAgentByName } from "../lib/agent-names.ts";
 import { modelUnavailable, overloaded } from "../lib/child-failure.ts";
@@ -436,6 +437,11 @@ async function runSingleAgent(
 		if (!agent || signal?.aborted || result.status !== "failed") return result;
 		const ranOn = current?.model ?? dispatchDefaults.model;
 		if (!ranOn) return result;
+		// Parallel mode keeps showing the last update; while a retry is decided, show a copy that is still running.
+		onUpdate?.({
+			content: [{ type: "text", text: "(checking whether another model can retry...)" }],
+			details: makeDetails([{ ...result, status: "running" }]),
+		});
 		// Not the assistant's text: a reply that mentions "unauthorized" is not an auth failure.
 		const evidence = [result.errorMessage ?? "", result.stderr].join("\n");
 		const outcome = { failed: true, madeToolCalls: madeToolCalls(result), evidence };
@@ -650,20 +656,23 @@ async function runSingleAgentOnce(
 			};
 
 			let proc: ReturnType<typeof spawn>;
+			let releaseGroup = () => {};
 			const finish = (result: ProcessOutcome) => {
 				if (settled) return;
 				settled = true;
 				closed = true;
+				releaseGroup();
 				if (killTimer) clearTimeout(killTimer);
 				if (signal) signal.removeEventListener("abort", abortProcess);
 				resolve(result);
 			};
 			const abortProcess = () => {
 				if (closed || exited || proc.exitCode !== null || proc.signalCode !== null) return;
-				if (!proc.kill("SIGTERM")) return;
+				if (!killProcessTree(proc, "SIGTERM")) return;
 				wasAborted = true;
+				// Not gated on `exited`: a grandchild still holding stdout keeps "close" from firing.
 				killTimer = setTimeout(() => {
-					if (!closed && !exited) proc.kill("SIGKILL");
+					if (!closed) killProcessTree(proc, "SIGKILL");
 				}, 5000);
 			};
 
@@ -679,7 +688,9 @@ async function runSingleAgentOnce(
 						PI_LANGFUSE_MODEL_FALLBACK: modelPick.fallback ? "1" : "0",
 					},
 					stdio: ["ignore", "pipe", "pipe"],
+					detached: OWN_PROCESS_GROUP,
 				});
+				releaseGroup = stopGroupOnExit(proc);
 			} catch (error) {
 				finish({
 					code: null,
