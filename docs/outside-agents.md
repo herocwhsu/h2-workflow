@@ -1,0 +1,81 @@
+# Outside agents
+
+Canonical IDs are `<runner>:<family>`. Legacy names still work everywhere (`--agent`, `outside-agents.conf`).
+
+| Runner | Transport | IDs (legacy alias) | Default pool |
+|---|---|---|---|
+| `kiro-cli` | native `kiro-cli chat --no-interactive`, no daemon | `kiro-cli:claude` (`kiro-claude`), `kiro-cli:gpt` (`kiro-codex`) | yes, tried first |
+| `kiro-gw` | `claude`/`codex` CLI through Docker gateway `:7788` | `kiro-gw:claude` (`claude-kiro`), `kiro-gw:gpt` (`codex-kiro`) | yes |
+| `kiro-acp` | `claude`/`codex` CLI through ACP bridge `:7789` | `kiro-acp:claude` (`claude-kiro-acp`), `kiro-acp:gpt` (`codex-kiro-acp`) | no, opt-in only |
+| `agy` | Antigravity CLI | `agy:gemini` (`agy`) | yes |
+| `direct` | official CLI login | `direct:claude` (`claude`), `direct:gpt` (`codex`) | yes, if the CLI is installed |
+
+## What each purpose may do
+
+| Purpose | Tools | Writes |
+|---|---|---|
+| `review` | read files, search, `git` read commands | none |
+| `review --allow-exec` | adds running commands (tests, scripts, `python`) | none to the repo; scratch directories and git-ignored build dirs are writable; macOS only |
+| `investigate` | read, search, run any command | none to the repo (same sandbox); scratch and ignored build dirs are writable |
+| `delegate` | same as `review` | none |
+| `delegate --allow-edits` | all tools, edits allowed | repo files |
+
+Enforcement differs by runner (probed on macOS, 2026-12-16):
+- `review` and `delegate` without edits: `kiro-cli:*` refuses tools outside `--trust-tools`. `kiro-gw:claude` and `direct:claude` run with `--permission-mode default`, so a user `defaultMode: bypassPermissions` in `~/.claude/settings.json` cannot widen the allowlist. `kiro-gw:gpt`, `direct:gpt` and `kiro-acp:gpt` run in codex's `read-only` sandbox. `agy` runs `--mode plan --settings <AGY_REVIEW_ALLOW only>`, which replaces your global `~/.gemini/antigravity-cli/settings.json` allowlist. `agy` enforces that only inside its `trustedWorkspaces`; in any other directory it wrote a file during testing, so the call is refused there.
+- `review --allow-exec` and `investigate`: the call runs under `sandbox-exec`. The repo's real path is write-protected, except git-ignored directories. `.env*`, `.git` and git's own directories are denied even inside those (in a linked worktree they live outside the root). This stops shell redirects, `python open(..., 'w')` and file-write tools on every runner. The repo's `git status` is read before and after, including after a timeout, and the result is discarded with an error if it changed or cannot be read. With the sandbox active, a directory that is not a git repository, a repo path containing a double quote, or a root that contains your home directory is refused. `--allow-exec` is also refused without `sandbox-exec` (Linux is not implemented yet) and for `kiro-acp`; `investigate` without it prints a warning and runs unrestricted. codex runs with `danger-full-access` under this sandbox, because its own `workspace-write` sandbox cannot nest inside `sandbox-exec`.
+- Not restricted: reads (a reviewer can read `~/.ssh`), the network, and writes outside the repo (`~/.zshrc`, LaunchAgents; `~/.gitconfig`, `~/.config/git`, `.husky/` and `.pi/` are protected because they run code or change agents later). Hard links to tracked files and a project `.pi/agents` planted in a directory above the repo are not covered. Work handed to a daemon (`launchctl submit`, `docker run -v`) is done by an unsandboxed process and can still change the repo.
+- `direct:claude` and `direct:gpt` could not be probed (not logged in on the test host); they use the same argv shape as the gateway runners.
+
+Ordering for one call: agents whose quota is limited in `limits.json` are dropped (see [Subagent models and usage limits](subagents.md#subagent-models-and-usage-limits); `outside-agent.sh reset <agent|quota-group>` clears one). The rest are sorted by, in priority order: caller's own model family last (`review` and `investigate` only), agents with a recent auth failure last, transport tier (`kiro-cli`/`kiro-acp` before `kiro-gw`), then least recently used. Candidates are tried in that order until one succeeds.
+
+```bash
+outside-agent.sh run --purpose review --from gemini "..."                         # automatic
+outside-agent.sh run --purpose review --from gemini --runner kiro-cli --family gpt "..."
+outside-agent.sh run --purpose review --allow-exec --from gemini "..."              # reviewer may run tests, repo write-protected
+outside-agent.sh run --purpose review --from gemini --runner kiro-acp "..."        # opt-in, read-only
+outside-agent.sh run --purpose delegate --from gemini --agent kiro-cli:claude --allow-edits "..."
+outside-agent.sh run --purpose delegate --from gemini --tier better --allow-edits "..." # override normal -> better tier
+outside-agent.sh status | init [--force] | reset [agent|group]
+```
+
+`outside-agents.conf` is never rewritten by install or update. On a host upgraded from the old names, run `outside-agent.sh init --force` to pick up the `kiro-cli` runner.
+
+```mermaid
+flowchart LR
+  C[Caller: Pi, Claude, Codex, agy] -->|outside_agent / outside-agent.sh| R{order candidates}
+  R -->|tier 0| K[kiro-cli:* native]
+  R -->|tier 1| G[kiro-gw:* via :7788 Docker]
+  R -->|opt-in, read-only| A[kiro-acp:* via :7789]
+  R --> Y[agy:gemini]
+  R --> D[direct:*]
+  K --> KA[(Kiro backend)]
+  G --> KA
+  A --> KA
+  Pi[Pi /model kiro-claude/*] -->|interactive coding| G
+```
+
+How a call is confined (macOS; Linux has no sandbox yet):
+
+```mermaid
+flowchart TD
+  P{purpose} -->|review, delegate| PC{agy outside trustedWorkspaces,<br/>or kiro-acp with --allow-exec?}
+  PC -->|yes| E0[refuse]
+  PC -->|no| RO[read-only argv per runner<br/>permission-mode default, trust-tools,<br/>codex read-only, agy plan + session allowlist]
+  P -->|review --allow-exec| X
+  P -->|investigate| X
+  P -->|delegate --allow-edits| W[write-capable argv, no sandbox<br/>repo files may change]
+  X[exec argv: Bash, execute_bash,<br/>codex danger-full-access] --> S{sandbox-exec available?}
+  S -->|no, review| E1[refuse]
+  S -->|no, investigate| E2[warn, run unrestricted]
+  S -->|yes| G{inside a git repo,<br/>path without a double quote,<br/>root does not contain HOME?}
+  G -->|no| E4[refuse]
+  G -->|yes| B[snapshot git status] --> SB[run under profile:<br/>outermost repo read-only, ignored dirs writable,<br/>.env* .git and git dirs denied,<br/>pi agents and extensions dirs denied]
+  SB --> C{status changed or unreadable?}
+  C -->|yes| E3[error, result discarded]
+  C -->|no| OK[return result]
+  SA[Pi subagent: bash and no edit/write<br/>scout, reviewer-spec, reviewer-edge] --> SM{macOS?}
+  SM -->|no| NB[run without bash, warn on stderr]
+  SM -->|yes| SG{inside a git repo?}
+  SG -->|no| E5[refuse to start]
+  SG -->|yes| SP[pi child under the same profile<br/>no status snapshot]
+```
