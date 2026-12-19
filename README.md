@@ -89,6 +89,8 @@ External skills stay pinned to a commit, so a plain update never pulls unreviewe
 
 Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts` also auto-applies updates on the next Pi startup.
 
+`python3 scripts/sync-host.py --doctor` lists the optional tools the hooks and agents use (gitleaks, osv-scanner, semgrep, shellcheck, node, tsc, the macOS sandbox), what each one is needed for, and exits 1 if any is missing.
+
 ## Per-repo `agent-harness.json`
 
 Put it at the repo root. Every field is optional:

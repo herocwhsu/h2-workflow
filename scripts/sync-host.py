@@ -36,6 +36,7 @@ from host_sync import (  # noqa: E402
     sync_lock as _sync_lock,
     uninstall_host,
 )
+from host_sync.doctor import diagnose, format_report  # noqa: E402
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -60,7 +61,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--no-install-packages", action="store_true")
     parser.add_argument("--with-rules", action="store_true")
     parser.add_argument("--json", action="store_true", help="Emit JSON summary")
+    parser.add_argument("--doctor", action="store_true", help="List optional tools the hooks need that this host lacks; exit 1 if any")
     args = parser.parse_args(argv)
+
+    if args.doctor:
+        checks = diagnose()
+        if args.json:
+            print(json.dumps([c.__dict__ for c in checks], indent=2))
+        else:
+            print(format_report(checks))
+        return 0 if all(c.ok for c in checks) else 1
 
     if args.uninstall:
         conflicting = [
