@@ -333,7 +333,7 @@ async function runSingleAgent(
 		// Parallel mode keeps showing the last update; while a retry is decided, show a copy that is still running.
 		onUpdate?.({
 			content: [{ type: "text", text: "(checking whether another model can retry...)" }],
-			details: makeDetails([{ ...result, status: "running" }]),
+			details: makeDetails([{ ...result, status: "running", errorMessage: undefined, stderr: "", terminationSignal: undefined }]),
 		});
 		// Not the assistant's text: a reply that mentions "unauthorized" is not an auth failure.
 		const evidence = [result.errorMessage ?? "", result.stderr].join("\n");
@@ -560,13 +560,22 @@ async function runSingleAgentOnce(
 				resolve(result);
 			};
 			const abortProcess = () => {
-				if (closed || exited || proc.exitCode !== null || proc.signalCode !== null) return;
-				if (!killProcessTree(proc, "SIGTERM")) return;
+				if (closed) return;
+				const childRunning = !exited && proc.exitCode === null && proc.signalCode === null;
+				const signalled = killProcessTree(proc, "SIGTERM");
+				if (childRunning && !signalled) return;
 				wasAborted = true;
-				// Not gated on `exited`: a grandchild still holding stdout keeps "close" from firing.
-				killTimer = setTimeout(() => {
-					if (!closed) killProcessTree(proc, "SIGKILL");
-				}, 5000);
+				// The child may be gone while something it started still holds stdout, so "close" never fires:
+				// after the grace period, kill the group and stop waiting for the pipes.
+				killTimer = setTimeout(
+					() => {
+						if (closed) return;
+						killProcessTree(proc, "SIGKILL");
+						proc.stdout?.destroy();
+						proc.stderr?.destroy();
+					},
+					childRunning ? 5000 : 1000,
+				);
 			};
 
 			try {
