@@ -129,7 +129,9 @@ CATALOG = {
     "quotaGroups": {
         "kiro": {"providers": ["kiro-claude", "kiro-codex"], "outside": ["kiro-cli:claude", "kiro-gw:gpt"], "default": "next-month"},
         "chatgpt-sub": {"providers": ["openai-codex"], "outside": ["direct:gpt"], "default": "5h"},
-        "antigravity": {"providers": ["antigravity"], "outside": ["agy:gemini"], "default": "1h"},
+        "antigravity-gemini": {"providers": ["antigravity/gemini-*"], "outside": ["agy:gemini"], "default": "1h"},
+        "antigravity-claude": {"providers": ["antigravity/claude-*"], "default": "1h"},
+        "antigravity": {"providers": ["antigravity"], "default": "1h"},
         "claude-sub": {"providers": ["anthropic:oauth"], "outside": ["direct:claude"], "default": "5h"},
         "anthropic-api": {"providers": ["anthropic"], "default": "1h"},
     }
@@ -143,7 +145,10 @@ class TestQuotaGroups(unittest.TestCase):
         self.assertEqual(g("agent:kiro-gw:gpt"), "kiro")
         self.assertEqual(g("model:openai-codex/gpt-5.3-codex"), "chatgpt-sub")
         self.assertEqual(g("agent:direct:gpt"), "chatgpt-sub")
-        self.assertEqual(g("model:antigravity/claude-opus-5-5"), "antigravity")
+        self.assertEqual(g("model:antigravity/claude-opus-5-5"), "antigravity-claude")
+        self.assertEqual(g("model:antigravity/gemini-4-neon"), "antigravity-gemini")
+        self.assertEqual(g("agent:agy:gemini"), "antigravity-gemini")
+        self.assertEqual(g("model:antigravity/gpt-oss-120b"), "antigravity")
         self.assertEqual(g("model:anthropic/claude-opus-5-5", "oauth"), "claude-sub")
         self.assertEqual(g("model:anthropic/claude-opus-5-5", "api_key"), "anthropic-api")
         self.assertEqual(g("model:local/llama"), "local")
@@ -251,10 +256,11 @@ class TestCli(unittest.TestCase):
     def test_record_then_check(self):
         out = self.run_cli("record", "--source", "model:antigravity/gemini-4-neon", stdin="Individual quota reached. Resets in 3h.")
         self.assertTrue(out["limited"])
-        self.assertEqual(out["key"], "group:antigravity")
-        checked = self.run_cli("check", "model:antigravity/claude-opus-5-5", "model:anthropic/claude-opus-5-5")
-        self.assertIn("model:antigravity/claude-opus-5-5", checked)
-        self.assertNotIn("model:anthropic/claude-opus-5-5", checked)
+        self.assertEqual(out["key"], "group:antigravity-gemini")
+        checked = self.run_cli("check", "model:antigravity/gemini-4-hydrogen", "model:antigravity/claude-opus-5-5", "agent:agy:gemini")
+        self.assertIn("model:antigravity/gemini-4-hydrogen", checked)
+        self.assertIn("agent:agy:gemini", checked)
+        self.assertNotIn("model:antigravity/claude-opus-5-5", checked)
 
     def test_exhausted_without_time_uses_the_group_default(self):
         out = self.run_cli("record", "--source", "agent:direct:gpt", stdin="You've hit your usage limit.")

@@ -143,7 +143,9 @@
       "default": "next-month"
     },
     "chatgpt-sub": { "providers": ["openai-codex"], "outside": ["direct:gpt"], "default": "5h" },
-    "antigravity": { "providers": ["antigravity"], "outside": ["agy:gemini"], "default": "1h" },
+    "antigravity-gemini": { "providers": ["antigravity/gemini-*"], "outside": ["agy:gemini"], "default": "1h" },
+    "antigravity-claude": { "providers": ["antigravity/claude-*"], "default": "1h" },
+    "antigravity": { "providers": ["antigravity"], "default": "1h" },
     "claude-sub": { "providers": ["anthropic:oauth"], "outside": ["direct:claude"], "default": "5h" },
     "anthropic-api": { "providers": ["anthropic"], "default": "1h" },
     "openai-api": { "providers": ["openai"], "default": "1h" }
@@ -153,6 +155,7 @@
     "fast": ["claude-sonnet-5.5", "claude-sonnet-5-5", "gpt-6-luna", "gemini-4-hydrogen", "claude-sonnet-4-5"]
   },
   "subagentProviderOrder": ["kiro-claude", "kiro-codex", "anthropic", "openai-codex", "antigravity"],
+  "subagentLowPriority": ["antigravity/claude-*"],
   "subagentTierPatterns": {
     "strong": ["opus", "neon", "terra", "pro", "gpt-5"],
     "fast": ["sonnet", "hydrogen", "luna", "flash", "haiku", "mini", "nano", "lite"]

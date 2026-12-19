@@ -900,7 +900,7 @@ def load_state() -> dict:
 
 
 # Rate limits used to live here per transport group; they now live in limits.json per quota group.
-_OLD_GROUPS = {"kiro": "kiro", "kiro-cli": "kiro", "kiro-acp": "kiro", "agy": "antigravity", "claude": "claude-sub", "codex": "chatgpt-sub"}
+_OLD_GROUPS = {"kiro": "kiro", "kiro-cli": "kiro", "kiro-acp": "kiro", "agy": "antigravity-gemini", "claude": "claude-sub", "codex": "chatgpt-sub"}
 
 
 def _migrate_groups(groups: dict) -> None:

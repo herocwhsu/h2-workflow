@@ -23,6 +23,8 @@ export interface SubagentCatalog {
 	providerOrder: string[];
 	/** Name fragments per tier, for hosts that have none of the tier's listed model ids. */
 	tierPatterns?: Record<string, string[]>;
+	/** `provider/id` globs used only after every other candidate (e.g. a small separate quota). */
+	lowPriority?: string[];
 }
 
 export interface AllocationDeps {
@@ -101,7 +103,15 @@ export class HostAllocation {
 	candidatesFor(agent: { models?: string[]; tier?: string }): string[] | undefined {
 		if (agent.models && agent.models.length > 0) return agent.models;
 		if (!agent.tier) return undefined;
-		return this.tierModels(agent.tier, this.usable());
+		return this.lastIfLowPriority(this.tierModels(agent.tier, this.usable()));
+	}
+
+	private lastIfLowPriority(specs: string[]): string[] {
+		const globs = (this.deps.catalog.lowPriority ?? []).map(
+			(g) => new RegExp(`^${g.split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`),
+		);
+		const low = (s: string) => globs.some((re) => re.test(s));
+		return [...specs.filter((s) => !low(s)), ...specs.filter(low)];
 	}
 
 	private tierModels(tier: string, pool: string[]): string[] {

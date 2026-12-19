@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import fnmatch
 import json
 import os
 import random
@@ -261,6 +262,11 @@ def quota_group(source: str, catalog: dict, auth: str | None = None) -> str:
     groups = catalog.get("quotaGroups") or {}
     kind, _, name = source.partition(":")
     if kind == "model":
+        # Model-level entries first ("antigravity/claude-*"): one provider can bill model
+        # families against separate quotas.
+        for g, spec in groups.items():
+            if any("/" in p and fnmatch.fnmatchcase(name, p) for p in spec.get("providers") or []):
+                return g
         provider = name.split("/", 1)[0]
         for wanted in ([f"{provider}:{auth}"] if auth else []) + [provider]:
             for g, spec in groups.items():

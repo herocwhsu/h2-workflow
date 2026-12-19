@@ -394,11 +394,13 @@ function subagentCatalog(): SubagentCatalog {
 			subagentTiers?: Record<string, string[]>;
 			subagentProviderOrder?: string[];
 			subagentTierPatterns?: Record<string, string[]>;
+			subagentLowPriority?: string[];
 		};
 		return {
 			tiers: c.subagentTiers ?? {},
 			providerOrder: c.subagentProviderOrder ?? [],
 			tierPatterns: c.subagentTierPatterns ?? {},
+			lowPriority: c.subagentLowPriority ?? [],
 		};
 	} catch {
 		return { tiers: {}, providerOrder: [] };

@@ -187,3 +187,15 @@ test("pattern fragments match whole name parts: mini is not inside gemini, lite 
 	assert.deepEqual(a.candidatesFor({ tier: "fast" }), ["google/gemini-3-flash"]);
 	fs.rmSync(dir, { recursive: true });
 });
+
+test("low-priority models go after every other candidate", async () => {
+	const { dir, deps } = setup(["antigravity/claude-opus-5-5", "antigravity/gemini-4-neon", "anthropic/claude-opus-5-5"]);
+	const catalog = { ...CATALOG, lowPriority: ["antigravity/claude-*"] };
+	const a = await HostAllocation.load({ ...deps(["s/1"]), catalog });
+	assert.deepEqual(a.candidatesFor({ tier: "strong" }), [
+		"anthropic/claude-opus-5-5",
+		"antigravity/gemini-4-neon",
+		"antigravity/claude-opus-5-5",
+	]);
+	fs.rmSync(dir, { recursive: true });
+});
