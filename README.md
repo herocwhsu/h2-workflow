@@ -88,6 +88,32 @@ External skills stay pinned to a commit, so a plain update never pulls unreviewe
 
 Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts` also auto-applies updates on the next Pi startup.
 
+## Per-repo `agent-harness.json`
+
+Put it at the repo root. Every field is optional:
+
+```json
+{
+  "schema_version": 1,
+  "project": { "name": "atelier" },
+  "stack": ["python", "ts", "shell"],
+  "skills": ["cve-audit"],
+  "semgrep": {
+    "extends": ["python", "ts"],
+    "rulesets": ["p/python", "p/secrets"],
+    "exclude": ["tests/fixtures/**"],
+    "extraConfig": ".semgrep.local.yml",
+    "args": ["--severity", "ERROR"]
+  },
+  "verify": ["./init.sh"]
+}
+```
+
+- `verify` — commands the Pi gate (`harness-gates.ts`) runs before settling.
+- `skills` — the `work` profile skills Pi loads in this repo; absent or `[]` loads none (`H2_WORKFLOW_WORK_SKILLS=all` overrides).
+- `stack` — file types in Semgrep scope: `python`, `ts`, `go`, `rust`, `shell`, `yaml`.
+- `semgrep` — when present, `hooks/semgrep-runner.sh` scans the files changed since the merge-base with upstream (plus untracked files), with `--baseline-commit` at that merge-base so only new findings block. `extends` names `templates/semgrep/*.yml` (default: the stacks that have one); `rulesets` adds registry packs (`p/<name>`, `r/<id>`). It runs in the Pi gate and in the global Stop hook (`hooks/global-hook.sh`) for Claude, Codex, and agy, unless the repo wires its own `semgrep-guard.sh` or `semgrep-runner.sh`.
+
 ## Outside agents
 
 Canonical IDs are `<runner>:<family>`. Legacy names still work everywhere (`--agent`, `outside-agents.conf`).

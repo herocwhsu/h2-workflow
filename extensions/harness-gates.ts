@@ -96,7 +96,8 @@ function runCommand(
 async function runVerifySuite(
 	harness: RepoHarness,
 	signal?: AbortSignal,
-): Promise<{ ok: boolean; failedCmd?: string; exitCode?: number; output?: string }> {
+): Promise<{ ok: boolean; failedCmd?: string; exitCode?: number; output?: string; warnings?: string[] }> {
+	const warnings: string[] = [];
 	const commands = Array.isArray(harness.config.verify) ? harness.config.verify.filter(Boolean) : [];
 	for (const cmd of commands) {
 		const res = await runCommand(cmd, harness.rootDir, signal);
@@ -115,7 +116,11 @@ async function runVerifySuite(
 		);
 		if (fs.existsSync(bundledSemgrep)) {
 			const res = await runCommand(`bash "${bundledSemgrep}"`, harness.rootDir, signal, 90_000);
-			if (!res.ok) {
+			// Exit 1 is a semgrep tool failure (offline registry, timeout), not a finding:
+			// retrying the turn cannot fix it.
+			if (!res.ok && res.exitCode === 1) {
+				warnings.push(`semgrep did not run: ${res.output.slice(0, 200)}`);
+			} else if (!res.ok) {
 				return { ok: false, failedCmd: bundledSemgrep, exitCode: res.exitCode, output: res.output };
 			}
 		}
@@ -137,7 +142,7 @@ async function runVerifySuite(
 		}
 	}
 
-	return { ok: true };
+	return { ok: true, warnings };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -248,6 +253,7 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		const result = await runVerifySuite(harness, ctx.signal);
+		if (ctx.hasUI) for (const w of result.warnings ?? []) ctx.ui.notify(w, "warning");
 		pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
 			gate: "harness_verify",
 			passed: result.ok,
@@ -308,6 +314,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				ctx.ui.notify(`Running verify suite in ${harness.rootDir}...`, "info");
 				const res = await runVerifySuite(harness);
+				for (const w of res.warnings ?? []) ctx.ui.notify(w, "warning");
 				pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
 					gate: "harness_verify",
 					passed: res.ok,

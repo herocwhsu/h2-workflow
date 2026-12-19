@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# agent-hook.sh — adapt Claude-style hooks (sh-check.sh, secret-scan.sh) for agy or codex
+# agent-hook.sh — adapt Claude-style hooks (sh-check.sh, secret-scan.sh, semgrep-runner.sh) for agy or codex
 # Usage: agent-hook.sh <agy|codex> <edit|stop> <hook.sh>
 set -uo pipefail
 

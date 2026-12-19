@@ -69,6 +69,15 @@ class TestGlobalHooks(unittest.TestCase):
             self.assertEqual(res.returncode, 2)
             self.assertIn("syntax error", res.stderr.lower())
 
+    def test_agy_edit_broken_sh_still_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sh_file = pathlib.Path(td) / "broken.sh"
+            sh_file.write_text("#!/usr/bin/env bash\nif true; then\n", encoding="utf-8")
+            payload = json.dumps({"toolCall": {"args": {"TargetFile": str(sh_file)}}, "workspacePaths": [td]})
+            res = subprocess.run(["bash", str(GLOBAL_HOOK), "agy", "edit"], input=payload, text=True, capture_output=True)
+            self.assertEqual(res.returncode, 2, res.stdout)
+            self.assertIn("syntax error", res.stderr.lower())
+
     def test_stop_ahead_of_upstream_clean_worktree_skips(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             work = _init_repo_ahead_of_origin(pathlib.Path(td))
@@ -96,6 +105,77 @@ class TestGlobalHooks(unittest.TestCase):
             res = subprocess.run(["bash", str(SECRET_SCAN)], cwd=work, text=True, capture_output=True)
             self.assertEqual(res.returncode, 2)
             self.assertIn("gitleaks found potential secrets", res.stderr.lower())
+
+
+SHELL_TRUE = "import subprocess\nsubprocess.run('ls', shell=True)\n"
+
+
+def _semgrep_repo(tmp: pathlib.Path) -> pathlib.Path:
+    work = _init_repo_ahead_of_origin(tmp)
+    subprocess.run(["git", "-C", str(work), "push", "-q"], check=True)
+    (work / "agent-harness.json").write_text(
+        json.dumps({"stack": ["python"], "semgrep": {}}), encoding="utf-8"
+    )
+    (work / "bad.py").write_text(SHELL_TRUE, encoding="utf-8")
+    return work
+
+
+@unittest.skipUnless(shutil.which("semgrep"), "semgrep not installed")
+class TestGlobalStopSemgrep(unittest.TestCase):
+    def _stop(self, agent: str, work: pathlib.Path) -> subprocess.CompletedProcess:
+        payload = json.dumps({"cwd": str(work), "workspacePaths": [str(work)]})
+        return subprocess.run(
+            ["bash", str(GLOBAL_HOOK), agent, "stop"], input=payload, text=True, capture_output=True,
+            env={k: v for k, v in os.environ.items() if k != "OUTSIDE_AGENT_PURPOSE"},
+        )
+
+    def test_claude_stop_blocks_on_semgrep_finding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = _semgrep_repo(pathlib.Path(td))
+            res = self._stop("claude", work)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("h2-python-subprocess-shell-true", res.stderr)
+
+    def test_codex_stop_blocks_on_semgrep_finding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = _semgrep_repo(pathlib.Path(td))
+            res = self._stop("codex", work)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("h2-python-subprocess-shell-true", res.stderr)
+
+    def test_agy_stop_emits_one_json_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = _semgrep_repo(pathlib.Path(td))
+            res = self._stop("agy", work)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            reply = json.loads(res.stdout)
+            self.assertEqual(reply.get("decision"), "continue")
+            self.assertIn("h2-python-subprocess-shell-true", reply.get("reason", ""))
+
+    def test_repo_owned_semgrep_guard_skips_global_semgrep(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = _semgrep_repo(pathlib.Path(td))
+            (work / ".claude").mkdir()
+            (work / ".claude" / "settings.json").write_text(
+                json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "bash .claude/hooks/semgrep-guard.sh"}]}]}}),
+                encoding="utf-8",
+            )
+            res = self._stop("claude", work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("h2-python-subprocess-shell-true", res.stderr)
+
+
+class TestGlobalStopLargePayload(unittest.TestCase):
+    def test_large_claude_stop_payload_on_clean_repo_exits_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = _init_repo_ahead_of_origin(pathlib.Path(td))
+            subprocess.run(["git", "-C", str(work), "push", "-q"], check=True)
+            payload = json.dumps({"cwd": str(work), "last_assistant_message": "A" * 200_000})
+            res = subprocess.run(
+                ["bash", str(GLOBAL_HOOK), "claude", "stop"], input=payload, text=True, capture_output=True,
+                env={k: v for k, v in os.environ.items() if k != "OUTSIDE_AGENT_PURPOSE"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
 
 
 if __name__ == "__main__":
