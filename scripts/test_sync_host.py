@@ -812,12 +812,11 @@ class TestSyncHost(unittest.TestCase):
             self.assertEqual(res_locked["changed"], [])
 
     def test_bundled_outside_agent_and_kiro_gateway_read_catalog_json(self):
-        outside_mod_spec = importlib.util.spec_from_file_location(
-            "pi_outside_agent", REPO_DIR / "scripts" / "outside_agent.py"
-        )
-        assert outside_mod_spec and outside_mod_spec.loader
-        oa = importlib.util.module_from_spec(outside_mod_spec)
-        outside_mod_spec.loader.exec_module(oa)
+        sys.path.insert(0, str(REPO_DIR / "scripts"))
+        try:
+            from outside_agents import catalog as oa
+        finally:
+            sys.path.remove(str(REPO_DIR / "scripts"))
         prev = os.environ.pop("OUTSIDE_AGENT_MODELS", None)
         try:
             self.assertEqual(oa.model_for("claude-kiro", "review"), "claude-opus-5.5")
@@ -1231,7 +1230,7 @@ class TestSyncHost(unittest.TestCase):
             self.assertIn("custom-block", agy_after)
 
     def test_outside_agent_disables_polish_and_polish_uses_pi_runtime_dir(self):
-        outside_src = (REPO_DIR / "scripts" / "outside_agent.py").read_text(encoding="utf-8")
+        outside_src = (REPO_DIR / "scripts" / "outside_agents" / "runner.py").read_text(encoding="utf-8")
         self.assertIn('env["POLISH_DISABLE"] = "1"', outside_src)
 
         with tempfile.TemporaryDirectory() as tmp:

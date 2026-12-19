@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Permission matrix for outside_agent.build_argv: what each purpose may do, per runner."""
 
-import importlib.util
 import json
 import os
 import pathlib
@@ -11,18 +10,15 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from outside_agents import argv as oa_argv  # noqa: E402
+from outside_agents import catalog as oa_catalog  # noqa: E402
+from outside_agents import runner as oa_runner  # noqa: E402
+
 SCRIPT_PATH = pathlib.Path(__file__).with_name("outside_agent.py")
 
 WRITE_CAPABLE_FLAGS = ("--dangerously-skip-permissions", "danger-full-access", "acceptEdits", "workspace-write", "accept-edits")
 READ_ONLY_RUNNERS = ("kiro-cli:claude", "kiro-cli:gpt", "kiro-gw:claude", "kiro-gw:gpt", "direct:claude", "direct:gpt", "agy:gemini")
-
-
-def load_module():
-    spec = importlib.util.spec_from_file_location("outside_agent", SCRIPT_PATH)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["outside_agent"] = mod
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def flat(argv):
@@ -31,13 +27,12 @@ def flat(argv):
 
 class TestNonWritingPurposesAreReadOnly(unittest.TestCase):
     def setUp(self):
-        self.mod = load_module()
-        self.mod.load_models()
+        oa_catalog.load_models()
 
     def test_review_and_unedited_delegate_never_carry_write_capable_flags(self):
         for name in READ_ONLY_RUNNERS:
             for purpose, allow_edits in (("review", False), ("delegate", False)):
-                argv = self.mod.build_argv(name, "p", purpose, allow_edits)
+                argv = oa_argv.build_argv(name, "p", purpose, allow_edits)
                 text = flat(argv)
                 for bad in WRITE_CAPABLE_FLAGS:
                     self.assertNotIn(bad, text, f"{name} {purpose}: {bad}")
@@ -46,33 +41,33 @@ class TestNonWritingPurposesAreReadOnly(unittest.TestCase):
 
     def test_kiro_gw_claude_overrides_a_bypass_default_mode_for_review(self):
         for purpose in ("review", "delegate"):
-            text = flat(self.mod.build_argv("kiro-gw:claude", "p", purpose, False))
+            text = flat(oa_argv.build_argv("kiro-gw:claude", "p", purpose, False))
             self.assertIn("--permission-mode default", text, "a user's defaultMode: bypassPermissions must not apply")
 
     def test_unedited_delegate_uses_the_review_allowlist_not_any_bash(self):
-        text = flat(self.mod.build_argv("kiro-gw:claude", "p", "delegate", False))
+        text = flat(oa_argv.build_argv("kiro-gw:claude", "p", "delegate", False))
         self.assertNotIn("Bash,Read", text)
         self.assertIn("Bash(git status *)", text)
 
     def test_agy_review_replaces_the_global_allowlist_and_runs_in_plan_mode(self):
         for purpose in ("review", "delegate"):
-            argv = self.mod.build_argv("agy:gemini", "p", purpose, False)
+            argv = oa_argv.build_argv("agy:gemini", "p", purpose, False)
             self.assertIn("--mode", argv)
             self.assertEqual(argv[argv.index("--mode") + 1], "plan")
             self.assertIn("--settings", argv)
             settings = json.loads(argv[argv.index("--settings") + 1])
-            self.assertEqual(settings["permissions"]["allow"], list(self.mod.AGY_REVIEW_ALLOW))
+            self.assertEqual(settings["permissions"]["allow"], list(oa_argv.AGY_REVIEW_ALLOW))
             self.assertNotIn("--dangerously-skip-permissions", argv)
 
     def test_agy_review_is_refused_outside_a_trusted_workspace(self):
-        why = self.mod.precheck("agy:gemini", {}, purpose="review", cwd="/private/var/folders/x/T/untrusted")
+        why = oa_runner.precheck("agy:gemini", {}, purpose="review", cwd="/private/var/folders/x/T/untrusted")
         self.assertIn("trustedWorkspaces", why or "")
-        self.assertIsNone(self.mod.precheck("agy:gemini", {}, purpose="investigate", cwd="/private/var/folders/x/T/untrusted"))
+        self.assertIsNone(oa_runner.precheck("agy:gemini", {}, purpose="investigate", cwd="/private/var/folders/x/T/untrusted"))
 
     def test_edits_still_get_write_capable_flags_when_asked(self):
-        self.assertIn("--dangerously-skip-permissions", self.mod.build_argv("kiro-gw:claude", "p", "delegate", True)[-1])
-        self.assertIn("fs_write", flat(self.mod.build_argv("kiro-cli:claude", "p", "delegate", True)))
-        self.assertIn("workspace-write", flat(self.mod.build_argv("kiro-gw:gpt", "p", "delegate", True)))
+        self.assertIn("--dangerously-skip-permissions", oa_argv.build_argv("kiro-gw:claude", "p", "delegate", True)[-1])
+        self.assertIn("fs_write", flat(oa_argv.build_argv("kiro-cli:claude", "p", "delegate", True)))
+        self.assertIn("workspace-write", flat(oa_argv.build_argv("kiro-gw:gpt", "p", "delegate", True)))
 
 
 class TestInstalledCliFlags(unittest.TestCase):
@@ -90,16 +85,15 @@ class TestInstalledCliFlags(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.mod = load_module()
-        cls.mod.load_models()
+        oa_catalog.load_models()
         cls.flags = {b: set() for b in cls.HELP}
-        for name, kind in cls.mod.KINDS.items():
+        for name, kind in oa_catalog.KINDS.items():
             for purpose, edits, ex in (
                 ("review", False, False), ("review", False, True), ("delegate", False, False),
                 ("delegate", True, False), ("investigate", False, False),
             ):
                 try:
-                    argv = cls.mod.build_argv(name, "p", purpose, edits, allow_exec=ex)
+                    argv = oa_argv.build_argv(name, "p", purpose, edits, allow_exec=ex)
                 except ValueError:
                     continue
                 if argv[0] in cls.flags:

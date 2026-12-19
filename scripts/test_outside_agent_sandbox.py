@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 """OS sandbox for review --allow-exec / investigate: the repo is write-protected, scratch space is not."""
 
-import importlib.util
 import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import outside_agent_sandbox as oa_sandbox  # noqa: E402
+from outside_agents import argv as oa_argv  # noqa: E402
+from outside_agents import catalog as oa_catalog  # noqa: E402
+from outside_agents import runner as oa_runner  # noqa: E402
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("outside_agent.py")
 
 
-def load_module():
-    spec = importlib.util.spec_from_file_location("outside_agent", SCRIPT_PATH)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["outside_agent"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+class PatchMixin:
+    def _patch(self, target, name, value):
+        p = unittest.mock.patch.object(target, name, value)
+        p.start()
+        self.addCleanup(p.stop)
 
 
 def make_repo(base: pathlib.Path) -> pathlib.Path:
@@ -35,7 +40,6 @@ def make_repo(base: pathlib.Path) -> pathlib.Path:
 
 class TestProfile(unittest.TestCase):
     def setUp(self):
-        self.mod = load_module()
         self.tmp = tempfile.TemporaryDirectory()
         self.base = pathlib.Path(os.path.realpath(self.tmp.name))
         self.repo = make_repo(self.base)
@@ -44,10 +48,10 @@ class TestProfile(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_ignored_dirs_are_writable_but_env_files_and_git_are_not(self):
-        dirs = self.mod._writable_ignored_dirs(self.repo)
+        dirs = oa_sandbox._writable_ignored_dirs(self.repo)
         self.assertIn("target", dirs)
         self.assertFalse(any(d.startswith(".env") or d.startswith(".git") for d in dirs), dirs)
-        profile = self.mod.sandbox_profile(self.repo)
+        profile = oa_sandbox.sandbox_profile(self.repo)
         self.assertIn(f'(deny file-write* (subpath "{self.repo}"))', profile)
         allows = [r for r in profile.split("(") if r.startswith("allow file-write*")]
         self.assertTrue(allows)
@@ -55,20 +59,19 @@ class TestProfile(unittest.TestCase):
         self.assertLess(profile.index("(allow file-write*"), profile.rindex("(deny file-write* (regex"))
 
     def test_profile_quotes_awkward_paths(self):
-        q = self.mod._sbpl_quote('/a "b"\\c')
+        q = oa_sandbox._sbpl_quote('/a "b"\\c')
         self.assertEqual(q, '"/a \\"b\\"\\\\c"')
 
     def test_refuses_a_root_that_contains_home(self):
         with self.assertRaises(ValueError):
-            self.mod.sandbox_wrap(["true"], pathlib.Path.home())
+            oa_sandbox.sandbox_wrap(["true"], pathlib.Path.home())
         with self.assertRaises(ValueError):
-            self.mod.sandbox_wrap(["true"], pathlib.Path("/"))
+            oa_sandbox.sandbox_wrap(["true"], pathlib.Path("/"))
 
 
 @unittest.skipUnless(sys.platform == "darwin", "sandbox-exec is macOS only")
-class TestSandboxEnforced(unittest.TestCase):
+class TestSandboxEnforced(PatchMixin, unittest.TestCase):
     def setUp(self):
-        self.mod = load_module()
         self.tmp = tempfile.TemporaryDirectory(dir=str(pathlib.Path.home()))
         self.base = pathlib.Path(os.path.realpath(self.tmp.name))
         self.repo = make_repo(self.base)
@@ -79,7 +82,7 @@ class TestSandboxEnforced(unittest.TestCase):
         self.tmp.cleanup()
 
     def sh(self, cmd):
-        argv = self.mod.sandbox_wrap(["sh", "-c", cmd], self.repo)
+        argv = oa_sandbox.sandbox_wrap(["sh", "-c", cmd], self.repo)
         return subprocess.run(argv, cwd=self.repo, capture_output=True, text=True, timeout=30).returncode
 
     def test_repo_sources_git_and_env_are_protected_scratch_and_build_dirs_are_not(self):
@@ -92,30 +95,27 @@ class TestSandboxEnforced(unittest.TestCase):
         self.assertEqual(self.sh(f"echo x > {self.scratch}/ok.txt"), 0)
         self.assertEqual(self.sh("git status --short && git log --oneline -n1 && python3 -c 'import m'"), 0)
         self.assertEqual((self.repo / "m.py").read_text(), "print(1)\n")
-        self.assertEqual(self.mod._status_snapshot(str(self.repo)).strip(), "")
+        self.assertEqual(oa_sandbox._status_snapshot(str(self.repo)).strip(), "")
 
     def test_run_one_discards_a_result_when_the_workspace_changed(self):
-        mod = self.mod
-        mod.sandbox_available = lambda: True
-        mod.sandbox_wrap = lambda argv, root, chain=None: argv
-        mod.build_argv = lambda *a, **k: ["sh", "-c", f"echo done; echo x > {self.repo}/leak.txt"]
-        cls, out = mod.run_one("kiro-cli:claude", "p", "investigate", False, 30, str(self.repo))
+        self._patch(oa_runner, "sandbox_available", lambda: True)
+        self._patch(oa_runner, "sandbox_wrap", lambda argv, root, chain=None: argv)
+        self._patch(oa_runner, "build_argv", lambda *a, **k: ["sh", "-c", f"echo done; echo x > {self.repo}/leak.txt"])
+        cls, out = oa_runner.run_one("kiro-cli:claude", "p", "investigate", False, 30, str(self.repo))
         self.assertEqual(cls, "error")
         self.assertIn("changed during investigate", out)
 
     def test_review_allow_exec_is_refused_without_a_sandbox(self):
-        mod = self.mod
-        mod.sandbox_available = lambda: False
-        cls, out = mod.run_one("kiro-cli:claude", "p", "review", False, 30, str(self.repo), None, None, True)
+        self._patch(oa_runner, "sandbox_available", lambda: False)
+        cls, out = oa_runner.run_one("kiro-cli:claude", "p", "review", False, 30, str(self.repo), None, None, True)
         self.assertEqual(cls, "error")
         self.assertIn("sandbox-exec", out)
-        self.assertIsNotNone(mod.precheck("kiro-cli:claude", {}, purpose="review", allow_exec=True))
+        self.assertIsNotNone(oa_runner.precheck("kiro-cli:claude", {}, purpose="review", allow_exec=True))
 
 
 @unittest.skipUnless(sys.platform == "darwin", "sandbox-exec is macOS only")
-class TestSandboxEscapes(unittest.TestCase):
+class TestSandboxEscapes(PatchMixin, unittest.TestCase):
     def setUp(self):
-        self.mod = load_module()
         self.tmp = tempfile.TemporaryDirectory(dir=str(pathlib.Path.home()))
         self.base = pathlib.Path(os.path.realpath(self.tmp.name))
         self.main = make_repo(self.base)
@@ -126,7 +126,7 @@ class TestSandboxEscapes(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_sb(self, root, cmd, cwd):
-        return subprocess.run(self.mod.sandbox_wrap(["sh", "-c", cmd], root), cwd=cwd, capture_output=True, text=True).returncode
+        return subprocess.run(oa_sandbox.sandbox_wrap(["sh", "-c", cmd], root), cwd=cwd, capture_output=True, text=True).returncode
 
     def test_linked_worktree_cannot_write_its_git_dir_or_the_common_hooks(self):
         wt = self.base / "wt"
@@ -152,7 +152,7 @@ class TestSandboxEscapes(unittest.TestCase):
         self.assertNotEqual(self.run_sb(self.main, "echo x > .pi/agents/scout.md", self.main), 0)
 
     def test_profile_denies_git_config_files_that_can_run_code_unsandboxed(self):
-        prof = self.mod.sandbox_profile(self.main)
+        prof = oa_sandbox.sandbox_profile(self.main)
         home = pathlib.Path(os.path.realpath(pathlib.Path.home()))
         self.assertIn(f'(deny file-write* (subpath "{home / ".gitconfig"}"))', prof)
         self.assertIn(f'(deny file-write* (subpath "{home / ".config" / "git"}"))', prof)
@@ -160,7 +160,7 @@ class TestSandboxEscapes(unittest.TestCase):
     def test_paths_are_read_with_nul_separators_without_stripping_spaces(self):
         (self.main / " .sp").mkdir()
         (self.main / " .sp" / "f").write_text("1")
-        dirs = self.mod._writable_ignored_dirs(self.main)
+        dirs = oa_sandbox._writable_ignored_dirs(self.main)
         self.assertIn(" .sp", dirs)
         self.assertNotIn(".sp", dirs)
 
@@ -168,31 +168,30 @@ class TestSandboxEscapes(unittest.TestCase):
         (self.main / "cache").mkdir()
         os.environ["GIT_DIR"] = "/does-not-exist"
         try:
-            self.assertEqual(os.path.realpath(self.mod._repo_root(str(self.main / "cache")) or ""), str(self.main))
-            self.assertEqual(self.mod._status_snapshot(str(self.main)).strip(), "")
+            self.assertEqual(os.path.realpath(oa_sandbox._repo_root(str(self.main / "cache")) or ""), str(self.main))
+            self.assertEqual(oa_sandbox._status_snapshot(str(self.main)).strip(), "")
         finally:
             del os.environ["GIT_DIR"]
 
     def test_timeout_still_checks_the_workspace(self):
-        mod = self.mod
-        mod.sandbox_available = lambda: True
-        mod.sandbox_wrap = lambda argv, root, chain=None: argv
-        mod.build_argv = lambda *a, **k: ["sh", "-c", f"echo x > {self.main}/leak.txt; sleep 30"]
-        cls, out = mod.run_one("kiro-cli:claude", "p", "investigate", False, 1, str(self.main))
+        self._patch(oa_runner, "sandbox_available", lambda: True)
+        self._patch(oa_runner, "sandbox_wrap", lambda argv, root, chain=None: argv)
+        self._patch(oa_runner, "build_argv", lambda *a, **k: ["sh", "-c", f"echo x > {self.main}/leak.txt; sleep 30"])
+        cls, out = oa_runner.run_one("kiro-cli:claude", "p", "investigate", False, 1, str(self.main))
         self.assertEqual(cls, "error")
         self.assertIn("changed during investigate", out)
 
     def test_snapshot_sees_a_second_edit_to_an_already_dirty_file(self):
         (self.main / "m.py").write_text("print(2)\n")
-        before = self.mod._status_snapshot(str(self.main))
+        before = oa_sandbox._status_snapshot(str(self.main))
         (self.main / "m.py").write_text("print(3333)\n")
-        self.assertNotEqual(before, self.mod._status_snapshot(str(self.main)))
+        self.assertNotEqual(before, oa_sandbox._status_snapshot(str(self.main)))
 
     def test_profile_with_awkward_but_legal_characters_parses(self):
         odd = self.base / "we ird (x) [y] é+.z" / "repo"
         odd.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(odd)], check=True)
-        rc = subprocess.run(["sandbox-exec", "-p", self.mod.sandbox_profile(odd), "true"], capture_output=True).returncode
+        rc = subprocess.run(["sandbox-exec", "-p", oa_sandbox.sandbox_profile(odd), "true"], capture_output=True).returncode
         self.assertEqual(rc, 0)
 
     def test_a_path_with_a_double_quote_is_refused_clearly(self):
@@ -200,15 +199,15 @@ class TestSandboxEscapes(unittest.TestCase):
         bad.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(bad)], check=True)
         with self.assertRaises(ValueError) as cm:
-            self.mod.sandbox_wrap(["true"], bad)
+            oa_sandbox.sandbox_wrap(["true"], bad)
         self.assertIn("double quote", str(cm.exception))
 
     def test_nested_repo_cwd_protects_the_outermost_repo(self):
         inner = self.main / "fixtures" / "inner"
         inner.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(inner)], check=True)
-        self.assertEqual(os.path.realpath(self.mod._outermost_repo_root(str(inner))), str(self.main))
-        argv = self.mod.sandbox_wrap(["sh", "-c", "echo x >> m.py"], pathlib.Path(self.mod._outermost_repo_root(str(inner))))
+        self.assertEqual(os.path.realpath(oa_sandbox._outermost_repo_root(str(inner))), str(self.main))
+        argv = oa_sandbox.sandbox_wrap(["sh", "-c", "echo x >> m.py"], pathlib.Path(oa_sandbox._outermost_repo_root(str(inner))))
         self.assertNotEqual(subprocess.run(argv, cwd=self.main, capture_output=True).returncode, 0)
         r = subprocess.run([sys.executable, str(SCRIPT_PATH), "sandbox-profile", "--cwd", str(inner), "--print-root"], capture_output=True, text=True)
         self.assertEqual(r.stdout.split("\n"), [str(inner), str(self.main)])
@@ -223,10 +222,10 @@ class TestSandboxEscapes(unittest.TestCase):
         subprocess.run(["git", "-C", str(sib), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(sib), "-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "i"], check=True)
         (sib / "build").mkdir()
-        chain = self.mod._repo_chain(str(sib))
+        chain = oa_sandbox._repo_chain(str(sib))
         self.assertEqual([os.path.realpath(c) for c in chain], [str(sib), str(self.main)])
         def run(cmd):
-            return subprocess.run(self.mod.sandbox_wrap(["sh", "-c", cmd], sib, chain), cwd=sib, capture_output=True).returncode
+            return subprocess.run(oa_sandbox.sandbox_wrap(["sh", "-c", cmd], sib, chain), cwd=sib, capture_output=True).returncode
         self.assertNotEqual(run("echo x >> src.txt"), 0)
         self.assertNotEqual(run("echo x > ../a-new-file"), 0)
         self.assertEqual(run("echo x > build/o"), 0)
@@ -241,14 +240,14 @@ class TestSandboxEscapes(unittest.TestCase):
         subprocess.run(["git", "-C", str(plain), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(plain), "-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "i"], check=True)
         (plain / "node_modules").mkdir()
-        chain = self.mod._repo_chain(str(plain))
+        chain = oa_sandbox._repo_chain(str(plain))
         def run(cmd):
-            return subprocess.run(self.mod.sandbox_wrap(["sh", "-c", cmd], plain, chain), cwd=plain, capture_output=True).returncode
+            return subprocess.run(oa_sandbox.sandbox_wrap(["sh", "-c", cmd], plain, chain), cwd=plain, capture_output=True).returncode
         self.assertEqual(run("echo x > node_modules/o"), 0)
         self.assertNotEqual(run("echo x >> f.txt"), 0)
-        before = self.mod._status_snapshot(chain[0])
+        before = oa_sandbox._status_snapshot(chain[0])
         (self.main / "unrelated.txt").write_text("sibling edit\n")
-        self.assertEqual(before, self.mod._status_snapshot(chain[0]), "an unrelated change in the parent must not look like a change in the inner repo")
+        self.assertEqual(before, oa_sandbox._status_snapshot(chain[0]), "an unrelated change in the parent must not look like a change in the inner repo")
 
     def test_worktree_inside_another_repo_keeps_its_own_git_dir_protected(self):
         elsewhere = self.base / "elsewhere"
@@ -256,16 +255,16 @@ class TestSandboxEscapes(unittest.TestCase):
         main2 = make_repo(elsewhere)
         wt = self.main / "wt"
         subprocess.run(["git", "-C", str(main2), "worktree", "add", "-q", str(wt), "-b", "w2"], check=True)
-        chain = self.mod._repo_chain(str(wt))
-        argv = self.mod.sandbox_wrap(["sh", "-c", f"echo x > {main2}/.git/hooks/pre-commit"], wt, chain)
+        chain = oa_sandbox._repo_chain(str(wt))
+        argv = oa_sandbox.sandbox_wrap(["sh", "-c", f"echo x > {main2}/.git/hooks/pre-commit"], wt, chain)
         self.assertNotEqual(subprocess.run(argv, cwd=wt, capture_output=True).returncode, 0)
 
     def test_a_repo_path_ending_in_a_space_is_protected_as_written(self):
         spaced = self.base / "repo with space "
         spaced.mkdir()
         subprocess.run(["git", "init", "-q", str(spaced)], check=True)
-        self.assertEqual(self.mod._repo_root(str(spaced)), str(spaced))
-        argv = self.mod.sandbox_wrap(["sh", "-c", "echo x > f.txt"], spaced, self.mod._repo_chain(str(spaced)))
+        self.assertEqual(oa_sandbox._repo_root(str(spaced)), str(spaced))
+        argv = oa_sandbox.sandbox_wrap(["sh", "-c", "echo x > f.txt"], spaced, oa_sandbox._repo_chain(str(spaced)))
         self.assertNotEqual(subprocess.run(argv, cwd=spaced, capture_output=True).returncode, 0)
 
     def test_pi_agents_and_extensions_dirs_are_write_protected(self):
@@ -273,30 +272,28 @@ class TestSandboxEscapes(unittest.TestCase):
         (agent_dir / "agents").mkdir(parents=True)
         os.environ["PI_CODING_AGENT_DIR"] = str(agent_dir)
         try:
-            argv = self.mod.sandbox_wrap(["sh", "-c", f"echo x > {agent_dir}/agents/evil.md"], self.main)
+            argv = oa_sandbox.sandbox_wrap(["sh", "-c", f"echo x > {agent_dir}/agents/evil.md"], self.main)
             self.assertNotEqual(subprocess.run(argv, cwd=self.main, capture_output=True).returncode, 0)
-            argv = self.mod.sandbox_wrap(["sh", "-c", f"echo x > {agent_dir}/other.txt"], self.main)
+            argv = oa_sandbox.sandbox_wrap(["sh", "-c", f"echo x > {agent_dir}/other.txt"], self.main)
             self.assertEqual(subprocess.run(argv, cwd=self.main, capture_output=True).returncode, 0)
         finally:
             del os.environ["PI_CODING_AGENT_DIR"]
 
     def test_unreadable_baseline_refuses_to_run(self):
-        mod = self.mod
-        mod.sandbox_available = lambda: True
-        mod._status_snapshot = lambda root: None
+        self._patch(oa_runner, "sandbox_available", lambda: True)
+        self._patch(oa_runner, "_status_snapshot", lambda root: None)
         ran = []
-        mod.build_argv = lambda *a, **k: ran.append(1) or ["true"]
-        cls, out = mod.run_one("kiro-cli:claude", "p", "review", False, 5, str(self.main), None, None, True)
+        self._patch(oa_runner, "build_argv", lambda *a, **k: ran.append(1) or ["true"])
+        cls, out = oa_runner.run_one("kiro-cli:claude", "p", "review", False, 5, str(self.main), None, None, True)
         self.assertEqual(cls, "error")
         self.assertIn("status", out)
-        self.assertEqual(os.path.realpath(self.mod._repo_root(str(self.main))), str(self.main))
+        self.assertEqual(os.path.realpath(oa_sandbox._repo_root(str(self.main))), str(self.main))
 
     def test_exec_outside_a_repo_is_refused_instead_of_sandboxing_only_cwd(self):
-        mod = self.mod
-        mod.sandbox_available = lambda: True
+        self._patch(oa_runner, "sandbox_available", lambda: True)
         plain = self.base / "plain"
         plain.mkdir()
-        cls, out = mod.run_one("kiro-cli:claude", "p", "investigate", False, 5, str(plain))
+        cls, out = oa_runner.run_one("kiro-cli:claude", "p", "investigate", False, 5, str(plain))
         self.assertEqual(cls, "error")
         self.assertIn("git repository", out)
 
@@ -333,11 +330,10 @@ class TestSandboxProfileCommand(unittest.TestCase):
 
 class TestExecArgv(unittest.TestCase):
     def setUp(self):
-        self.mod = load_module()
-        self.mod.load_models()
+        oa_catalog.load_models()
 
     def flat(self, name, purpose, allow_exec):
-        return " ".join(self.mod.build_argv(name, "p", purpose, False, allow_exec=allow_exec))
+        return " ".join(oa_argv.build_argv(name, "p", purpose, False, allow_exec=allow_exec))
 
     def test_review_gains_exec_tools_only_with_allow_exec(self):
         self.assertNotIn("execute_bash", self.flat("kiro-cli:claude", "review", False))
@@ -351,17 +347,17 @@ class TestExecArgv(unittest.TestCase):
         self.assertNotIn("regex:^.*$", self.flat("agy:gemini", "review", False))
 
     def test_acp_refuses_investigate_and_allow_exec(self):
-        self.assertIn("cannot run commands", self.mod.precheck("kiro-acp:gpt", {}, purpose="investigate") or "")
-        self.assertIsNotNone(self.mod.precheck("kiro-acp:claude", {}, purpose="investigate"))
+        self.assertIn("cannot run commands", oa_runner.precheck("kiro-acp:gpt", {}, purpose="investigate") or "")
+        self.assertIsNotNone(oa_runner.precheck("kiro-acp:claude", {}, purpose="investigate"))
 
     def test_allow_exec_is_rejected_outside_review(self):
         import argparse
         a = argparse.Namespace(purpose="delegate", allow_exec=True)
-        self.assertIsNotNone(self.mod.exec_flag_error(a))
-        self.assertIsNone(self.mod.exec_flag_error(argparse.Namespace(purpose="review", allow_exec=True)))
+        self.assertIsNotNone(oa_argv.exec_flag_error(a))
+        self.assertIsNone(oa_argv.exec_flag_error(argparse.Namespace(purpose="review", allow_exec=True)))
 
     def test_acp_refuses_allow_exec(self):
-        why = self.mod.precheck("kiro-acp:claude", {}, purpose="review", allow_exec=True)
+        why = oa_runner.precheck("kiro-acp:claude", {}, purpose="review", allow_exec=True)
         self.assertIn("cannot run commands", why)
 
     def test_allow_exec_has_no_effect_on_non_review_write_flags(self):

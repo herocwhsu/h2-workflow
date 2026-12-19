@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
 """Unit tests for outside_agent.py timeout policy."""
 
-import importlib.util
 import pathlib
+import sys
 import unittest
 import unittest.mock
 from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from outside_agents import argv as oa_argv  # noqa: E402
+from outside_agents import catalog as oa_catalog  # noqa: E402
+from outside_agents import classify as oa_classify  # noqa: E402
+from outside_agents import commands as oa_commands  # noqa: E402
+from outside_agents import runner as oa_runner  # noqa: E402
+from outside_agents import state as oa_state  # noqa: E402
+from outside_agents import telemetry as oa_telemetry  # noqa: E402
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("outside_agent.py")
 _LIMITS_DIR = None
@@ -26,89 +35,79 @@ def tearDownModule():
     _LIMITS_DIR.cleanup()
 
 
-def load_module():
-    spec = importlib.util.spec_from_file_location("outside_agent", SCRIPT_PATH)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 class TestOutsideAgentTimeout(unittest.TestCase):
-    def setUp(self):
-        self.mod = load_module()
-
     def test_default_timeout_is_at_least_1200_for_all_purposes(self):
         for purpose in ("delegate", "review", "investigate"):
-            self.assertGreaterEqual(self.mod.default_timeout(purpose), 1200)
-            self.assertEqual(self.mod.resolve_timeout(None, purpose), 1200)
+            self.assertGreaterEqual(oa_catalog.default_timeout(purpose), 1200)
+            self.assertEqual(oa_catalog.resolve_timeout(None, purpose), 1200)
 
     def test_resolve_timeout_clamps_values_below_1200_and_preserves_higher(self):
         for purpose in ("delegate", "review", "investigate"):
-            self.assertEqual(self.mod.resolve_timeout(1, purpose), 1200)
-            self.assertEqual(self.mod.resolve_timeout(110, purpose), 1200)
-            self.assertEqual(self.mod.resolve_timeout(1199, purpose), 1200)
-            self.assertEqual(self.mod.resolve_timeout(1200, purpose), 1200)
-            self.assertEqual(self.mod.resolve_timeout(1800, purpose), 1800)
+            self.assertEqual(oa_catalog.resolve_timeout(1, purpose), 1200)
+            self.assertEqual(oa_catalog.resolve_timeout(110, purpose), 1200)
+            self.assertEqual(oa_catalog.resolve_timeout(1199, purpose), 1200)
+            self.assertEqual(oa_catalog.resolve_timeout(1200, purpose), 1200)
+            self.assertEqual(oa_catalog.resolve_timeout(1800, purpose), 1800)
 
     def test_order_candidates_rotates_lru_and_demotes_caller_for_investigate(self):
         conf = ["kiro-gw:claude", "kiro-gw:gpt", "agy:gemini"]
         now = datetime(2026, 12, 15, 5, 0, 0, tzinfo=timezone.utc)
 
         # Fresh state: caller=gemini -> non-caller kiro-gw:claude, kiro-gw:gpt first; agy:gemini last
-        order1, _ = self.mod.order_candidates(conf, {}, now, "investigate", "gemini")
+        order1, _ = oa_state.order_candidates(conf, {}, now, "investigate", "gemini")
         self.assertEqual(order1, ["kiro-gw:claude", "kiro-gw:gpt", "agy:gemini"])
 
         # After kiro-gw:claude was used most recently, kiro-gw:gpt should be preferred next
         state = {"last_used": {"kiro-gw:claude": "2026-12-15T04:55:00+00:00"}}
-        order2, _ = self.mod.order_candidates(conf, state, now, "review", "gemini")
+        order2, _ = oa_state.order_candidates(conf, state, now, "review", "gemini")
         self.assertEqual(order2, ["kiro-gw:gpt", "kiro-gw:claude", "agy:gemini"])
 
         # After kiro-gw:gpt is used more recently than kiro-gw:claude, kiro-gw:claude rotates back to front
         state["last_used"]["kiro-gw:gpt"] = "2026-12-15T04:59:00+00:00"
-        order3, _ = self.mod.order_candidates(conf, state, now, "investigate", "gemini")
+        order3, _ = oa_state.order_candidates(conf, state, now, "investigate", "gemini")
         self.assertEqual(order3, ["kiro-gw:claude", "kiro-gw:gpt", "agy:gemini"])
 
         # Caller=claude during investigate still puts kiro-gw:claude last even if unused
-        order4, _ = self.mod.order_candidates(conf, {}, now, "investigate", "claude")
+        order4, _ = oa_state.order_candidates(conf, {}, now, "investigate", "claude")
         self.assertEqual(order4[-1], "kiro-gw:claude")
 
         # Malformed last_used (non-dict) must not crash
         for bad in (None, [], "bad"):
-            order5, _ = self.mod.order_candidates(conf, {"last_used": bad}, now, "review", "gemini")
+            order5, _ = oa_state.order_candidates(conf, {"last_used": bad}, now, "review", "gemini")
             self.assertEqual(order5, ["kiro-gw:claude", "kiro-gw:gpt", "agy:gemini"])
 
     def test_acp_agents_build_read_only_argv_and_refuse_edits(self):
-        self.mod.load_models()
-        c_argv = self.mod.build_argv("kiro-acp:claude", "review diff", "review", allow_edits=False)
+        oa_catalog.load_models()
+        c_argv = oa_argv.build_argv("kiro-acp:claude", "review diff", "review", allow_edits=False)
         self.assertEqual(c_argv[0], "claude")
         self.assertIn("plan", c_argv)
 
-        x_argv = self.mod.build_argv("kiro-acp:gpt", "review diff", "review", allow_edits=False)
+        x_argv = oa_argv.build_argv("kiro-acp:gpt", "review diff", "review", allow_edits=False)
         self.assertEqual(x_argv[0], "codex")
         self.assertIn("read-only", x_argv)
         self.assertTrue(any("7789/v1" in a for a in x_argv))
 
         for name in ("kiro-acp:claude", "kiro-acp:gpt", "claude-kiro-acp", "codex-kiro-acp"):
             with self.assertRaises(ValueError):
-                self.mod.build_argv(name, "edit", "delegate", allow_edits=True)
+                oa_argv.build_argv(name, "edit", "delegate", allow_edits=True)
             # precheck skips ACP gracefully on allow_edits instead of crashing run loop
-            why = self.mod.precheck(name, {}, purpose="delegate", allow_edits=True)
+            why = oa_runner.precheck(name, {}, purpose="delegate", allow_edits=True)
             self.assertIsNotNone(why)
             self.assertIn("read-only", why)
 
     def test_native_kiro_cli_agents_argv_and_tier_priority(self):
-        self.mod.load_models()
+        oa_catalog.load_models()
         # review: read-only tools
-        rev = self.mod.build_argv("kiro-cli:claude", "review diff", "review", allow_edits=False)
+        rev = oa_argv.build_argv("kiro-cli:claude", "review diff", "review", allow_edits=False)
         self.assertEqual(rev[:4], ["kiro-cli", "chat", "--no-interactive", "--model"])
         self.assertIn("--trust-tools=fs_read,grep,glob", rev)
 
         # investigate: read + bash (and legacy alias resolution works)
-        inv = self.mod.build_argv("kiro-codex", "check logs", "investigate", allow_edits=False)
+        inv = oa_argv.build_argv("kiro-codex", "check logs", "investigate", allow_edits=False)
         self.assertIn("--trust-tools=fs_read,grep,glob,execute_bash", inv)
 
         # delegate with allow_edits: read + write + bash
-        ed = self.mod.build_argv("kiro-cli:claude", "fix bug", "delegate", allow_edits=True, effort="high")
+        ed = oa_argv.build_argv("kiro-cli:claude", "fix bug", "delegate", allow_edits=True, effort="high")
         self.assertIn("--trust-tools=fs_read,fs_write,grep,glob,execute_bash", ed)
         self.assertIn("--effort", ed)
         self.assertIn("high", ed)
@@ -122,33 +121,33 @@ class TestOutsideAgentTimeout(unittest.TestCase):
                 "kiro-cli:gpt": "2026-12-16T01:55:00+00:00",
             }
         }
-        order, _ = self.mod.order_candidates(conf, state, now, "review", "gemini")
+        order, _ = oa_state.order_candidates(conf, state, now, "review", "gemini")
         self.assertEqual(order, ["kiro-cli:gpt", "kiro-cli:claude", "kiro-gw:claude", "kiro-gw:gpt", "agy:gemini"])
 
     def test_resolve_agent_legacy_aliases(self):
-        self.assertEqual(self.mod.resolve_agent("claude-kiro"), "kiro-gw:claude")
-        self.assertEqual(self.mod.resolve_agent("codex-kiro"), "kiro-gw:gpt")
-        self.assertEqual(self.mod.resolve_agent("claude-kiro-acp"), "kiro-acp:claude")
-        self.assertEqual(self.mod.resolve_agent("codex-kiro-acp"), "kiro-acp:gpt")
-        self.assertEqual(self.mod.resolve_agent("kiro-claude"), "kiro-cli:claude")
-        self.assertEqual(self.mod.resolve_agent("kiro-codex"), "kiro-cli:gpt")
-        self.assertEqual(self.mod.resolve_agent("agy"), "agy:gemini")
-        self.assertEqual(self.mod.resolve_agent("kiro-cli:claude"), "kiro-cli:claude")
+        self.assertEqual(oa_catalog.resolve_agent("claude-kiro"), "kiro-gw:claude")
+        self.assertEqual(oa_catalog.resolve_agent("codex-kiro"), "kiro-gw:gpt")
+        self.assertEqual(oa_catalog.resolve_agent("claude-kiro-acp"), "kiro-acp:claude")
+        self.assertEqual(oa_catalog.resolve_agent("codex-kiro-acp"), "kiro-acp:gpt")
+        self.assertEqual(oa_catalog.resolve_agent("kiro-claude"), "kiro-cli:claude")
+        self.assertEqual(oa_catalog.resolve_agent("kiro-codex"), "kiro-cli:gpt")
+        self.assertEqual(oa_catalog.resolve_agent("agy"), "agy:gemini")
+        self.assertEqual(oa_catalog.resolve_agent("kiro-cli:claude"), "kiro-cli:claude")
 
     def test_tier_override_selects_requested_tier_model(self):
         # delegate defaults to normal, review defaults to better
-        self.assertEqual(self.mod.model_for("kiro-cli:claude", "delegate"), "claude-sonnet-5.5")
-        self.assertEqual(self.mod.model_for("kiro-cli:claude", "delegate", tier="better"), "claude-opus-5.5")
-        self.assertEqual(self.mod.model_for("kiro-cli:claude", "review"), "claude-opus-5.5")
-        self.assertEqual(self.mod.model_for("kiro-cli:claude", "review", tier="normal"), "claude-sonnet-5.5")
+        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "delegate"), "claude-sonnet-5.5")
+        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "delegate", tier="better"), "claude-opus-5.5")
+        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "review"), "claude-opus-5.5")
+        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "review", tier="normal"), "claude-sonnet-5.5")
 
-        up = self.mod.build_argv("kiro-cli:claude", "hard task", "delegate", allow_edits=True, tier="better")
+        up = oa_argv.build_argv("kiro-cli:claude", "hard task", "delegate", allow_edits=True, tier="better")
         self.assertIn("claude-opus-5.5", up)
-        down = self.mod.build_argv("kiro-cli:gpt", "quick check", "review", allow_edits=False, tier="normal")
+        down = oa_argv.build_argv("kiro-cli:gpt", "quick check", "review", allow_edits=False, tier="normal")
         self.assertIn("gpt-6-luna", down)
 
     def test_tier_and_model_together_exit_2(self):
-        rc = self.mod.main([
+        rc = oa_commands.main([
             "run", "--purpose", "delegate", "--from", "gemini",
             "--tier", "better", "--model", "gemini-4-neon-medium", "hi",
         ])
@@ -169,20 +168,20 @@ class TestOutsideAgentTimeout(unittest.TestCase):
             logged.update(kw)
 
         with (
-            unittest.mock.patch.object(self.mod, "read_conf", return_value=["kiro-cli:claude"]),
-            unittest.mock.patch.object(self.mod, "precheck", return_value=None),
-            unittest.mock.patch.object(self.mod, "run_one", side_effect=fake_run_one),
-            unittest.mock.patch.object(self.mod, "load_state", return_value={"auth": {}, "last_used": {}, "rate_limit": {}}),
-            unittest.mock.patch.object(self.mod, "save_state"),
-            unittest.mock.patch.object(self.mod, "_log_attempt"),
-            unittest.mock.patch.object(self.mod, "_log_outside_run", side_effect=fake_log_run),
-            unittest.mock.patch.object(self.mod, "_spawn_kiro_langfuse_sync") as mock_sync,
+            unittest.mock.patch.object(oa_state, "read_conf", return_value=["kiro-cli:claude"]),
+            unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+            unittest.mock.patch.object(oa_runner, "run_one", side_effect=fake_run_one),
+            unittest.mock.patch.object(oa_state, "load_state", return_value={"auth": {}, "last_used": {}, "rate_limit": {}}),
+            unittest.mock.patch.object(oa_state, "save_state"),
+            unittest.mock.patch.object(oa_telemetry, "_log_attempt"),
+            unittest.mock.patch.object(oa_telemetry, "_log_outside_run", side_effect=fake_log_run),
+            unittest.mock.patch.object(oa_telemetry, "_spawn_kiro_langfuse_sync") as mock_sync,
         ):
             import contextlib
             import io
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
-                rc = self.mod.main([
+                rc = oa_commands.main([
                     "run", "--purpose", "delegate", "--from", "gemini",
                     "--agent", "kiro-cli:claude", "--tier", "better", "hard task",
                 ])
@@ -197,23 +196,21 @@ class TestOutsideAgentTimeout(unittest.TestCase):
             unittest.mock.patch.dict("os.environ", {"LANGFUSE_DISABLE": "1"}),
             unittest.mock.patch("subprocess.Popen") as mock_popen,
         ):
-            self.mod._spawn_kiro_langfuse_sync()
+            oa_telemetry._spawn_kiro_langfuse_sync()
         mock_popen.assert_not_called()
 
 
 class TestStatusKiroModels(unittest.TestCase):
-    def setUp(self):
-        self.mod = load_module()
 
     def _status(self, conf):
         import contextlib
         import io
         buf = io.StringIO()
-        with unittest.mock.patch.object(self.mod, "read_conf", return_value=conf), \
-             unittest.mock.patch.object(self.mod, "load_state", return_value={"groups": {}, "auth": {}, "last_used": {}}), \
-             unittest.mock.patch.object(self.mod, "_kiro_models_status", return_value=["models: ok"]) as kiro, \
+        with unittest.mock.patch.object(oa_state, "read_conf", return_value=conf), \
+             unittest.mock.patch.object(oa_state, "load_state", return_value={"groups": {}, "auth": {}, "last_used": {}}), \
+             unittest.mock.patch.object(oa_commands, "_kiro_models_status", return_value=["models: ok"]) as kiro, \
              contextlib.redirect_stdout(buf):
-            self.mod.cmd_status(None)
+            oa_commands.cmd_status(None)
         return buf.getvalue(), kiro
 
     def test_hosts_without_kiro_agents_do_not_probe_or_report_kiro_models(self):
@@ -259,7 +256,6 @@ class TestSharedLimits(unittest.TestCase):
     def setUp(self):
         import os
         import tempfile
-        self.mod = load_module()
         self.td = tempfile.TemporaryDirectory()
         self.limits_file = pathlib.Path(self.td.name) / "limits.json"
         self.env = unittest.mock.patch.dict(os.environ, {"H2_LIMITS_FILE": str(self.limits_file), "OUTSIDE_AGENT_DIR": self.td.name})
@@ -274,19 +270,19 @@ class TestSharedLimits(unittest.TestCase):
         return json.loads(self.limits_file.read_text())["limits"] if self.limits_file.exists() else {}
 
     def test_bare_429_and_resource_exhausted_are_rate_limits(self):
-        self.assertEqual(self.mod.classify(1, '429 {"type":"error","error":{"type":"rate_limit_error"}}'), "rate_limit")
-        self.assertEqual(self.mod.classify(1, "transport error (ResourceExhausted, HTTP 429): quota will reset after 4m12s"), "rate_limit")
-        self.assertEqual(self.mod.classify(1, "boom"), "error")
+        self.assertEqual(oa_classify.classify(1, '429 {"type":"error","error":{"type":"rate_limit_error"}}'), "rate_limit")
+        self.assertEqual(oa_classify.classify(1, "transport error (ResourceExhausted, HTTP 429): quota will reset after 4m12s"), "rate_limit")
+        self.assertEqual(oa_classify.classify(1, "boom"), "error")
 
     def test_exit_zero_with_a_limit_only_on_stderr_is_a_rate_limit(self):
-        self.assertEqual(self.mod.classify_result(0, "", "Individual quota reached. Resets in 3h."), "rate_limit")
-        self.assertEqual(self.mod.classify_result(0, "", "tool required permission"), "error")
-        self.assertEqual(self.mod.classify_result(0, "answer", ""), "ok")
+        self.assertEqual(oa_classify.classify_result(0, "", "Individual quota reached. Resets in 3h."), "rate_limit")
+        self.assertEqual(oa_classify.classify_result(0, "", "tool required permission"), "error")
+        self.assertEqual(oa_classify.classify_result(0, "answer", ""), "ok")
 
     def test_order_skips_agents_whose_quota_is_limited(self):
         conf = ["direct:gpt", "agy:gemini", "direct:claude"]
         now = datetime(2026, 12, 16, 2, 0, 0, tzinfo=timezone.utc)
-        order, skipped = self.mod.order_candidates(conf, {}, now, "review", "gemini", blocked={"direct:gpt": "2026-12-16T05:00:00+00:00"})
+        order, skipped = oa_state.order_candidates(conf, {}, now, "review", "gemini", blocked={"direct:gpt": "2026-12-16T05:00:00+00:00"})
         self.assertNotIn("direct:gpt", order)
         self.assertEqual(skipped[0][0], "direct:gpt")
         self.assertIn("2026-12-16", skipped[0][1])
@@ -299,14 +295,14 @@ class TestSharedLimits(unittest.TestCase):
             return results[name]
 
         with (
-            unittest.mock.patch.object(self.mod, "read_conf", return_value=list(results)),
-            unittest.mock.patch.object(self.mod, "precheck", return_value=None),
-            unittest.mock.patch.object(self.mod, "run_one", side_effect=fake_run_one),
-            unittest.mock.patch.object(self.mod, "_log_attempt"),
-            unittest.mock.patch.object(self.mod, "_log_outside_run"),
-            unittest.mock.patch.object(self.mod, "_spawn_kiro_langfuse_sync"),
+            unittest.mock.patch.object(oa_state, "read_conf", return_value=list(results)),
+            unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+            unittest.mock.patch.object(oa_runner, "run_one", side_effect=fake_run_one),
+            unittest.mock.patch.object(oa_telemetry, "_log_attempt"),
+            unittest.mock.patch.object(oa_telemetry, "_log_outside_run"),
+            unittest.mock.patch.object(oa_telemetry, "_spawn_kiro_langfuse_sync"),
         ):
-            rc = self.mod.main(["run", "--purpose", "review", "--from", caller, "x"])
+            rc = oa_commands.main(["run", "--purpose", "review", "--from", caller, "x"])
         return rc, calls
 
     def test_an_exhausted_plan_is_recorded_for_its_quota_group_and_the_next_agent_runs(self):
@@ -330,11 +326,11 @@ class TestSharedLimits(unittest.TestCase):
     def test_old_transport_groups_migrate_to_the_shared_file(self):
         import json
         future = "2099-01-01T00:00:00+00:00"
-        self.mod.state_path().parent.mkdir(parents=True, exist_ok=True)
-        self.mod.state_path().write_text(json.dumps({"groups": {"kiro-cli": {"until": future, "by": "kiro-cli:claude"}}, "auth": {}, "last_used": {}}))
-        self.mod.load_state()
+        oa_state.state_path().parent.mkdir(parents=True, exist_ok=True)
+        oa_state.state_path().write_text(json.dumps({"groups": {"kiro-cli": {"until": future, "by": "kiro-cli:claude"}}, "auth": {}, "last_used": {}}))
+        oa_state.load_state()
         self.assertIn("group:kiro", self.limits())
-        self.assertNotIn("groups", json.loads(self.mod.state_path().read_text()))
+        self.assertNotIn("groups", json.loads(oa_state.state_path().read_text()))
 
     def test_an_unparseable_limit_blocks_only_that_agent_briefly(self):
         rc, calls = self.run_with({"kiro-gw:claude": ("rate_limit", "Request limit reached"), "agy:gemini": ("ok", "fine")}, caller="gemini")
@@ -346,9 +342,9 @@ class TestSharedLimits(unittest.TestCase):
         self.assertLess(wait, 20 * 60)
 
     def test_earliest_reset_compares_instants(self):
-        with unittest.mock.patch.object(self.mod, "_blocked", return_value={
+        with unittest.mock.patch.object(oa_state, "_blocked", return_value={
             "a": "2026-12-19T07:05:53-08:00", "b": "2026-12-19T22:05:53+08:00"}):
-            self.assertEqual(self.mod._earliest_reset(["a", "b"]), "2026-12-19T22:05:53+08:00")
+            self.assertEqual(oa_state._earliest_reset(["a", "b"]), "2026-12-19T22:05:53+08:00")
 
     def test_bare_reset_keeps_pi_only_limits(self):
         now = datetime.now(timezone.utc)
@@ -357,21 +353,21 @@ class TestSharedLimits(unittest.TestCase):
         q.record(self.limits_file, "model:anthropic/x", now + timedelta(hours=1), "burst", "r", "s", "b", now=now)
         q.record(self.limits_file, "group:kiro", now + timedelta(hours=1), "exhausted", "r", "s", "b", now=now)
         q.record(self.limits_file, "agent:agy:gemini", now + timedelta(hours=1), "burst", "r", "s", "b", now=now)
-        self.assertEqual(self.mod.main(["reset"]), 0)
+        self.assertEqual(oa_commands.main(["reset"]), 0)
         self.assertEqual(sorted(self.limits()), ["group:anthropic-api", "model:anthropic/x"])
 
     def test_reset_clears_an_agents_limits(self):
         self.run_with({"direct:gpt": ("rate_limit", "You've hit your usage limit."), "agy:gemini": ("ok", "fine")})
         self.assertIn("group:chatgpt-sub", self.limits())
-        self.assertEqual(self.mod.main(["reset", "direct:gpt"]), 0)
+        self.assertEqual(oa_commands.main(["reset", "direct:gpt"]), 0)
         self.assertNotIn("group:chatgpt-sub", self.limits())
 
     def test_status_json_lists_limited_agents(self):
         import contextlib, io, json
         self.run_with({"direct:gpt": ("rate_limit", "You've hit your usage limit."), "agy:gemini": ("ok", "fine")})
         buf = io.StringIO()
-        with unittest.mock.patch.object(self.mod, "read_conf", return_value=["direct:gpt", "agy:gemini"]), contextlib.redirect_stdout(buf):
-            self.mod.main(["status", "--json"])
+        with unittest.mock.patch.object(oa_state, "read_conf", return_value=["direct:gpt", "agy:gemini"]), contextlib.redirect_stdout(buf):
+            oa_commands.main(["status", "--json"])
         out = json.loads(buf.getvalue())
         self.assertIn("direct:gpt", out["limited"])
         self.assertNotIn("agy:gemini", out["limited"])
