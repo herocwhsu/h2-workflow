@@ -317,7 +317,7 @@ export default function (pi: ExtensionAPI) {
 		pinnedModel: process.env.POLISH_MODEL?.trim() || null,
 	};
 
-	pi.registerEntryRenderer<PolishEntryData>("polish-input", (entry, { expanded, outputPad }, theme) => {
+	pi.registerEntryRenderer<PolishEntryData>("polish-input", (entry, { expanded }, theme) => {
 		const data = entry.data;
 		if (!data) return undefined;
 
@@ -327,7 +327,8 @@ export default function (pi: ExtensionAPI) {
 				? formatWordDiff(data.original, data.polished, (c, t) => theme.fg(c, t))
 				: theme.fg("text", data.polished);
 
-		const box = new Box(outputPad, 0, (t) => theme.bg("customMessageBg", t));
+		// Entry renderers are not given the outputPad setting; 1 is its default.
+		const box = new Box(1, 0, (t) => theme.bg("customMessageBg", t));
 		box.addChild(new Text(`${badge} ${body}`, 0, 0));
 
 		if (expanded) {
