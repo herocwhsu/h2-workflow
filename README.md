@@ -114,6 +114,8 @@ Put it at the repo root. Every field is optional:
 - `stack` — file types in Semgrep scope: `python`, `ts`, `go`, `rust`, `shell`, `yaml`.
 - `semgrep` — when present, `hooks/semgrep-runner.sh` scans the files changed since the merge-base with upstream (plus untracked files), with `--baseline-commit` at that merge-base so only new findings block. `extends` names `templates/semgrep/*.yml` (default: the stacks that have one); `rulesets` adds registry packs (`p/<name>`, `r/<id>`). It runs in the Pi gate and in the global Stop hook (`hooks/global-hook.sh`) for Claude, Codex, and agy, unless the repo wires its own `semgrep-guard.sh` or `semgrep-runner.sh`.
 
+`python3 scripts/check-repo-harness.py [repo ...]` (default: the git repos beside this checkout) fails on legacy agent-skills-setup keys, unknown `skills`, a `semgrep` block the runner rejects, and retired `.agent-skills-setup` / `pi-workflow` paths outside history files (`PROGRESS.md`, `CHANGELOG*`, `docs/archive|specs|superpowers/`).
+
 ## Outside agents
 
 Canonical IDs are `<runner>:<family>`. Legacy names still work everywhere (`--agent`, `outside-agents.conf`).
