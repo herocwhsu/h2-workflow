@@ -53,6 +53,46 @@
           "subpath": "skills"
         }
       ]
+    },
+    "infra": {
+      "externalSkills": [
+        {
+          "name": "kubernetes-skill",
+          "repo": "LukasNiessen/kubernetes-skill",
+          "ref": "34f93c1e409156958cc7c410ab1aa88ab512f10f",
+          "subpath": "."
+        },
+        {
+          "name": "promql",
+          "repo": "grafana/skills",
+          "ref": "8fb72a527961f05e708f53d2a0500709e12d7970",
+          "subpath": "skills/grafana-core/promql"
+        },
+        {
+          "name": "prometheus",
+          "repo": "grafana/skills",
+          "ref": "8fb72a527961f05e708f53d2a0500709e12d7970",
+          "subpath": "skills/grafana-lgtm/prometheus"
+        },
+        {
+          "name": "loki",
+          "repo": "grafana/skills",
+          "ref": "8fb72a527961f05e708f53d2a0500709e12d7970",
+          "subpath": "skills/grafana-lgtm/loki"
+        },
+        {
+          "name": "alerting-irm",
+          "repo": "grafana/skills",
+          "ref": "8fb72a527961f05e708f53d2a0500709e12d7970",
+          "subpath": "skills/grafana-core/alerting-irm"
+        },
+        {
+          "name": "cloudflare-one",
+          "repo": "cloudflare/skills",
+          "ref": "632f781b4a1f889050af7dbf70e83375135ba1ad",
+          "subpath": "skills/cloudflare-one"
+        }
+      ]
     }
   },
   "cliHooks": {

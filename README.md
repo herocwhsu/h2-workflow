@@ -27,6 +27,7 @@ A portable **Pi package** (no Pi fork required) that brings a lean, model-agnost
   - `common` (always loaded): `agent-native`, `polish-input`, `tmux-yank`
   - `work` (opt-in via `/workflow-sync profile work` or `--profile work`): `jira`, `apidog`, `confluence-tree`, `cve-audit`, `sre-migration`
   - `private` (opt-in via `/workflow-sync profile private` or `--profile private`): `ups`, plus pinned external `obsidianmd/obsidian-skills` and `obra/superpowers`
+  - `infra` (opt-in via `/workflow-sync profile infra` or `--profile infra`): pinned external `kubernetes-skill` (LukasNiessen/kubernetes-skill), `promql`, `prometheus`, `loki`, `alerting-irm` (grafana/skills) and `cloudflare-one` (cloudflare/skills); for Kubernetes/observability repos such as hangar
   - Combine profiles (`--profile work,private`) or turn off extras (`/workflow-sync profile off`); Pi loads active profile skill directories dynamically via `resources_discover`.
 
 ## Quick Start on Any Host (macOS / Linux)

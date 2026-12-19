@@ -5,3 +5,4 @@ node_modules/
 docker/langfuse/.env
 __pycache__/
 *.pyc
+package-lock.json
