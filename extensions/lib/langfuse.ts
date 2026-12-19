@@ -30,19 +30,58 @@ export interface IngestionEvent {
 export const MAX_CHARS = 8000;
 const MAX_SPOOL_LINES = 500;
 
-const SECRET_PATTERNS: readonly RegExp[] = [
-	/\b(?:sk|pk)-lf-[A-Za-z0-9_-]{8,}\b/g,
-	/\bsk-(?:ant|proj|live|test)?-[A-Za-z0-9_-]{16,}\b/g,
-	/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
-	/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
-	/(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"']+/gi,
-	/\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PASSWORD|SECRET)\s*=\s*)[^\s"'`]+/gi,
+// Redaction runs on raw text: formatPayload redacts string leaves before JSON.stringify, so escapes never hide a match.
+// "sanitized" capture prefers over-redacting (e.g. `token = next()` in code) to leaking; "full" keeps everything.
+// Name-based patterns start only where an identifier starts ((?<![\w.-])), which keeps them linear on long runs.
+const SECRET_WORD = String.raw`(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|passphrase|credentials?|authorization|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|cookie|session[_-]?id)(?-i:(?![a-z]))`;
+const SECRET_NAME_BODY = String.raw`(?:[\w.-]*${SECRET_WORD}[\w.-]*|(?:[\w.-]*[_.-])?_?(?:pass|pwd|auths?))`;
+const SECRET_NAME = String.raw`(?<![\w.-])${SECRET_NAME_BODY}(?![\w.-])`;
+const SECRET_FIELD = new RegExp(`^${SECRET_NAME_BODY}$`, "i");
+const NOT_REDACTED = String.raw`(?!(?:\w+\s+)?<REDACTED>)`;
+
+interface SecretPattern {
+	re: RegExp;
+	/** Extra check on the match, for patterns a regex alone cannot keep linear. */
+	keep?: (match: string) => boolean;
+}
+
+const SECRET_PATTERNS: readonly SecretPattern[] = [
+	{ re: /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)/g },
+	{ re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g },
+	{ re: /\b(?:sk|pk)-lf-[A-Za-z0-9_-]{8,}/g },
+	{ re: /\bsk-[A-Za-z0-9_-]{16,}/g, keep: (m) => !/[A-Za-z0-9_]{16}/.test(m.slice(3)) },
+	{ re: /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}/g },
+	{ re: /\bgithub_pat_[A-Za-z0-9_]{20,}/g },
+	{ re: /\bgh[pousr]_[A-Za-z0-9]{20,}/g },
+	{ re: /\bglpat-[A-Za-z0-9_-]{20,}/g },
+	{ re: /\bnpm_[A-Za-z0-9]{30,}/g },
+	{ re: /\bxox[abeprs]-[A-Za-z0-9-]{10,}/g },
+	{ re: /\bxapp-[A-Za-z0-9-]{10,}/g },
+	{ re: /\bAIza[0-9A-Za-z_-]{30,}/g },
+	{ re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
+	{ re: /((?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s:/@]*:)[^\s@/]+(?=@)/gi },
+	{ re: /([?&](?:key|api[_-]?key|token|access[_-]?token|auth|sig|signature|secret|client[_-]?secret|password)=)[^&\s#"']+/gi },
+	{ re: /((?:Proxy-)?Authorization["']?\s*:\s*["']?(?:(?:Bearer|Basic|Token|Digest)\s+)?)[^\s"']+/gi },
+	{ re: /((?:Set-)?Cookie["']?\s*:\s*["']?)[^\r\n"']+/gi },
+	{ re: /(\bBearer\s+)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{12,}/gi },
+	{ re: /(\bmachine\s+\S+[^\n]*?\bpassword\s+)\S+/gi },
+	{ re: /(\s(?:-u|--user)\s+["']?[^\s:"']+:)[^\s"']+/g },
+	{ re: new RegExp(String.raw`(<(${SECRET_NAME_BODY})>)[^<]+(?=</\2>)`, "gi") },
+	{ re: new RegExp(String.raw`(name:[ \t]*["']?${SECRET_NAME}["']?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?value:[ \t]*)${NOT_REDACTED}\S[^\n]*`, "gi") },
+	{ re: new RegExp(String.raw`^([ \t]*(?:-[ \t]+)?["']?${SECRET_NAME}["']?[ \t]*:[ \t]*)(?![|>{\[])${NOT_REDACTED}\S[^\n]*`, "gim") },
+	{ re: new RegExp(String.raw`(${SECRET_NAME}["']?\s*[:=](?!=)\s*")${NOT_REDACTED}[^"\n]+(?=")`, "gi") },
+	{ re: new RegExp(String.raw`(${SECRET_NAME}["']?\s*[:=](?!=)\s*')${NOT_REDACTED}[^'\n]+(?=')`, "gi") },
+	{ re: new RegExp(String.raw`(${SECRET_NAME}["']?\s*[:=](?!=)\s*)${NOT_REDACTED}[^\s"'\`;&,)}]+`, "gi") },
 ];
+/** Enough slack past a clip limit that a secret starting before the limit is redacted whole. */
+const REDACT_MARGIN = 4096;
+const MAX_DEPTH = 64;
 
 export function redactText(text: string): string {
 	let out = text;
-	for (const re of SECRET_PATTERNS) {
-		out = out.replace(re, (_match, ...args) => {
+	for (const { re, keep } of SECRET_PATTERNS) {
+		out = out.replace(re, (match, ...args) => {
+			if (keep?.(match)) return match;
 			// When a regex has a capture group, args[0] is the captured prefix string;
 			// otherwise args[0] is the numeric match offset.
 			const prefix = typeof args[0] === "string" ? args[0] : "";
@@ -52,9 +91,92 @@ export function redactText(text: string): string {
 	return out;
 }
 
+/** A cut through the text can split a secret so no pattern matches it; this much is dropped before the cut. */
+const UNSAFE_TAIL = 1024;
+
+/**
+ * Redact at most `limit` chars. When the text is cut, the last UNSAFE_TAIL chars of the redacted result go too,
+ * since they may hold half a secret; earlier redactions can shrink the text, so this is measured after redacting.
+ */
+function redactWindow(text: string, limit: number): string {
+	if (text.length <= limit) return redactText(text);
+	const redacted = redactText(text.slice(0, limit));
+	return redacted.slice(0, Math.max(0, redacted.length - UNSAFE_TAIL));
+}
+
 export function clipText(text: string, maxChars = MAX_CHARS): string {
 	if (text.length <= maxChars) return text;
 	return `${text.slice(0, maxChars)}\n...[truncated ${text.length - maxChars} chars]`;
+}
+
+/** Redact, then clip; text far past the limit is dropped first so huge outputs stay cheap. */
+export function redactClip(text: string, maxChars = MAX_CHARS): string {
+	const redacted = redactWindow(text, maxChars + REDACT_MARGIN);
+	if (text.length <= maxChars && redacted.length <= maxChars) return redacted;
+	return `${redacted.slice(0, maxChars)}\n...[truncated ${Math.max(0, text.length - maxChars)} chars]`;
+}
+
+/**
+ * Redact every string in a JSON-like value; anything under a secret-named key is dropped whole.
+ * Stops walking once about `maxChars + REDACT_MARGIN` chars are covered, since the caller clips there.
+ */
+export function redactValue(value: unknown, maxChars = MAX_CHARS): unknown {
+	let budget = maxChars + REDACT_MARGIN;
+	const stack = new Set<object>();
+	const walk = (v: unknown, depth: number, secret: boolean): unknown => {
+		if (typeof v === "string") {
+			const limit = Math.max(0, budget);
+			budget -= v.length + 2;
+			if (secret) return "<REDACTED>";
+			const out = redactWindow(v, limit);
+			return v.length > limit ? `${out}\n...[truncated ${v.length - out.length} chars]` : out;
+		}
+		if (typeof v === "bigint") return walk(v.toString(), depth, secret);
+		if (v === null || typeof v !== "object") {
+			budget -= 6;
+			return secret && v !== undefined && typeof v !== "function" && typeof v !== "symbol" ? "<REDACTED>" : v;
+		}
+		if (stack.has(v)) return "[circular]";
+		if (depth >= MAX_DEPTH) return "[too deep]";
+		const json = (v as { toJSON?: () => unknown }).toJSON;
+		if (typeof json === "function") return walk(json.call(v), depth + 1, secret);
+		stack.add(v);
+		try {
+			if (Array.isArray(v)) {
+				const out: unknown[] = [];
+				for (const item of v) {
+					if (budget <= 0) {
+						out.push("[clipped]");
+						break;
+					}
+					out.push(walk(item, depth + 1, secret));
+				}
+				return out;
+			}
+			const out: Record<string, unknown> = {};
+			for (const [k, item] of Object.entries(v)) {
+				if (budget <= 0) {
+					out["[clipped]"] = true;
+					break;
+				}
+				budget -= k.length + 4;
+				out[redactText(k)] = walk(item, depth + 1, secret || SECRET_FIELD.test(k));
+			}
+			return out;
+		} finally {
+			stack.delete(v);
+		}
+	};
+	return walk(value, 0, false);
+}
+
+function stringify(value: unknown): string {
+	if (typeof value === "string") return value;
+	try {
+		return JSON.stringify(value) ?? String(value);
+	} catch {
+		return String(value);
+	}
 }
 
 export function formatPayload(value: unknown, capture: CaptureMode): unknown {
@@ -63,24 +185,19 @@ export function formatPayload(value: unknown, capture: CaptureMode): unknown {
 		if (typeof value === "string") return { length: value.length };
 		try {
 			const serialized = JSON.stringify(value);
-			return { bytes: serialized.length };
+			return serialized === undefined ? { type: typeof value } : { bytes: serialized.length };
 		} catch {
 			return { type: typeof value };
 		}
 	}
-
-	let text: string;
-	if (typeof value === "string") {
-		text = value;
-	} else {
-		try {
-			text = JSON.stringify(value);
-		} catch {
-			text = String(value);
-		}
+	if (capture === "full") return clipText(stringify(value));
+	if (typeof value === "string") return redactClip(value);
+	try {
+		return clipText(stringify(redactValue(value)));
+	} catch {
+		// Fail closed: a value that cannot be walked (throwing getter, revoked proxy) is not sent.
+		return "[unserializable]";
 	}
-	const clipped = clipText(text);
-	return capture === "sanitized" ? redactText(clipped) : clipped;
 }
 
 export function parseEnvFile(filePath: string): Record<string, string> {

@@ -32,13 +32,13 @@ import {
 	appendSpool,
 	buildOtlpPayload,
 	type CaptureMode,
-	clipText,
 	extractAssistantText,
 	formatPayload,
 	type IngestionEvent,
 	inferSkillAndTask,
 	loadConfig,
 	pruneStaleSpools,
+	redactClip,
 	redactText,
 	spoolDirForHost,
 	subagentModelMeta,
@@ -286,9 +286,9 @@ export default function (pi: ExtensionAPI) {
 		if (!traceId || !isReady()) return;
 
 		const commentParts: string[] = [];
-		if (ev.command) commentParts.push(`cmd=${ev.command}`);
+		if (ev.command) commentParts.push(`cmd=${redactClip(ev.command, 400)}`);
 		if (ev.exitCode !== undefined) commentParts.push(`exit=${ev.exitCode}`);
-		if (ev.detail) commentParts.push(redactText(clipText(ev.detail, 400)));
+		if (ev.detail) commentParts.push(redactClip(ev.detail, 400));
 
 		enqueue("score-create", {
 			id: randomUUID(),
@@ -456,7 +456,7 @@ export default function (pi: ExtensionAPI) {
 				endTime: now,
 				output: formatPayload(assistantText, currentCapture()),
 				level: msg.stopReason === "error" ? "ERROR" : "DEFAULT",
-				...(msg.errorMessage ? { statusMessage: clipText(msg.errorMessage, 500) } : {}),
+				...(msg.errorMessage ? { statusMessage: redactClip(msg.errorMessage, 500) } : {}),
 				usage: {
 					input: inputTok,
 					output: outputTok,
@@ -752,7 +752,7 @@ export default function (pi: ExtensionAPI) {
 						traceId: lastTraceId,
 						name,
 						value,
-						...(commentParts.length > 0 ? { comment: commentParts.join(" ") } : {}),
+						...(commentParts.length > 0 ? { comment: redactText(commentParts.join(" ")) } : {}),
 					});
 					const ok = await flush();
 					ctx.ui.notify(

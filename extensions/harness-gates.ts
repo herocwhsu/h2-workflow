@@ -214,7 +214,7 @@ export default function (pi: ExtensionAPI) {
 					passed: false,
 					exitCode: syntax.exitCode,
 					command: `bash -n ${path.basename(shFile)}`,
-					detail: syntax.output.slice(0, 300),
+					detail: syntax.output,
 				} satisfies GateResultEvent);
 			}
 			if (!syntax.ok && retriesThisRun < MAX_GATE_RETRIES) {
@@ -257,7 +257,7 @@ export default function (pi: ExtensionAPI) {
 			passed: result.ok,
 			exitCode: result.ok ? 0 : result.exitCode,
 			command: result.ok ? harness.config.verify?.join(" && ") : result.failedCmd,
-			detail: result.ok ? undefined : (result.output ?? "").slice(0, 300),
+			detail: result.ok ? undefined : result.output,
 		} satisfies GateResultEvent);
 		if (result.ok) {
 			editedThisRun = false;
@@ -318,7 +318,7 @@ export default function (pi: ExtensionAPI) {
 					passed: res.ok,
 					exitCode: res.ok ? 0 : res.exitCode,
 					command: res.ok ? harness.config.verify?.join(" && ") : res.failedCmd,
-					detail: res.ok ? undefined : (res.output ?? "").slice(0, 300),
+					detail: res.ok ? undefined : res.output,
 				} satisfies GateResultEvent);
 				if (res.ok) {
 					ctx.ui.notify("All harness gates passed.", "info");

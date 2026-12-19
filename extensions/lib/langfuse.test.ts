@@ -13,6 +13,7 @@ import {
 	loadConfig,
 	parseEnvFile,
 	pruneStaleSpools,
+	redactClip,
 	redactText,
 	spoolDirForHost,
 	toHexId,
@@ -172,4 +173,197 @@ test("pruneStaleSpools removes batches older than 14 days on every host", () => 
 	assert.deepEqual(fs.readdirSync(a), []);
 	assert.deepEqual(fs.readdirSync(b), ["new.json"]);
 	pruneStaleSpools(tmpDir());
+});
+
+test("redactText hides plain sk- keys, Google and AWS keys, and private key blocks", () => {
+	const out = redactText(
+		[
+			"sk-abcdefghijklmnopqrstuvwx123",
+			"AIzaSyA1234567890abcdefghijklmnopqrstu",
+			"AKIAIOSFODNN7EXAMPLE",
+			"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----",
+		].join(" "),
+	);
+	assert.doesNotMatch(out, /abcdefghijkl|AIzaSyA123|IOSFODNN7|b3BlbnNzaC1r/);
+});
+
+test("redactText hides secrets in JSON fields and bare tokens in env assignments", () => {
+	const json = JSON.stringify({ OPENAI_API_KEY: "plainvalue1", password: "hunter2", headers: { Authorization: "Bearer tok.en.value" }, max_tokens: 5 });
+	const out = redactText(json);
+	assert.doesNotMatch(out, /plainvalue1|hunter2|tok\.en\.value/);
+	assert.match(out, /"max_tokens":5/);
+	assert.doesNotThrow(() => JSON.parse(out));
+	assert.equal(redactText("NPM_TOKEN=npmvalue123 next"), "NPM_TOKEN=<REDACTED> next");
+});
+
+test("formatPayload redacts before clipping, so a secret cut at the limit leaves no fragment", () => {
+	const secret = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4";
+	const text = `${"x".repeat(7989)} ${secret}`;
+	assert.doesNotMatch(String(formatPayload(text, "sanitized")), /ghp_A1b2/);
+});
+
+const sanitized = (v: unknown) => String(formatPayload(v, "sanitized"));
+const toolResult = (text: string) => ({ content: [{ type: "text", text }] });
+
+test("sanitized tool payloads stay valid JSON and hide secrets after newlines, in quotes and in nested JSON", () => {
+	const cases: [unknown, RegExp][] = [
+		[toolResult("line1\nsk-abcdefghijklmnopqrstuvwx123\nend"), /abcdefghijkl/],
+		[toolResult("token:\nghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4"), /A1b2C3d4/],
+		[toolResult("\tAKIAIOSFODNN7EXAMPLE"), /IOSFODNN7/],
+		[toolResult(JSON.stringify({ api_key: "supersecret999", password: "MyPassword123", authorization: "Basic dXNlcjpwYXNz" }, null, 2)), /supersecret999|MyPassword123|dXNlcjpwYXNz/],
+		[{ path: "config.json", content: '{"client_secret":"s3cr3tVal","passwd":"hunter2"}' }, /s3cr3tVal|hunter2/],
+		[{ command: 'curl -H "Authorization: Bearer abc123secret" https://x' }, /abc123secret/],
+		[{ command: 'export NPM_TOKEN="npm_AbC123secretvalue" API_KEY=\'quoted123\'' }, /AbC123secret|quoted123/],
+		[toolResult("DB_PASSWORD=mysecret\nAPP_NAME=\"demo\""), /mysecret/],
+		[toolResult("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA"), /MIIEpAIBAA/],
+		[toolResult("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n[default]\naws_secret_access_key = wJalrXUtnFEMI2"), /wJalrXUtnFEMI/],
+		[{ apiKey: "plainvalue1", headers: { Authorization: "Token 9944b0919" } }, /plainvalue1|9944b0919/],
+	];
+	for (const [input, leak] of cases) {
+		const out = sanitized(input);
+		assert.doesNotMatch(out, leak, out);
+		if (typeof input !== "string") assert.doesNotThrow(() => JSON.parse(out), out);
+	}
+	assert.match(sanitized(toolResult("APP_NAME=demo")), /APP_NAME=demo/);
+});
+
+test("redactText covers URL credentials, cookies, secret headers, query tokens and more token formats", () => {
+	const inputs = [
+		"git clone https://alice:s3cr3tPass@github.com/org/repo.git",
+		"DATABASE_URL=postgres://admin:SuperSecret99@db:5432/app",
+		"Cookie: session_id=abcSESSION; CF_Authorization=jwtvalue",
+		'curl -H "X-API-Key: super-secret-api-key" -H "CF-Access-Client-Secret: cf-secret-999"',
+		"https://api.example.com/v1/items?key=my-secret-key&page=2",
+		"github_pat_11AAAAAA0123456789abcd_ABCDEFGHIJKLMNOPQRSTUV",
+		"sk_live_51H1234567890abcdefGHIJ npm_1234567890abcdefGHIJKLMNOPQRSTUV1234",
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+		"-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n-----END PGP PRIVATE KEY BLOCK-----",
+		"header: bearer eyJhbGc1OiJIUzI1NiJ9abc",
+	];
+	const leaks = /s3cr3tPass|SuperSecret99|abcSESSION|super-secret-api-key|cf-secret-999|my-secret-key|0123456789abcd_ABC|51H1234567890|1234567890abcdefGHIJKLMNOP|dozjgNryP4J3|lQOYBF|eyJhbGc1/;
+	for (const input of inputs) assert.doesNotMatch(redactText(input), leaks, input);
+	assert.match(redactText("https://api.example.com/v1/items?key=my-secret-key&page=2"), /&page=2$/);
+});
+
+test("redactText leaves ordinary code, prose and kebab-case names alone", () => {
+	for (const text of [
+		'if (token == "x") { return next(); }',
+		"kubectl get pod sk-production-worker-01 --namespace sk-default-workspace",
+		"Use Bearer token-based auth",
+		"max_tokens: 100",
+	]) {
+		assert.equal(redactText(text), text);
+	}
+});
+
+test("formatPayload copes with values JSON cannot encode and with circular objects", () => {
+	assert.equal(typeof formatPayload(Symbol("s"), "sanitized"), "string");
+	const loop: Record<string, unknown> = { a: 1 };
+	loop.self = loop;
+	assert.match(sanitized(loop), /circular/);
+});
+
+test("redactClip redacts the whole secret at the clip limit and reports the cut", () => {
+	const out = redactClip(`${"x ".repeat(198)}ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4 tail`, 400);
+	assert.doesNotMatch(out, /ghp_A1b2/);
+	assert.match(redactClip("y".repeat(20_000), 10), /^y{10}\n\.\.\.\[truncated 19990 chars\]$/);
+});
+
+test("sanitized payloads hide secrets in common config and CLI formats", () => {
+	const leaks: [unknown, RegExp][] = [
+		[toolResult('{\n  "Credentials": {\n    "AccessKeyId": "ASIAEXAMPLE",\n    "SecretAccessKey": "wJalrXUtnFEMIK7MDENG",\n    "SessionToken": "FwoGZXIvYXdz"\n  }\n}'), /wJalrXUtnFEMI|FwoGZXIvYXdz/],
+		[{ details: { secretAccessKey: "wJalrXUtnFEMIK7MDENG" } }, /wJalrXUtnFEMI/],
+		[toolResult("PRIVATE_KEY=0x4c0883a6\nENCRYPTION_KEY=enc123\nJWT_SIGNING_KEY=jwt123\nDB_PASS=hunter2\nMYSQL_PWD=hunter3"), /4c0883a6|enc123|jwt123|hunter2|hunter3/],
+		[toolResult("spring.datasource.password=hunter2\ndb.password = hunter3\nmail.smtp.password:hunter4"), /hunter2|hunter3|hunter4/],
+		[toolResult("Password=hunter2\nServer=x;User Id=sa;Password=MyS3cretPw!;"), /hunter2|MyS3cretPw/],
+		[{ command: "mysql --password=hunter2 && curl -u admin:S3cretPw https://x" }, /hunter2|S3cretPw/],
+		[toolResult("//registry.example.com/:_authToken=abcdef0123\n_auth=dXNlcjpw"), /abcdef0123|dXNlcjpw/],
+		[toolResult("env:\n  - name: DB_PASSWORD\n    value: hunter2"), /hunter2/],
+		[toolResult("<server><password>hunter2</password></server>"), /hunter2/],
+		[toolResult("machine api.example.com login bob password hunter2"), /hunter2/],
+		[toolResult("REDIS_URL=redis://:p4ssw0rdXYZ@cache:6379/0"), /p4ssw0rdXYZ/],
+		[{ command: 'curl --header "PRIVATE-TOKEN: glpat-AbCdEf0123456789xyz" -H "api-key: 0123cdef" -H "apikey: supa123"' }, /AbCdEf0123|0123cdef|supa123/],
+		[{ headers: { cookie: "session=s3cr3t" } }, /s3cr3t/],
+		[toolResult('{"auths":{"ghcr.io":{"auth":"dXNlcjpwYXNzd29yZA=="}}}'), /dXNlcjpwYXNz/],
+		[{ auths: { "ghcr.io": { auth: "dXNlcjpwYXNzd29yZA==" } } }, /dXNlcjpwYXNz/],
+		[{ password: 12345678, token: ["abc123secret"], secret: { value: "topsecret" } }, /12345678|abc123secret|topsecret/],
+	];
+	for (const [input, leak] of leaks) {
+		const out = sanitized(input);
+		assert.doesNotMatch(out, leak, out);
+		assert.doesNotThrow(() => JSON.parse(out), out);
+	}
+});
+
+test("a secret near the redaction window cannot shift into the clipped output", () => {
+	const head = `Set-Cookie: session=${"z".repeat(5000)}\n`;
+	const url = "postgres://app:Sup3rS3cretPw@db/x";
+	for (let pad = 12000 - head.length - 40; pad < 12000 - head.length + 40; pad++) {
+		const text = `${head}${"p".repeat(pad)} ${url} ${"q".repeat(9000)}`;
+		assert.doesNotMatch(redactClip(text), /Sup3rS3c/);
+		assert.doesNotMatch(sanitized({ stdout: text }), /Sup3rS3c/);
+	}
+});
+
+test("redaction stays fast on adversarial and large inputs", () => {
+	const inputs = [
+		"\n".repeat(20_000),
+		"\r\n".repeat(10_000),
+		"-".repeat(20_000),
+		"sk-".repeat(7_000),
+		"x-".repeat(10_000),
+		"a".repeat(20_000),
+		"token".repeat(4_000),
+		"a=".repeat(10_000),
+		"-----BEGIN PRIVATE KEY-----".repeat(700),
+	];
+	for (const input of inputs) {
+		const t0 = performance.now();
+		sanitized({ a: input, b: input, c: input });
+		redactClip(input);
+		assert.ok(performance.now() - t0 < 200, `${JSON.stringify(input.slice(0, 12))} took ${performance.now() - t0} ms`);
+	}
+	const t0 = performance.now();
+	sanitized({ files: Array.from({ length: 1_000_000 }, (_, i) => `/repo/src/file-${i}.ts`), bytes: new Uint8Array(2_000_000) });
+	assert.ok(performance.now() - t0 < 500, `large payload took ${performance.now() - t0} ms`);
+});
+
+test("sanitized payloads fail closed on values that cannot be walked, and keep shared references", () => {
+	const bad = {
+		get boom() {
+			throw new Error("boom");
+		},
+	};
+	assert.equal(formatPayload(bad, "sanitized"), "[unserializable]");
+	let deep: unknown = "leaf";
+	for (let i = 0; i < 5000; i++) deep = [deep];
+	assert.doesNotThrow(() => formatPayload(deep, "sanitized"));
+	const shared = { path: "/a" };
+	assert.equal(sanitized({ a: shared, b: shared }), '{"a":{"path":"/a"},"b":{"path":"/a"}}');
+	assert.equal(sanitized({ n: 10n }), '{"n":"10"}');
+});
+
+test("secret words inside longer ordinary words are left alone", () => {
+	for (const text of ["secretary=no", "max_tokens: 100", "tokenizer = load()", "passport: valid"]) {
+		assert.equal(redactText(text), text);
+	}
+});
+
+test("a half secret at a cut stays hidden even when earlier redactions shrink the text", () => {
+	const token = "1//0gLx9QwErTyUiOpAsDfGhJkLzXcVbNm1234567890abcdefREFRESHTOKENSECRET";
+	for (let len = 5800; len < 7600; len += 3) {
+		const body = `{"scope":"${"u".repeat(len)}","refresh_token":"${token}","x":"${"t".repeat(3000)}"}`;
+		const payload = { details: { request: { headers: { cookie: `SID=${"a".repeat(4500)}` } }, body } };
+		assert.doesNotMatch(sanitized(payload), /0gLx9QwE/);
+		assert.doesNotMatch(redactClip(`SESSION_COOKIE=${"c".repeat(5000)}\n${body}`), /0gLx9QwE/);
+	}
+	const phrase = `${"w ".repeat(5000)}"password": "correct horse battery staple cow pony" ${"v ".repeat(5000)}`;
+	for (let shift = 0; shift < 200; shift += 3) {
+		assert.doesNotMatch(redactClip("p".repeat(shift) + phrase), /correct horse/);
+	}
+});
+
+test("object keys are redacted too", () => {
+	const out = sanitized({ remotes: { ghp_abcdefghijklmnopqrstuvwxyz0123: 1, "https://bob:hunter2pw@git.example/x": 2 } });
+	assert.doesNotMatch(out, /abcdefghijklmnop|hunter2pw/);
 });

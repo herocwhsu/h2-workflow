@@ -227,7 +227,7 @@ export default function (pi: ExtensionAPI) {
 				passed: verify.ok,
 				exitCode: verify.exitCode ?? (verify.ok ? 0 : 1),
 				command: active.verifyCmd,
-				detail: verify.ok ? undefined : verify.output.slice(0, 300),
+				detail: verify.ok ? undefined : verify.output,
 			} satisfies GateResultEvent);
 			if (verify.ok) {
 				active = null;
