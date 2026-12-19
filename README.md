@@ -10,7 +10,7 @@ A portable **Pi package** (no Pi fork required) that brings a lean, model-agnost
   - `host-sync.ts` — Declarative, idempotent host reconciler driven by `host-config.json` + `catalog.json` + `scripts/host_sync/`. On Pi startup/reload, hashes `host-config.json` and `catalog.json` against `~/.pi/agent/h2-workflow-sync-state.json`; when updated (after `git pull` or `pi update --extensions`), automatically prunes stale managed `models.json` overrides, updates `~/.pi/agent/workflow-env.sh` + a single fenced source line in `~/.zshrc`/`~/.bashrc`, and reconciles installed CLI Langfuse sync hooks (`claude`, `codex`, `agy`). Also exposes `/workflow-sync [status|check|apply|pull]`. Set `H2_WORKFLOW_DISABLE_AUTO_SYNC=1` to opt out.
   - `polish-input.ts` — Rewrites single-line prompts into natural English and renders `[polish] ...` durably in the transcript without entering LLM context. Supports `/polish [status|on|off|replace|display|model|test]`.
   - `work-context.ts` — Source-agnostic work item & phase tracker (`/work [status|<ref>|phase <p>|clear]`) supporting Slack, Jira, GitHub, Linear, git branches, or `PI_WORK_ID` / `PI_WORK_SOURCE` env vars. Auto-updates phase on `/intake`, `/plan`, `/tdd`, `/review`.
-  - `subagent/` — Multi-model subagents (`single`, `parallel`, `chain`) with bundled roles, user/project overrides, comma-separated model fallback lists, and `/agents` inspection.
+  - `subagent/` — Multi-model subagents (`single`, `parallel`, `chain`) with bundled roles, user/project overrides, and `/agents` inspection. Models are allocated from what this host can run (see [Subagent models and usage limits](#subagent-models-and-usage-limits)).
   - `goal-loop.ts` — Provider-agnostic autonomous loop (`/loop [--max N] [--verify "cmd"] <task>`) that works across `kiro-claude`, `antigravity`, and any other Pi provider, auto-scoring `--verify` pass/fail into Langfuse.
   - `harness-gates.ts` — Mechanically runs `agent-harness.json` `verify` commands and shell syntax checks on `agent_before_settle` (`/gates [status|on|off|run]`), auto-scoring gate pass/fail into Langfuse.
   - `outside-agent.ts` — `outside_agent` tool + `/outside [status|delegate|review|investigate <prompt>]`. Runs outside agents through bundled `scripts/outside-agent.sh` (models from `catalog.json` `outsideAgents`; override the script with `OUTSIDE_AGENT_SH`). Agents are named `<runner>:<family>`; see [Outside agents](#outside-agents). No OAuth reuse, so no Antigravity ToS risk. Disable with `H2_WORKFLOW_DISABLE_OUTSIDE=1`.
@@ -117,6 +117,16 @@ Put it at the repo root. Every field is optional:
 
 `python3 scripts/check-repo-harness.py [repo ...]` (default: the git repos beside this checkout) fails on legacy agent-skills-setup keys, unknown `skills`, a `semgrep` block the runner rejects, and retired `.agent-skills-setup` / `pi-workflow` paths outside history files (`PROGRESS.md`, `CHANGELOG*`, `docs/archive|specs|superpowers/`).
 
+## Subagent models and usage limits
+
+Bundled roles declare a `tier` (`strong` or `fast`) and, for the two reviewers, `crossFamily: true`, not fixed models. `catalog.json` `subagentTiers` lists the model ids of each tier in preference order and `subagentProviderOrder` the providers; a `model:` list in a user or project override still wins.
+
+- `~/.pi/agent/state/host-models.json` caches what a fresh `pi --list-models` reports, i.e. what a child pi can actually use. It is re-probed only when missing, when the session's model inventory changes, or when a model turns out not to exist. A key or auth failure marks that model unusable for a day.
+- `~/.pi/agent/state/limits.json` holds usage and rate limits for subagents and outside agents alike, written by `scripts/limits.py` (one parser and store, under a lock). When a model or CLI reports a limit, the reset time `n` is parsed from the message (absolute or relative, time zones, epoch), or the quota group's default is used, and it is blocked until `n` plus a random 0–10 minutes. An exhausted quota blocks its whole group (`catalog.json` `quotaGroups`, e.g. Pi's `anthropic` on OAuth and `direct:claude` share `claude-sub`); a short burst blocks only that model or agent. Once `until` passes it is eligible again.
+- A subagent that hits a limit or an unusable model before making any tool call is retried on the next candidate; one that already made tool calls is not re-run, and its header says `rate-limited until HH:MM; partial work, not re-run`. `529 overloaded` moves to another model without recording a limit.
+- `/agents` shows each role's allocation, the cache, and the active limits; `python3 scripts/limits.py status` and `outside-agent.sh status` list them too.
+- `outside-agent.sh reset <agent>` clears that agent and its whole quota group, which also frees Pi models on the same plan (e.g. `reset direct:claude` clears `claude-sub`, including Pi's `anthropic` on OAuth); a bare `reset` clears only outside-agent limits.
+
 ## Outside agents
 
 Canonical IDs are `<runner>:<family>`. Legacy names still work everywhere (`--agent`, `outside-agents.conf`).
@@ -156,7 +166,7 @@ Enforcement differs by runner (probed on macOS, 2026-12-16):
 - Not restricted: reads (a reviewer can read `~/.ssh`), the network, and writes outside the repo (`~/.zshrc`, LaunchAgents; `~/.gitconfig`, `~/.config/git`, `.husky/` and `.pi/` are protected because they run code or change agents later). Hard links to tracked files and a project `.pi/agents` planted in a directory above the repo are not covered. Work handed to a daemon (`launchctl submit`, `docker run -v`) is done by an unsandboxed process and can still change the repo.
 - `direct:claude` and `direct:gpt` could not be probed (not logged in on the test host); they use the same argv shape as the gateway runners.
 
-Ordering for one call: agents in a rate-limit cooldown are dropped. The rest are sorted by, in priority order: caller's own model family last (`review` and `investigate` only), agents with a recent auth failure last, transport tier (`kiro-cli`/`kiro-acp` before `kiro-gw`), then least recently used. Candidates are tried in that order until one succeeds.
+Ordering for one call: agents whose quota is limited in `limits.json` are dropped (see [Subagent models and usage limits](#subagent-models-and-usage-limits); `outside-agent.sh reset <agent|quota-group>` clears one). The rest are sorted by, in priority order: caller's own model family last (`review` and `investigate` only), agents with a recent auth failure last, transport tier (`kiro-cli`/`kiro-acp` before `kiro-gw`), then least recently used. Candidates are tried in that order until one succeeds.
 
 ```bash
 outside-agent.sh run --purpose review --from gemini "..."                         # automatic

@@ -20,6 +20,8 @@ export interface HostModels {
 	usable: string[];
 	/** Models that failed at run time (no key, auth rejected, not found), with why and when. */
 	unusable: Record<string, { reason: string; at: string; until: string }>;
+	/** The fresh probe failed; `usable` is the session inventory instead. */
+	probeFailed?: boolean;
 }
 
 export function parseListModels(stdout: string): string[] {
@@ -77,6 +79,6 @@ export function readHostModels(file: string): HostModels | undefined {
 export function writeHostModels(file: string, data: HostModels): void {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	const tmp = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`);
+	fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
 	fs.renameSync(tmp, file);
 }

@@ -20,6 +20,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import limits as qlimits  # noqa: E402  (shared with Pi subagents: ~/.pi/agent/state/limits.json)
+
 # macOS system Python 3.9 compatibility (datetime.UTC was added in 3.11)
 UTC = getattr(_dt, "UTC", _dt.timezone.utc)  # noqa: UP017
 
@@ -78,7 +81,6 @@ def resolve_agent(name: str) -> str:
 
 AUTH_RE = re.compile(r"not logged in|\b401\b|unauthorized|/login", re.I)
 RATE_RE = re.compile(r"usage limit|quota|limit reached", re.I)
-RESET_RE = re.compile(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?)")
 TOOL_DENIAL_RE = re.compile(
     r"tool required.*permission|auto-denied|cannot prompt for|requires approval|approval required|tool refused",
     re.I,
@@ -93,7 +95,6 @@ RC0_RATE_RE = re.compile(
 )
 SHORT = 80
 AUTH_DEMOTE = timedelta(days=7)
-SUB_COOLDOWN = timedelta(hours=5)
 REASON_MAX = 200
 MIN_TIMEOUT = 1200
 REVIEW_TIMEOUT = 1200
@@ -201,31 +202,25 @@ def classify(rc: int, output: str) -> str:
             if RC0_AUTH_RE.match(text):
                 return "auth"
         return "ok"
-    if RATE_RE.search(text):
+    if RATE_RE.search(text) or qlimits.parse_limit(text, _now()):
         return "rate_limit"
     if AUTH_RE.search(text):
         return "auth"
     return "error"
 
 
-def _first_of_next_month(now: datetime) -> datetime:
-    y, m = (now.year + 1, 1) if now.month == 12 else (now.year, now.month + 1)
-    return now.replace(year=y, month=m, day=1, hour=0, minute=0, second=0, microsecond=0)
+def _classify_output(rc: int, stdout: str, stderr: str) -> tuple[str, str]:
+    stdout, stderr = stdout or "", stderr or ""
+    if rc == 0 and not stdout.strip() and stderr.strip():
+        # A headless agy exits 0 and names a refused tool, or a used-up quota, on stderr.
+        err = ESC_RE.sub("", stderr).strip()
+        return ("rate_limit" if qlimits.parse_limit(err, _now()) else "error"), err
+    out = ESC_RE.sub("", stdout + (stderr if rc else "")).strip()
+    return classify(rc, out), out
 
 
-def rate_limit_reset(group: str, now: datetime, output: str) -> datetime:
-    m = RESET_RE.search(output)
-    if m:
-        try:
-            t = datetime.fromisoformat(m.group(1).replace(" ", "T"))
-            t = t if t.tzinfo else t.replace(tzinfo=now.tzinfo)
-            if t > now:
-                return t
-        except ValueError:
-            pass
-    if group in ("kiro", "kiro-cli", "kiro-acp"):
-        return _first_of_next_month(now)
-    return now + SUB_COOLDOWN
+def classify_result(rc: int, stdout: str, stderr: str) -> str:
+    return _classify_output(rc, stdout, stderr)[0]
 
 
 def _active(entry: dict | None, now: datetime) -> datetime | None:
@@ -241,18 +236,20 @@ def _active(entry: dict | None, now: datetime) -> datetime | None:
 
 
 def order_candidates(
-    conf: list[str], records: dict, now: datetime, purpose: str, caller: str
+    conf: list[str], records: dict, now: datetime, purpose: str, caller: str,
+    blocked: dict[str, str] | None = None,
 ) -> tuple[list[str], list[tuple[str, str]]]:
-    groups = records.get("groups", {})
+    """`blocked`: agent -> ISO `until` of a usage limit on it or its quota group (limits.json)."""
+    blocked = blocked or {}
     auth = records.get("auth", {})
     raw_last_used = records.get("last_used")
     last_used = raw_last_used if isinstance(raw_last_used, dict) else {}
     live: list[str] = []
     skipped: list[tuple[str, str]] = []
     for name in conf:
-        until = _active(groups.get(KINDS[name].group), now)
+        until = blocked.get(name)
         if until:
-            skipped.append((name, f"rate_limit until {until:%Y-%m-%d %H:%M}"))
+            skipped.append((name, f"rate_limit until {datetime.fromisoformat(until).astimezone():%Y-%m-%d %H:%M}"))
         else:
             live.append(name)
     # Stable sorts: LRU first (conf order tie-break), transport tier (native kiro-cli /
@@ -821,11 +818,7 @@ def run_one(
             return "error", f"cannot re-read git status for {repo}; discarding the result"
         if after != before:
             return "error", f"workspace {repo} changed during {purpose}; discarding the result"
-    if proc.returncode == 0 and not (stdout or "").strip() and (stderr or "").strip():
-        # A headless agy that hit a refused tool exits 0 and names the permission on stderr.
-        return "error", ESC_RE.sub("", stderr).strip()
-    out = ESC_RE.sub("", (stdout or "") + (stderr if proc.returncode else "")).strip()
-    return classify(proc.returncode, out), out
+    return _classify_output(proc.returncode, stdout, stderr)
 
 
 class ConfError(Exception):
@@ -896,10 +889,27 @@ def load_state() -> dict:
         d = None
     if not isinstance(d, dict):
         d = {}
-    for key in ("groups", "auth", "last_used"):
+    for key in ("auth", "last_used"):
         if not isinstance(d.get(key), dict):
             d[key] = {}
+    groups = d.pop("groups", None)
+    if isinstance(groups, dict) and groups:
+        _migrate_groups(groups)
+        save_state(d)
     return d
+
+
+# Rate limits used to live here per transport group; they now live in limits.json per quota group.
+_OLD_GROUPS = {"kiro": "kiro", "kiro-cli": "kiro", "kiro-acp": "kiro", "agy": "antigravity", "claude": "claude-sub", "codex": "chatgpt-sub"}
+
+
+def _migrate_groups(groups: dict) -> None:
+    now = _now()
+    for g, v in groups.items():
+        until = _active(v, now)
+        if until:
+            qlimits.record(qlimits.default_path(), f"group:{_OLD_GROUPS.get(g, g)}", until, "exhausted",
+                           "migrated from outside-agents.json", "outside", str(v.get("by", "")), now=now, rng=lambda: 0.0)
 
 
 def save_state(d: dict) -> None:
@@ -910,11 +920,31 @@ def save_state(d: dict) -> None:
     os.replace(tmp, p)
 
 
-def record(state: dict, name: str, cls: str, until: datetime) -> None:
-    if cls == "rate_limit":
-        state["groups"][KINDS[name].group] = {"until": until.isoformat(), "by": name}
-    elif cls == "auth":
-        state["auth"][name] = {"until": until.isoformat()}
+def record_auth(name: str, until: datetime) -> None:
+    """Demote `name` after an auth failure; re-read so a parallel run's writes survive."""
+    fresh = load_state()
+    fresh["auth"][name] = {"until": until.isoformat()}
+    save_state(fresh)
+
+
+def _blocked(conf: list[str]) -> dict[str, str]:
+    hits = qlimits.check([f"agent:{n}" for n in conf])
+    return {src[len("agent:"):]: v["until"] for src, v in hits.items()}
+
+
+UNPARSED_LIMIT = timedelta(minutes=15)
+
+
+def _record_limit(name: str, out: str) -> dict:
+    """Store a usage limit for `name`. One the shared parser cannot read blocks only this agent,
+    briefly: a vague "limit reached" must not take a whole quota group (and Pi's models) out."""
+    source = f"agent:{name}"
+    res = qlimits.record_text(source, out, by=name)
+    if res["limited"]:
+        return res
+    now = _now()
+    entry = qlimits.record(qlimits.default_path(), source, now + UNPARSED_LIMIT, "burst", out, source, name, now=now)
+    return {"limited": True, "key": source, **entry}
 
 
 def _now() -> datetime:
@@ -925,8 +955,8 @@ def _say(msg: str, out: Any = None) -> None:
     print(f"[outside-agent] {msg}", file=out or sys.stderr)
 
 
-def _earliest_reset(state: dict, now: datetime) -> str | None:
-    return min((v["until"] for v in state["groups"].values() if _active(v, now)), default=None)
+def _earliest_reset(conf: list[str]) -> str | None:
+    return min(_blocked(conf).values(), key=datetime.fromisoformat, default=None)
 
 
 def _session_id() -> str | None:
@@ -1122,10 +1152,10 @@ def cmd_run(a: argparse.Namespace) -> int:
             return 2
     state = load_state()
     now = _now()
-    order, skipped = order_candidates(conf, state, now, a.purpose, a.from_)
+    order, skipped = order_candidates(conf, state, now, a.purpose, a.from_, blocked=_blocked(conf))
     notes = [f"{n}({why})" for n, why in skipped]
     if not order:
-        reset = _earliest_reset(state, now) or "n/a"
+        reset = _earliest_reset(conf) or "n/a"
         _say(f"no candidate available; skipped={','.join(notes)}; earliest reset {reset}")
         return 2
     bad = exec_flag_error(a)
@@ -1135,8 +1165,9 @@ def cmd_run(a: argparse.Namespace) -> int:
     prompt = apply_rubric(a.prompt) if getattr(a, "rubric", False) else a.prompt
     env = dict(os.environ)
     limited: set[str] = set()
+    catalog = qlimits.load_catalog()
     for name in order:
-        if KINDS[name].group in limited:
+        if f"group:{qlimits.quota_group(f'agent:{name}', catalog)}" in limited:
             notes.append(f"{name}(rate_limit, shared quota)")
             _log_attempt(
                 name,
@@ -1222,12 +1253,11 @@ def cmd_run(a: argparse.Namespace) -> int:
             f"{name}(timeout after {a.timeout}s)" if cls == "transient" else f"{name}({cls})"
         )
         if cls == "rate_limit":
-            record(state, name, cls, rate_limit_reset(KINDS[name].group, now, out))
-            limited.add(KINDS[name].group)
-            save_state(state)
+            limit = _record_limit(name, out)
+            limited.add(limit["key"])
+            notes[-1] = f"{name}(rate_limit until {datetime.fromisoformat(limit['until']).astimezone():%Y-%m-%d %H:%M})"
         elif cls == "auth":
-            record(state, name, cls, now + AUTH_DEMOTE)
-            save_state(state)
+            record_auth(name, _now() + AUTH_DEMOTE)
         elif cls == "error":
             if TOOL_DENIAL_RE.search(out):
                 _say(f"{name} tool permission denied, trying next candidate:\n{out.strip()}")
@@ -1237,7 +1267,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             else:
                 _say(f"{name} failed with an unclassified error, stopping:\n{out}")
             return 2
-    earliest = _earliest_reset(state, now)
+    earliest = _earliest_reset(conf)
     tail = f"; earliest reset {earliest}" if earliest else ""
     _say(f"no candidate succeeded; tried={','.join(notes)}{tail}")
     return 2
@@ -1348,6 +1378,7 @@ def _status_json() -> int:
     fam = {"openai": "gpt"}
     out["families"] = sorted({fam.get(KINDS[n].family, KINDS[n].family) for n in listed})
     out["runners"] = sorted({KINDS[n].runner for n in listed})
+    out["limited"] = _blocked(listed)
     print(json.dumps(out))
     return 0
 
@@ -1363,10 +1394,8 @@ def cmd_status(a: argparse.Namespace) -> int:
     except ConfError as e:
         print(f"conf: {e}")
     st = load_state()
-    for g, v in st["groups"].items():
-        u = _active(v, now)
-        if u:
-            print(f"{g}: rate_limit until {u:%Y-%m-%d %H:%M}")
+    for n, until in _blocked(listed or []).items():
+        print(f"{n}: rate_limit until {datetime.fromisoformat(until).astimezone():%Y-%m-%d %H:%M}")
     for n, v in st["auth"].items():
         u = _active(v, now)
         if u:
@@ -1383,18 +1412,26 @@ def cmd_status(a: argparse.Namespace) -> int:
 
 def cmd_reset(a: argparse.Namespace) -> int:
     target = resolve_agent(a.target) if a.target else None
-    if target and target not in KINDS and target not in {k.group for k in KINDS.values()}:
-        groups = " ".join(sorted({k.group for k in KINDS.values()}))
-        _say(f"unknown target '{a.target}'; known: {' '.join(KINDS)} or a group ({groups})")
+    catalog = qlimits.load_catalog()
+    quota_groups = set((catalog.get("quotaGroups") or {}).keys()) | set(_OLD_GROUPS)
+    if target and target not in KINDS and target not in quota_groups:
+        _say(f"unknown target '{a.target}'; known: {' '.join(KINDS)} or a quota group ({' '.join(sorted(quota_groups))})")
         return 2
     st = load_state()
-    if target:
-        st["groups"].pop(target, None)
+    path = qlimits.default_path()
+    groups = catalog.get("quotaGroups") or {}
+    if target in KINDS:
         st["auth"].pop(target, None)
-        if target in KINDS:
-            st["groups"].pop(KINDS[target].group, None)
+        qlimits.clear(path, [f"agent:{target}", f"group:{qlimits.quota_group(f'agent:{target}', catalog)}"])
+    elif target:
+        group = _OLD_GROUPS.get(target, target)
+        members = (groups.get(group) or {}).get("outside") or []
+        qlimits.clear(path, [f"group:{group}"] + [f"agent:{n}" for n in members])
     else:
-        st = {"groups": {}, "auth": {}}
+        # Outside agents only: Pi-only groups and model limits belong to subagents.
+        st["auth"] = {}
+        keys = [f"agent:{n}" for n in KINDS] + [f"group:{g}" for g, spec in groups.items() if spec.get("outside")]
+        qlimits.clear(path, keys)
     save_state(st)
     return 0
 

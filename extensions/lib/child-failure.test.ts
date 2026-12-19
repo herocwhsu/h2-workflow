@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { modelUnavailable } from "./child-failure.ts";
+import { modelUnavailable, overloaded } from "./child-failure.ts";
 
 test("model-not-found and key/auth failures before any tool call count as unavailable", () => {
 	for (const evidence of [
@@ -34,4 +34,10 @@ test("OpenAI-style key errors count as unavailable", () => {
 	for (const evidence of ['{"error":{"code":"invalid_api_key"}}', "401 Incorrect API key provided: sk-..."]) {
 		assert.equal(modelUnavailable({ failed: true, madeToolCalls: false, evidence }), true, evidence);
 	}
+});
+
+test("overloaded is retryable elsewhere but is not a limit", () => {
+	assert.equal(overloaded({ failed: true, madeToolCalls: false, evidence: '529 {"type":"error","error":{"type":"overloaded_error"}}' }), true);
+	assert.equal(overloaded({ failed: true, madeToolCalls: true, evidence: "overloaded" }), false);
+	assert.equal(overloaded({ failed: true, madeToolCalls: false, evidence: "at x.ts:529:1" }), false);
 });

@@ -21,6 +21,8 @@ import { tierCandidates } from "./tier-allocation.ts";
 export interface SubagentCatalog {
 	tiers: Record<string, string[]>;
 	providerOrder: string[];
+	/** Name fragments per tier, for hosts that have none of the tier's listed model ids. */
+	tierPatterns?: Record<string, string[]>;
 }
 
 export interface AllocationDeps {
@@ -36,6 +38,10 @@ export interface AllocationDeps {
 export class HostAllocation {
 	private readonly deps: AllocationDeps;
 	private data: HostModels | undefined;
+	/** Usage limits from limits.json: model → until. */
+	private blocked: Record<string, string> = {};
+	/** Why this dispatch could not check usage limits, if it could not. */
+	limitsError: string | undefined;
 
 	private constructor(deps: AllocationDeps, data: HostModels | undefined) {
 		this.deps = deps;
@@ -51,15 +57,40 @@ export class HostAllocation {
 	private async probe(): Promise<void> {
 		const out = await this.deps.listModels();
 		const fresh = out ? parseListModels(out) : [];
-		if (fresh.length === 0) return;
+		const inventory = inventoryFingerprint(this.deps.sessionInventory);
 		// Re-read: another session may have recorded marks since this one loaded.
 		const latest = readHostModels(this.deps.file) ?? this.data;
-		this.data = applyProbe(fresh, inventoryFingerprint(this.deps.sessionInventory), this.deps.now(), latest);
-		writeHostModels(this.deps.file, this.data);
+		if (fresh.length === 0) {
+			// Remember the failure for this inventory, or every dispatch would wait on it again.
+			this.data = { ...applyProbe(this.deps.sessionInventory, inventory, this.deps.now(), latest), probeFailed: true };
+		} else {
+			this.data = applyProbe(fresh, inventory, this.deps.now(), latest);
+		}
+		this.save();
+	}
+
+	/** The cache is best-effort: an unwritable state dir must not stop subagents. */
+	private save(): void {
+		if (!this.data) return;
+		try {
+			writeHostModels(this.deps.file, this.data);
+		} catch {
+			// keep the in-memory result for this session
+		}
 	}
 
 	usable(): string[] {
-		return this.data ? usableModels(this.data, this.deps.now()) : [...this.deps.sessionInventory];
+		const all = this.data ? usableModels(this.data, this.deps.now()) : [...this.deps.sessionInventory];
+		return all.filter((s) => !this.blockedUntil(s));
+	}
+
+	block(limits: Record<string, string>): void {
+		this.blocked = { ...this.blocked, ...limits };
+	}
+
+	blockedUntil(spec: string): string | undefined {
+		const until = this.blocked[spec];
+		return until && Date.parse(until) > Date.parse(this.deps.now()) ? until : undefined;
 	}
 
 	probedAt(): string | undefined {
@@ -70,7 +101,46 @@ export class HostAllocation {
 	candidatesFor(agent: { models?: string[]; tier?: string }): string[] | undefined {
 		if (agent.models && agent.models.length > 0) return agent.models;
 		if (!agent.tier) return undefined;
-		return tierCandidates(this.deps.catalog.tiers[agent.tier] ?? [], this.deps.catalog.providerOrder, this.usable());
+		return this.tierModels(agent.tier, this.usable());
+	}
+
+	private tierModels(tier: string, pool: string[]): string[] {
+		const { tiers, providerOrder, tierPatterns } = this.deps.catalog;
+		const listed = tierCandidates(tiers[tier] ?? [], providerOrder, pool);
+		if (listed.length > 0) return listed;
+		const lower = (list: string[] | undefined) => (list ?? []).map((p) => p.toLowerCase());
+		const own = lower(tierPatterns?.[tier]);
+		// `gpt-5` must not pull `gpt-5-mini` into the strong tier: fragments of the tiers listed
+		// after this one (smaller models) exclude; earlier tiers' fragments do not.
+		const order = Object.keys(tierPatterns ?? {});
+		const others = order.slice(order.indexOf(tier) + 1).flatMap((t) => lower(tierPatterns?.[t]));
+		const idOf = (s: string) => s.slice(s.indexOf("/") + 1).toLowerCase();
+		// Whole name parts only: `mini` must not match inside `gemini`, nor `lite` inside `satellite`.
+		const escape = (p: string) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const has = (id: string, p: string) => new RegExp(`(^|[-._/])${escape(p)}($|[-._/\\d])`).test(id);
+		const out: string[] = [];
+		for (const p of own) {
+			const hits = pool.filter((s) => has(idOf(s), p) && !others.some((o) => has(idOf(s), o)) && !out.includes(s));
+			out.push(...tierCandidates([...new Set(hits.map((s) => s.slice(s.indexOf("/") + 1)))], providerOrder, hits));
+		}
+		return out;
+	}
+
+	/** Candidates skipped only because of a usage limit, with their `until`, for honest labels. */
+	skippedFor(agent: { models?: string[]; tier?: string }): Record<string, string> {
+		const all = this.data ? usableModels(this.data, this.deps.now()) : [...this.deps.sessionInventory];
+		const ordered =
+			agent.models && agent.models.length > 0
+				? agent.models.map((m) => (m.includes("/") ? m : all.find((s) => s.endsWith(`/${m}`)) ?? m))
+				: agent.tier
+					? this.tierModels(agent.tier, all)
+					: [];
+		const out: Record<string, string> = {};
+		for (const spec of ordered) {
+			const until = this.blockedUntil(spec);
+			if (until) out[spec] = until;
+		}
+		return out;
 	}
 
 	resolve(spec: string): string | undefined {
@@ -89,7 +159,7 @@ export class HostAllocation {
 			this.data ??
 			applyProbe(this.deps.sessionInventory, inventory, this.deps.now());
 		this.data = markUnusable(base, spec, reason, this.deps.now());
-		writeHostModels(this.deps.file, this.data);
+		this.save();
 		if (opts.reprobe) await this.probe();
 	}
 }

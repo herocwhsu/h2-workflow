@@ -5,9 +5,25 @@ import importlib.util
 import pathlib
 import unittest
 import unittest.mock
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("outside_agent.py")
+_LIMITS_DIR = None
+
+
+def setUpModule():
+    # Never read or write the real ~/.pi/agent/state/limits.json from tests.
+    import os
+    import tempfile
+    global _LIMITS_DIR
+    _LIMITS_DIR = tempfile.TemporaryDirectory()
+    os.environ["H2_LIMITS_FILE"] = str(pathlib.Path(_LIMITS_DIR.name) / "limits.json")
+
+
+def tearDownModule():
+    import os
+    os.environ.pop("H2_LIMITS_FILE", None)
+    _LIMITS_DIR.cleanup()
 
 
 def load_module():
@@ -235,6 +251,130 @@ class TestStatusJson(unittest.TestCase):
         out = self._run(None)
         self.assertEqual(out["agents"], [])
         self.assertIn("outside-agent.sh init", out["error"])
+
+
+class TestSharedLimits(unittest.TestCase):
+    """Outside agents record and honour usage limits in the shared limits.json."""
+
+    def setUp(self):
+        import os
+        import tempfile
+        self.mod = load_module()
+        self.td = tempfile.TemporaryDirectory()
+        self.limits_file = pathlib.Path(self.td.name) / "limits.json"
+        self.env = unittest.mock.patch.dict(os.environ, {"H2_LIMITS_FILE": str(self.limits_file), "OUTSIDE_AGENT_DIR": self.td.name})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.td.cleanup()
+
+    def limits(self):
+        import json
+        return json.loads(self.limits_file.read_text())["limits"] if self.limits_file.exists() else {}
+
+    def test_bare_429_and_resource_exhausted_are_rate_limits(self):
+        self.assertEqual(self.mod.classify(1, '429 {"type":"error","error":{"type":"rate_limit_error"}}'), "rate_limit")
+        self.assertEqual(self.mod.classify(1, "transport error (ResourceExhausted, HTTP 429): quota will reset after 4m12s"), "rate_limit")
+        self.assertEqual(self.mod.classify(1, "boom"), "error")
+
+    def test_exit_zero_with_a_limit_only_on_stderr_is_a_rate_limit(self):
+        self.assertEqual(self.mod.classify_result(0, "", "Individual quota reached. Resets in 3h."), "rate_limit")
+        self.assertEqual(self.mod.classify_result(0, "", "tool required permission"), "error")
+        self.assertEqual(self.mod.classify_result(0, "answer", ""), "ok")
+
+    def test_order_skips_agents_whose_quota_is_limited(self):
+        conf = ["direct:gpt", "agy:gemini", "direct:claude"]
+        now = datetime(2026, 12, 16, 2, 0, 0, tzinfo=timezone.utc)
+        order, skipped = self.mod.order_candidates(conf, {}, now, "review", "gemini", blocked={"direct:gpt": "2026-12-16T05:00:00+00:00"})
+        self.assertNotIn("direct:gpt", order)
+        self.assertEqual(skipped[0][0], "direct:gpt")
+        self.assertIn("2026-12-16", skipped[0][1])
+
+    def run_with(self, results, caller="claude"):
+        calls = []
+
+        def fake_run_one(name, *args, **kw):
+            calls.append(name)
+            return results[name]
+
+        with (
+            unittest.mock.patch.object(self.mod, "read_conf", return_value=list(results)),
+            unittest.mock.patch.object(self.mod, "precheck", return_value=None),
+            unittest.mock.patch.object(self.mod, "run_one", side_effect=fake_run_one),
+            unittest.mock.patch.object(self.mod, "_log_attempt"),
+            unittest.mock.patch.object(self.mod, "_log_outside_run"),
+            unittest.mock.patch.object(self.mod, "_spawn_kiro_langfuse_sync"),
+        ):
+            rc = self.mod.main(["run", "--purpose", "review", "--from", caller, "x"])
+        return rc, calls
+
+    def test_an_exhausted_plan_is_recorded_for_its_quota_group_and_the_next_agent_runs(self):
+        rc, calls = self.run_with({
+            "direct:gpt": ("rate_limit", "You've hit your usage limit. Try again in 2 days 3 hours."),
+            "agy:gemini": ("ok", "fine"),
+        })
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["direct:gpt", "agy:gemini"])
+        entry = self.limits()["group:chatgpt-sub"]
+        n = datetime.fromisoformat(entry["n"])
+        until = datetime.fromisoformat(entry["until"])
+        self.assertAlmostEqual((n - datetime.now(timezone.utc)).total_seconds(), (2 * 24 + 3) * 3600, delta=120)
+        self.assertTrue(0 <= (until - n).total_seconds() <= 600)
+
+    def test_a_limited_agent_is_skipped_on_the_next_run(self):
+        self.run_with({"direct:gpt": ("rate_limit", "You've hit your usage limit."), "agy:gemini": ("ok", "fine")})
+        rc, calls = self.run_with({"direct:gpt": ("ok", "unused"), "agy:gemini": ("ok", "fine")})
+        self.assertEqual(calls, ["agy:gemini"])
+
+    def test_old_transport_groups_migrate_to_the_shared_file(self):
+        import json
+        future = "2099-01-01T00:00:00+00:00"
+        self.mod.state_path().parent.mkdir(parents=True, exist_ok=True)
+        self.mod.state_path().write_text(json.dumps({"groups": {"kiro-cli": {"until": future, "by": "kiro-cli:claude"}}, "auth": {}, "last_used": {}}))
+        self.mod.load_state()
+        self.assertIn("group:kiro", self.limits())
+        self.assertNotIn("groups", json.loads(self.mod.state_path().read_text()))
+
+    def test_an_unparseable_limit_blocks_only_that_agent_briefly(self):
+        rc, calls = self.run_with({"kiro-gw:claude": ("rate_limit", "Request limit reached"), "agy:gemini": ("ok", "fine")}, caller="gemini")
+        self.assertEqual(calls, ["kiro-gw:claude", "agy:gemini"])
+        lim = self.limits()
+        self.assertNotIn("group:kiro", lim)
+        entry = lim["agent:kiro-gw:claude"]
+        wait = (datetime.fromisoformat(entry["n"]) - datetime.now(timezone.utc)).total_seconds()
+        self.assertLess(wait, 20 * 60)
+
+    def test_earliest_reset_compares_instants(self):
+        with unittest.mock.patch.object(self.mod, "_blocked", return_value={
+            "a": "2026-12-19T07:05:53-08:00", "b": "2026-12-19T22:05:53+08:00"}):
+            self.assertEqual(self.mod._earliest_reset(["a", "b"]), "2026-12-19T22:05:53+08:00")
+
+    def test_bare_reset_keeps_pi_only_limits(self):
+        now = datetime.now(timezone.utc)
+        import limits as q
+        q.record(self.limits_file, "group:anthropic-api", now + timedelta(hours=1), "exhausted", "r", "s", "b", now=now)
+        q.record(self.limits_file, "model:anthropic/x", now + timedelta(hours=1), "burst", "r", "s", "b", now=now)
+        q.record(self.limits_file, "group:kiro", now + timedelta(hours=1), "exhausted", "r", "s", "b", now=now)
+        q.record(self.limits_file, "agent:agy:gemini", now + timedelta(hours=1), "burst", "r", "s", "b", now=now)
+        self.assertEqual(self.mod.main(["reset"]), 0)
+        self.assertEqual(sorted(self.limits()), ["group:anthropic-api", "model:anthropic/x"])
+
+    def test_reset_clears_an_agents_limits(self):
+        self.run_with({"direct:gpt": ("rate_limit", "You've hit your usage limit."), "agy:gemini": ("ok", "fine")})
+        self.assertIn("group:chatgpt-sub", self.limits())
+        self.assertEqual(self.mod.main(["reset", "direct:gpt"]), 0)
+        self.assertNotIn("group:chatgpt-sub", self.limits())
+
+    def test_status_json_lists_limited_agents(self):
+        import contextlib, io, json
+        self.run_with({"direct:gpt": ("rate_limit", "You've hit your usage limit."), "agy:gemini": ("ok", "fine")})
+        buf = io.StringIO()
+        with unittest.mock.patch.object(self.mod, "read_conf", return_value=["direct:gpt", "agy:gemini"]), contextlib.redirect_stdout(buf):
+            self.mod.main(["status", "--json"])
+        out = json.loads(buf.getvalue())
+        self.assertIn("direct:gpt", out["limited"])
+        self.assertNotIn("agy:gemini", out["limited"])
 
 
 if __name__ == "__main__":

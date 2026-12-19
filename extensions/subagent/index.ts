@@ -38,7 +38,8 @@ import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, type AgentSource, discoverAgents } from "./agents.ts";
 import { isInside, unsandboxedFallback } from "./sandbox.ts";
 import { findAgentByName } from "../lib/agent-names.ts";
-import { modelUnavailable } from "../lib/child-failure.ts";
+import { modelUnavailable, overloaded } from "../lib/child-failure.ts";
+import { parseCheckOutput, parseRecordOutput, untilLabel } from "../lib/limits-client.ts";
 import { HostAllocation, type SubagentCatalog } from "../lib/subagent-allocation.ts";
 import {
 	formatModelLabel,
@@ -179,6 +180,8 @@ interface SingleResult {
 	modelLabel?: string;
 	stopReason?: string;
 	errorMessage?: string;
+	/** The provider's own error from the child's last message, unlike the synthesized exit-code text. */
+	providerError?: string;
 	terminationSignal?: NodeJS.Signals;
 	step?: number;
 }
@@ -390,8 +393,13 @@ function subagentCatalog(): SubagentCatalog {
 		const c = JSON.parse(fs.readFileSync(file, "utf-8")) as {
 			subagentTiers?: Record<string, string[]>;
 			subagentProviderOrder?: string[];
+			subagentTierPatterns?: Record<string, string[]>;
 		};
-		return { tiers: c.subagentTiers ?? {}, providerOrder: c.subagentProviderOrder ?? [] };
+		return {
+			tiers: c.subagentTiers ?? {},
+			providerOrder: c.subagentProviderOrder ?? [],
+			tierPatterns: c.subagentTierPatterns ?? {},
+		};
 	} catch {
 		return { tiers: {}, providerOrder: [] };
 	}
@@ -410,18 +418,72 @@ function listModelsFresh(): Promise<string | undefined> {
 	});
 }
 
+function limitsScript(): string {
+	return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "scripts", "limits.py");
+}
+
+interface LimitsRun {
+	stdout?: string;
+	/** Set when scripts/limits.py could not run. */
+	error?: string;
+}
+
+/** Runs scripts/limits.py (the store shared with outside agents). */
+function runLimits(args: string[], stdin = ""): Promise<LimitsRun> {
+	return new Promise((resolve) => {
+		const child = execFile(
+			"python3",
+			[limitsScript(), ...args],
+			{ timeout: 15_000, maxBuffer: 1 << 20 },
+			(error, stdout, stderr) => {
+				if (error) resolve({ error: (String(stderr).trim().split("\n").pop() || error.message).slice(0, 160) });
+				else resolve({ stdout });
+			},
+		);
+		// python3 may exit before reading a large stdin; an EPIPE must not take Pi down.
+		child.stdin?.on("error", () => {});
+		child.stdin?.end(stdin);
+	});
+}
+
+async function checkLimits(specs: string[], allocation?: HostAllocation): Promise<Record<string, string>> {
+	if (specs.length === 0) return {};
+	const run = await runLimits(["check", ...specs.map((s) => `model:${s}`)]);
+	// Never clear within a dispatch: an earlier record may have failed.
+	if (allocation && run.error) allocation.limitsError = run.error;
+	return parseCheckOutput(run.stdout);
+}
+
+/** A pick that skipped usage-limited candidates says which and until when. */
+function noteSkips(pick: ModelPick, allocation: HostAllocation | undefined, agent: AgentConfig | undefined): ModelPick {
+	if (!allocation || !agent) return pick;
+	const skipped = allocation.skippedFor(agent);
+	const specs = Object.keys(skipped).filter((s) => s !== pick.model);
+	if (specs.length === 0) return pick;
+	const notes = Object.fromEntries(specs.map((s) => [s, `rate-limited until ${untilLabel(skipped[s])}`]));
+	return {
+		...pick,
+		fallback: true,
+		retriedAfter: [...(pick.retriedAfter ?? []), ...specs],
+		failureNotes: { ...pick.failureNotes, ...notes },
+	};
+}
+
 function hostModelsFile(): string {
 	return path.join(getAgentDir(), "state", "host-models.json");
 }
 
-function loadAllocation(registry: ExtensionContext["modelRegistry"]): Promise<HostAllocation> {
-	return HostAllocation.load({
+async function loadAllocation(registry: ExtensionContext["modelRegistry"]): Promise<HostAllocation> {
+	const allocation = await HostAllocation.load({
 		file: hostModelsFile(),
 		sessionInventory: registry.getAvailable().map((m) => `${m.provider}/${m.id}`),
 		listModels: listModelsFresh,
 		now: () => new Date().toISOString(),
 		catalog: subagentCatalog(),
 	});
+	const session = registry.getAvailable().map((m) => `${m.provider}/${m.id}`);
+	allocation.block(await checkLimits([...new Set([...allocation.usable(), ...session])], allocation));
+	return allocation;
 }
 
 /** Header text: the role plus the model and family it actually runs on. */
@@ -500,6 +562,19 @@ function createUnstartedResult(
 	};
 }
 
+/** Every candidate and the session model are usage-limited: say so instead of running anyway. */
+function limitedOut(defaults: DispatchDefaults, pick: ModelPick): string | undefined {
+	const allocation = defaults.allocation;
+	const skipped = pick.retriedAfter ?? [];
+	if (!allocation || skipped.length === 0) return undefined;
+	const sessionUntil = defaults.model ? allocation.blockedUntil(defaults.model) : undefined;
+	if (defaults.model && !sessionUntil) return undefined;
+	const untils = skipped.map((s) => allocation.blockedUntil(s)).filter((u): u is string => !!u);
+	if (sessionUntil) untils.push(sessionUntil);
+	const earliest = untils.sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+	return `All candidate models are usage-limited${earliest ? `; earliest reset ${untilLabel(earliest)}` : ""}. Not started.`;
+}
+
 function madeToolCalls(result: SingleResult): boolean {
 	return result.messages.some(
 		(m) => m.role === "toolResult" || (m.role === "assistant" && m.content.some((part) => part.type === "toolCall")),
@@ -529,8 +604,19 @@ async function runSingleAgent(
 	const resolve = resolveOneModel(dispatchDefaults);
 	let current =
 		pick ??
-		(agent ? pickModels([{ candidates: candidatesOf(dispatchDefaults, agent) }], resolve, dispatchDefaults.model)[0] : undefined);
+		(agent
+			? noteSkips(
+					pickModels([{ candidates: candidatesOf(dispatchDefaults, agent) }], resolve, dispatchDefaults.model)[0],
+					dispatchDefaults.allocation,
+					agent,
+				)
+			: undefined);
+	const allLimited = agent && current && !current.model ? limitedOut(dispatchDefaults, current) : undefined;
+	if (agent && allLimited) {
+		return createUnstartedResult(agentName, task, step, "failed", allLimited);
+	}
 	const failed: string[] = [];
+	const notes: Record<string, string> = {};
 	for (;;) {
 		const result = await runSingleAgentOnce(
 			dispatchDefaults,
@@ -543,22 +629,53 @@ async function runSingleAgent(
 			makeDetails,
 			current,
 		);
-		if (!agent || !current?.model || signal?.aborted) return result;
+		if (!agent || signal?.aborted || result.status !== "failed") return result;
+		const ranOn = current?.model ?? dispatchDefaults.model;
+		if (!ranOn) return result;
 		// Not the assistant's text: a reply that mentions "unauthorized" is not an auth failure.
 		const evidence = [result.errorMessage ?? "", result.stderr].join("\n");
-		const unavailable = modelUnavailable({
-			failed: result.status === "failed",
-			madeToolCalls: madeToolCalls(result),
-			evidence,
-		});
-		if (!unavailable) return result;
+		const outcome = { failed: true, madeToolCalls: madeToolCalls(result), evidence };
+		const allocation = dispatchDefaults.allocation;
+		// The provider's own error when the child reported one; otherwise stderr (the exit-code text says nothing).
+		const limitText = result.providerError?.trim() || result.stderr;
+		const recorded = await runLimits(["record", "--source", `model:${ranOn}`, "--by", agent.name], limitText);
+		if (recorded.error && allocation) allocation.limitsError = recorded.error;
+		const limit = parseRecordOutput(recorded.stdout);
+		if (!current?.model) {
+			// Ran on the session model: record it so later dispatches know, but there is nothing to retry.
+			if (limit.limited && limit.until) {
+				result.modelLabel = `${result.modelLabel ?? agent.name} [${ranOn} rate-limited until ${untilLabel(limit.until)}]`;
+				if (allocation) {
+					// The session model may not be in the probed list: block it here for later steps.
+					allocation.block({ [ranOn]: limit.until });
+					allocation.block(await checkLimits(allocation.usable(), allocation));
+				}
+			}
+			return result;
+		}
+		if (limit.limited && limit.until) {
+			const note = `rate-limited until ${untilLabel(limit.until)}`;
+			if (outcome.madeToolCalls) {
+				// It may have changed files: never re-run it, say why it stopped.
+				result.modelLabel = `${result.modelLabel ?? agent.name} [${note}; partial work, not re-run]`;
+				return result;
+			}
+			notes[current.model] = note;
+			// The limit may cover a whole quota group: re-check every model this dispatch may use.
+			if (allocation) allocation.block(await checkLimits(allocation.usable(), allocation));
+		} else if (modelUnavailable(outcome)) {
+			// Record it so later dispatches skip it, and re-probe what this host can run.
+			await allocation?.markUnusable(current.model, evidence.trim(), {
+				reprobe: /model "[^"]+" not found/i.test(evidence),
+			});
+		} else if (overloaded(outcome)) {
+			notes[current.model] = "overloaded";
+		} else {
+			return result;
+		}
 		failed.push(current.model);
-		// Record it so later dispatches skip it, and re-probe what this host can run.
-		await dispatchDefaults.allocation?.markUnusable(current.model, evidence.trim(), {
-			reprobe: /model "[^"]+" not found/i.test(evidence),
-		});
 		const avoid = agent.crossFamily && peers ? peers.others() : [];
-		const next = pickRetry(candidatesOf(dispatchDefaults, agent), failed, resolve, current.family, avoid);
+		const next = pickRetry(candidatesOf(dispatchDefaults, agent), failed, resolve, current.family, avoid, notes);
 		if (!next) return result;
 		current = next;
 		peers?.update(next);
@@ -630,7 +747,11 @@ async function runSingleAgentOnce(
 		stderr: "",
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
 		model,
-		modelLabel: formatModelLabel(agent.name, modelPick, dispatchDefaults.model),
+		modelLabel:
+			formatModelLabel(agent.name, modelPick, dispatchDefaults.model) +
+			(dispatchDefaults.allocation?.limitsError
+				? ` [usage limits not checked: ${dispatchDefaults.allocation.limitsError}]`
+				: ""),
 		step,
 	};
 
@@ -719,6 +840,7 @@ async function runSingleAgentOnce(
 					if (!currentResult.model) currentResult.model = message.model;
 					currentResult.stopReason = message.stopReason;
 					currentResult.errorMessage = message.errorMessage;
+					currentResult.providerError = message.errorMessage;
 				}
 				emitUpdate();
 			};
@@ -885,7 +1007,7 @@ export default function (pi: ExtensionAPI) {
 				agents.map((agent) => ({ candidates: candidatesOf(defaults, agent), crossFamily: agent.crossFamily })),
 				resolveOneModel(defaults),
 				defaults.model,
-			);
+			).map((p, i) => noteSkips(p, defaults.allocation, agents[i]));
 			const lines = agents.map((agent, i) => {
 				const pick = picks[i];
 				const thinking = agent.thinking ? ` thinking:${agent.thinking}` : "";
@@ -894,8 +1016,10 @@ export default function (pi: ExtensionAPI) {
 			});
 			const usable = defaults.allocation?.usable() ?? [];
 			const probed = defaults.allocation?.probedAt() ?? "not probed";
+			const status = await runLimits(["status"]);
+			const limits = status.error ? `unavailable (${status.error})` : status.stdout?.trim() || "none";
 			ctx.ui.notify(
-				`Subagents:\n${lines.join("\n")}\n\nHost models: ${usable.length} usable (probed ${probed}; ${hostModelsFile()})`,
+				`Subagents:\n${lines.join("\n")}\n\nHost models: ${usable.length} usable (probed ${probed}; ${hostModelsFile()})\nUsage limits: ${limits}`,
 				"info",
 			);
 		},
@@ -1073,7 +1197,7 @@ export default function (pi: ExtensionAPI) {
 					resolvedTasks.map((r) => ({ candidates: candidatesOf(dispatchDefaults, r.agent), crossFamily: r.agent?.crossFamily })),
 					resolveOneModel(dispatchDefaults),
 					dispatchDefaults.model,
-				);
+				).map((p, i) => noteSkips(p, dispatchDefaults.allocation, resolvedTasks[i].agent));
 
 				// Initialize placeholder results
 				for (let i = 0; i < params.tasks.length; i++) {

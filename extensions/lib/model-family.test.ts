@@ -164,3 +164,14 @@ test("pickRetry avoids families other cross-family tasks hold, and flags it when
 	assert.equal(q?.model, "antigravity/gemini-4-neon");
 	assert.equal(q?.collision, true);
 });
+
+test("the label says why a model was skipped when a note is given", () => {
+	const avail = usable(["antigravity/gemini-4-neon"]);
+	const p = pickRetry(["anthropic/claude-opus-5-5", "antigravity/gemini-4-neon"], ["anthropic/claude-opus-5-5"], avail, "claude", [], {
+		"anthropic/claude-opus-5-5": "rate-limited until 15:03",
+	});
+	assert.equal(
+		formatModelLabel("reviewer-spec", p!),
+		"reviewer-spec → antigravity/gemini-4-neon [gemini, fallback, anthropic/claude-opus-5-5 rate-limited until 15:03]",
+	);
+});

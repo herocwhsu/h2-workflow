@@ -81,3 +81,11 @@ test("marks are stored redacted", () => {
 	const file = markUnusable(applyProbe(["a/x"], "i", T0), "a/x", "Incorrect API key provided: sk-proj-abcDEF1234567890xyz", T0);
 	assert.doesNotMatch(file.unusable["a/x"].reason, /sk-proj/);
 });
+
+test("the cache file is private to the user", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hm-"));
+	const f = path.join(dir, "host-models.json");
+	writeHostModels(f, applyProbe(["a/x"], "i", T0));
+	assert.equal(fs.statSync(f).mode & 0o777, 0o600);
+	fs.rmSync(dir, { recursive: true });
+});

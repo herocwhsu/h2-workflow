@@ -19,3 +19,9 @@ export function modelUnavailable(r: { failed: boolean; madeToolCalls: boolean; e
 	if (!r.failed || r.madeToolCalls) return false;
 	return UNAVAILABLE.some((re) => re.test(r.evidence));
 }
+
+/** Provider overloaded (529): try another model now, but record no limit. */
+export function overloaded(r: { failed: boolean; madeToolCalls: boolean; evidence: string }): boolean {
+	if (!r.failed || r.madeToolCalls) return false;
+	return /(?:^|[\s("'])529(?=[\s:{,)]|$)|overloaded/i.test(r.evidence);
+}

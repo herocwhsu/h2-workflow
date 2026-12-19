@@ -36,6 +36,8 @@ export interface ModelPick {
 	collision: boolean;
 	/** Models tried first that this host could not use. */
 	retriedAfter?: string[];
+	/** Why each of `retriedAfter` was skipped (default "unavailable"). */
+	failureNotes?: Record<string, string>;
 }
 
 export function pickModels(
@@ -93,6 +95,7 @@ export function pickRetry(
 	resolve: (spec: string) => string | undefined,
 	preferFamily: ModelFamily,
 	avoid: ModelFamily[] = [],
+	notes: Record<string, string> = {},
 ): ModelPick | undefined {
 	const usable: string[] = [];
 	for (const c of candidates ?? []) {
@@ -104,7 +107,14 @@ export function pickRetry(
 		usable.find((m) => modelFamily(m) === preferFamily && free(m)) ?? usable.find(free) ?? usable[0];
 	if (!model) return undefined;
 	const family = modelFamily(model);
-	return { model, family, fallback: true, collision: avoid.includes(family), retriedAfter: [...failed] };
+	return {
+		model,
+		family,
+		fallback: true,
+		collision: avoid.includes(family),
+		retriedAfter: [...failed],
+		failureNotes: { ...notes },
+	};
 }
 
 export function formatModelLabel(agent: string, pick: ModelPick, sessionModel?: string): string {
@@ -113,6 +123,6 @@ export function formatModelLabel(agent: string, pick: ModelPick, sessionModel?: 
 	if (!pick.model) notes.push("session default");
 	else if (pick.fallback) notes.push("fallback");
 	if (pick.collision) notes.push("same family as another cross-family task");
-	for (const m of pick.retriedAfter ?? []) notes.push(`${m} unavailable`);
+	for (const m of pick.retriedAfter ?? []) notes.push(`${m} ${pick.failureNotes?.[m] ?? "unavailable"}`);
 	return `${agent} → ${model} [${notes.join(", ")}]`;
 }
