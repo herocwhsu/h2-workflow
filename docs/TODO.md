@@ -19,7 +19,7 @@ Handover list for the next session. Remove an item when it is done.
 
 1. **Shared hooks, remaining gaps** (the cut-over of hangar and atelier is done, see [hooks.md](hooks.md)):
    - The Pi gate keys on the working copy of `agent-harness.json` (deleting it skips Pi's gates; its `verify` is not read from the merge-base) and does not run `placeholder-guard`.
-   - A gate for a second repo edited through `--add-dir` in hangar's `auto-fix.sh` / `grype-scan.sh`: run `echo '{"cwd": "<repo>"}' | bash hooks/global-hook.sh claude stop` after the agent ends.
+   - **hangar `grype-scan.sh` has no gate on atelier.** It runs `claude --print` in hangar with `--add-dir` atelier and lets the agent `git commit` and `git push origin main` there; Stop hooks only see the session's own repo, and a check after the run comes after the push. Fix (hangar change, via PR): move it onto `agent-pr-lib.sh` like `auto-fix.sh` (agent edits an export, the script checks and pushes), or take the push away from the agent and run `echo '{"cwd": "<repo>"}' | bash hooks/global-hook.sh claude stop` on each repo before the script pushes. `auto-fix.sh` is not affected.
    - Codex and agy hook timeouts are unmeasured (Claude Code accepts at least 1500 s); `GLOBAL_STOP_TIMEOUT` is 300 for all three.
    - `scripts/run-tests.py` failed once in about five runs, in a module not identified; suspect the `pgrep`-based timing tests in `test_hook_config.py` under parallel load.
 2. **Smaller items.**
