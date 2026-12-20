@@ -43,6 +43,8 @@ def main() -> int:
 
 def stop_group(proc: subprocess.Popen) -> None:
     """TERM the group, then KILL whatever ignored it (also grandchildren once the leader is gone)."""
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)  # a second signal must not cut this short
     try:
         os.killpg(proc.pid, signal.SIGTERM)
         proc.wait(timeout=2)

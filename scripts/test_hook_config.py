@@ -332,6 +332,15 @@ class TestScope(unittest.TestCase):
             res = run_hook("secret-scan.sh", repo)
             self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
 
+    def test_secret_in_a_file_with_a_quote_in_its_name_is_scanned(self) -> None:
+        if not shutil.which("gitleaks"):
+            self.skipTest("gitleaks not installed")
+        fake_pat = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, None, {'a"b.env': f"TOKEN={fake_pat}\n", "tab\tx.env": f"TOKEN={fake_pat}\n"})
+            res = run_hook("secret-scan.sh", repo)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+
     def test_deep_paths_do_not_blow_up_the_matcher(self) -> None:
         import time
         with tempfile.TemporaryDirectory() as td:
@@ -341,6 +350,30 @@ class TestScope(unittest.TestCase):
             subprocess.run(["python3", str(HOOKS / "hookcfg.py"), "match", "checkov", str(repo)],
                            input=deep, capture_output=True, text=True)
             self.assertLess(time.time() - start, 5)
+
+
+class TestToolConfigIsReadFromTheMergeBase(unittest.TestCase):
+    def test_a_gitleaksignore_written_this_turn_does_not_silence_a_finding(self) -> None:
+        if not shutil.which("gitleaks"):
+            self.skipTest("gitleaks not installed")
+        fake_pat = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, None, {"leak.env": f"TOKEN={fake_pat}\n"})
+            first = run_hook("secret-scan.sh", repo)
+            self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
+            (repo / ".gitleaks.toml").write_text('[allowlist]\npaths = [".*"]\n', encoding="utf-8")
+            (repo / ".gitleaksignore").write_text("leak.env:github-pat:1\n", encoding="utf-8")
+            again = run_hook("secret-scan.sh", repo)
+            self.assertEqual(again.returncode, 2, again.stdout + again.stderr)
+
+    def test_a_checkov_yaml_written_this_turn_is_not_used(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {}}}, {".checkov.yaml": "soft-fail: true\n", "x.yaml": "a: 1\n"})
+            log = pathlib.Path(td) / "cfg"
+            bindir = fake_bin(td, "checkov", 'while [[ $# -gt 0 ]]; do [[ $1 == --config-file ]] && cat "$2" > "$LOG"; shift; done\nexit 0\n')
+            res = run_hook("checkov-guard.sh", repo, bindir, extra_env={"LOG": str(log)})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(log.read_text().strip(), "{}")
 
 
 class TestCheckovBaseline(unittest.TestCase):
@@ -513,6 +546,23 @@ class TestMissingHarnessFile(unittest.TestCase):
             repo = make_repo(td, {"hooks": {"checkov": {}}}, {"x.yaml": "a: 1\n"})
             (repo / "agent-harness.json").write_text("{}", encoding="utf-8")
             self.assertIn("H_PRESENT=1", cfg("get", "checkov", str(repo)).stdout)
+
+
+class TestDeadlineSecondSignal(unittest.TestCase):
+    def test_a_second_term_does_not_cut_the_cleanup_short(self) -> None:
+        import signal
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            marker = pathlib.Path(td) / "alive"
+            proc = subprocess.Popen(["python3", str(HOOKS / "deadline.py"), "30", "bash", "-c",
+                                     f"trap '' TERM; (sleep 4; touch {marker}) & sleep 30"])
+            time.sleep(1)
+            proc.send_signal(signal.SIGTERM)
+            time.sleep(0.3)
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=20)
+            time.sleep(4)
+            self.assertFalse(marker.exists())
 
 
 class TestGlobalHookBudget(unittest.TestCase):

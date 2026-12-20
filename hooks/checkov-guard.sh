@@ -21,7 +21,11 @@ echo "=== Checkov IaC scan ==="
 # merge-base: a turn that could write its own baseline could whitelist its own findings.
 BASELINE_ARGS=()
 BASELINE_TMP=$(mktemp)
-trap 'rm -f "$BASELINE_TMP"' EXIT
+CONFIG_TMP=$(mktemp)
+trap 'rm -f "$BASELINE_TMP" "$CONFIG_TMP"' EXIT
+# .checkov.yaml in the repo root is picked up by checkov itself (soft-fail, skip lists): pass the
+# merge-base copy, or an empty one, so a turn cannot write its own.
+python3 "$here/hookcfg.py" show "$REPO_ROOT" .checkov.yaml > "$CONFIG_TMP" 2>/dev/null || echo '{}' > "$CONFIG_TMP"
 if python3 "$here/hookcfg.py" show "$REPO_ROOT" "$H_BASELINE" > "$BASELINE_TMP" 2>/dev/null; then
   BASELINE_ARGS=(--baseline "$BASELINE_TMP")
   if [[ -f "$REPO_ROOT/$H_BASELINE" ]] && ! cmp -s "$BASELINE_TMP" "$REPO_ROOT/$H_BASELINE"; then
@@ -32,6 +36,7 @@ fi
 if ! CK_OUT=$(checkov -d "$H_DIR" \
     --framework kubernetes \
     --quiet --compact \
+    --config-file "$CONFIG_TMP" \
     --skip-check "$H_SKIP" \
     ${BASELINE_ARGS[@]+"${BASELINE_ARGS[@]}"} \
     2>&1); then

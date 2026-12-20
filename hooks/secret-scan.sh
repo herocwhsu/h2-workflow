@@ -19,7 +19,6 @@ fi
 # Default disables OSV dependency scans; a repo opts in with osv npm|recursive.
 OSV_SCOPE="${OSV_SCOPE:-${H_OSV:-off}}"
 OSV_NPM_SCAN_DIR="${OSV_NPM_SCAN_DIR:-${H_OSVDIR:-$REPO_ROOT}}"
-RELEVANT_RE='.'   # any change at all: a credential can land in any file
 
 # Scope modes (SECRET_SCAN_SCOPE or hooks.secretScan.scope):
 #   worktree (default) — staged, unstaged, and untracked files only (zero cost on read-only turns
@@ -28,21 +27,19 @@ RELEVANT_RE='.'   # any change at all: a credential can land in any file
 #   tree               — full tracked + untracked tree.
 SCAN_SCOPE="${SECRET_SCAN_SCOPE:-${H_SCOPE:-worktree}}"
 
-changed_paths() {
-  local re="$1" base
+# NUL-separated, unquoted: git C-quotes names with a quote, tab, newline or backslash, and such a
+# file would then never be copied or scanned.
+changed_list() {
+  local base=HEAD
   if [[ "$SCAN_SCOPE" == branch ]]; then
     base=$(python3 "$HERE/hookcfg.py" base "$REPO_ROOT" 2>/dev/null) || base=""
-    [[ -n "$base" ]] || base=HEAD
-    {
-      git -c core.quotePath=false -C "$REPO_ROOT" diff --name-only "$base" 2>/dev/null || true
-      git -c core.quotePath=false -C "$REPO_ROOT" ls-files --others --exclude-standard 2>/dev/null || true
-    } | grep -E "$re" | sort -u || true
-  else
-    {
-      git -c core.quotePath=false -C "$REPO_ROOT" diff --name-only HEAD 2>/dev/null || true
-      git -c core.quotePath=false -C "$REPO_ROOT" ls-files --others --exclude-standard 2>/dev/null || true
-    } | grep -E "$re" | sort -u || true
+    if [[ -z "$base" || "$base" == "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null)" ]]; then
+      echo "  NOTE  branch scope without an upstream is measured against HEAD: set an upstream" >&2
+      base=HEAD
+    fi
   fi
+  git -c core.quotePath=false -C "$REPO_ROOT" diff -z --name-only "$base" -- 2>/dev/null || true
+  git -c core.quotePath=false -C "$REPO_ROOT" ls-files -z --others --exclude-standard 2>/dev/null || true
 }
 
 # Only review: an investigate run has full write access, so it can leave a secret behind.
@@ -51,10 +48,12 @@ if [[ "${OUTSIDE_AGENT_PURPOSE:-}" == review ]]; then
   exit 0
 fi
 
-CHANGED_FILES=""
+CHANGED_LIST=$(mktemp)
+SCAN_TMP=""
+trap 'rm -f "$CHANGED_LIST"; [[ -z "$SCAN_TMP" ]] || rm -rf "$SCAN_TMP"' EXIT
 if [[ "$SCAN_SCOPE" != tree ]]; then
-  CHANGED_FILES="$(changed_paths "$RELEVANT_RE")"
-  if [[ -z "$CHANGED_FILES" ]]; then
+  changed_list > "$CHANGED_LIST"
+  if [[ ! -s "$CHANGED_LIST" ]]; then
     echo "  SKIP  turn changed nothing in scope"
     exit 0
   fi
@@ -78,13 +77,12 @@ if command -v gitleaks &>/dev/null; then
   # place as before; a file tar cannot read (mode 000, vanished mid-copy) is
   # skipped, the rest is scanned, and the gap blocks the turn.
   SCAN_DIR="$REPO_ROOT"
-  if SCAN_TMP=$(mktemp -d) && trap 'rm -rf "$SCAN_TMP"' EXIT && mkdir "$SCAN_TMP/tree"; then
+  if SCAN_TMP=$(mktemp -d) && mkdir "$SCAN_TMP/tree"; then
     SCAN_DIR="$SCAN_TMP/tree"
     if [[ "$SCAN_SCOPE" == worktree ]]; then
-      if ! printf '%s\n' "$CHANGED_FILES" \
-        | while IFS= read -r f; do
-            if [[ -n "$f" && -f "$REPO_ROOT/$f" && ! -L "$REPO_ROOT/$f" ]]; then printf '%s\0' "$f"; fi
-          done \
+      if ! while IFS= read -r -d '' f; do
+            if [[ -f "$REPO_ROOT/$f" && ! -L "$REPO_ROOT/$f" && "$f" != .gitleaks.toml && "$f" != .gitleaksignore ]]; then printf '%s\0' "$f"; fi
+          done < "$CHANGED_LIST" \
         | tar -C "$REPO_ROOT" --null -T - -cf - 2>"$SCAN_TMP/copy.err" \
         | tar -xf - -C "$SCAN_DIR" 2>>"$SCAN_TMP/copy.err"; then
         echo "WARNING: some files were not scanned — they could not be copied:" >&2
@@ -94,7 +92,7 @@ if command -v gitleaks &>/dev/null; then
     else
       if ! git -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard \
         | while IFS= read -r -d '' f; do
-            if [[ -f "$REPO_ROOT/$f" && ! -L "$REPO_ROOT/$f" ]]; then printf '%s\0' "$f"; fi
+            if [[ -f "$REPO_ROOT/$f" && ! -L "$REPO_ROOT/$f" && "$f" != .gitleaks.toml && "$f" != .gitleaksignore ]]; then printf '%s\0' "$f"; fi
           done \
         | tar -C "$REPO_ROOT" --null -T - -cf - 2>"$SCAN_TMP/copy.err" \
         | tar -xf - -C "$SCAN_DIR" 2>>"$SCAN_TMP/copy.err"; then
@@ -106,10 +104,19 @@ if command -v gitleaks &>/dev/null; then
   else
     echo "  NOTE  no temp folder for the commit-scope copy; scanning the whole tree"
   fi
+  # (Both files are left out of the copy: gitleaks would otherwise pick up the working-tree ones itself.)
+  # The ignore list and the config are read as of the merge-base: a turn that could write its own
+  # .gitleaksignore or .gitleaks.toml could silence its own findings.
   GL_OPTS=()
-  [[ -f "$REPO_ROOT/.gitleaksignore" ]] && GL_OPTS+=(-i "$REPO_ROOT/.gitleaksignore")
-  [[ -f "$REPO_ROOT/.gitleaks.toml" && -z "${GITLEAKS_CONFIG:-}${GITLEAKS_CONFIG_TOML:-}" ]] \
-    && GL_OPTS+=(-c "$REPO_ROOT/.gitleaks.toml")
+  GL_CFG=$(mktemp -d)
+  trap 'rm -f "$CHANGED_LIST"; rm -rf "$GL_CFG"; [[ -z "$SCAN_TMP" ]] || rm -rf "$SCAN_TMP"' EXIT
+  if python3 "$HERE/hookcfg.py" show "$REPO_ROOT" .gitleaksignore > "$GL_CFG/ignore" 2>/dev/null; then
+    GL_OPTS+=(-i "$GL_CFG/ignore")
+  fi
+  if [[ -z "${GITLEAKS_CONFIG:-}${GITLEAKS_CONFIG_TOML:-}" ]] \
+    && python3 "$HERE/hookcfg.py" show "$REPO_ROOT" .gitleaks.toml > "$GL_CFG/config.toml" 2>/dev/null; then
+    GL_OPTS+=(-c "$GL_CFG/config.toml")
+  fi
   if ! out=$(cd "$SCAN_DIR" && gitleaks detect --source . --no-git --redact --no-banner --log-level error "${GL_OPTS[@]+"${GL_OPTS[@]}"}" 2>&1); then
     echo "WARNING: gitleaks found potential secrets — review before committing" >&2
     echo "$out" | head -30 >&2
