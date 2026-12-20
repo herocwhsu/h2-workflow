@@ -12,11 +12,6 @@ REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=hook-lib.sh
 source "$here/hook-lib.sh"
-# The deadline stays below the hook's own timeout in the repo's settings: a hook that times out does not block.
-load_cfg verify
-DEADLINE="${VERIFY_DEADLINE:-${H_DEADLINE:-0}}"
-[[ "$DEADLINE" -gt 0 ]] || DEADLINE=100
-
 hook_input=$(mktemp)
 trap 'rm -f "$hook_input"' EXIT
 [[ -t 0 ]] || cat > "$hook_input"
@@ -28,6 +23,12 @@ session=$(sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "
 again=""
 grep -qE '"stop_hook_active"[[:space:]]*:[[:space:]]*true' "$hook_input" && again=1
 [[ -n "$again" && -f "$timed_out" && "$(cat "$timed_out")" == "$session" ]] || rm -f "$timed_out"
+# (after the marker above: a stop that skips must still forget an old timeout)
+# The deadline stays below the hook's own timeout in the repo's settings: a hook that times out does not block.
+load_cfg verify
+DEADLINE="${VERIFY_DEADLINE:-${H_DEADLINE:-0}}"
+[[ "$DEADLINE" -gt 0 ]] || DEADLINE=100
+
 scoped_paths verify
 if [[ -z "$SCOPED" ]]; then
   echo "  SKIP  verify: turn changed nothing it covers"

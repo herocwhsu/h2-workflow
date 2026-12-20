@@ -453,6 +453,75 @@ class TestVerifyGate(unittest.TestCase):
             (repo / "agent-harness.json").unlink()
             self.assertEqual(run_hook("verify-gate.sh", repo, stdin="{}").returncode, 2)
 
+    def slow(self, td: str, cmd: str, **env: str) -> tuple[pathlib.Path, "callable"]:
+        repo = make_repo(td, self.harness([cmd], deadline=2), {"a.txt": "x\n"})
+
+        def gate(payload: dict, extra: dict | None = None) -> subprocess.CompletedProcess:
+            return run_hook("verify-gate.sh", repo, stdin=json.dumps(payload), extra_env={**env, **(extra or {})})
+        return repo, gate
+
+    def test_a_timeout_marker_from_another_session_does_not_count(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, gate = self.slow(td, f"sleep 31.{os.getpid()}; true")
+            self.assertEqual(gate({"session_id": "one"}).returncode, 2)
+            self.assertEqual(gate({"session_id": "two", "stop_hook_active": True}).returncode, 2)
+
+    def test_a_new_stop_forgets_an_old_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, gate = self.slow(td, f"sleep 32.{os.getpid()}; true")
+            self.assertEqual(gate({"session_id": "s"}).returncode, 2)
+            git(repo, "stash", "-u", "-q")
+            gate({"session_id": "s"})  # a stop whose turn changed nothing it covers
+            git(repo, "stash", "pop", "-q")
+            self.assertEqual(gate({"session_id": "s", "stop_hook_active": True}).returncode, 2)
+
+    def test_the_timed_out_command_is_killed_even_if_it_ignores_term(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tag = f"35.{os.getpid()}"
+            _, gate = self.slow(td, f'(trap "" TERM; exec sleep {tag}) & wait')
+            self.assertEqual(gate({}).returncode, 2)
+            import time
+            time.sleep(1)
+            alive = subprocess.run(["pgrep", "-f", f"sleep {tag}"], capture_output=True).returncode == 0
+            if alive:
+                subprocess.run(["pkill", "-9", "-f", f"sleep {tag}"])
+            self.assertFalse(alive, "a child that ignores TERM survived")
+
+    def test_eperm_from_a_dying_group_is_still_a_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eperm = pathlib.Path(td) / "eperm"
+            eperm.mkdir()
+            (eperm / "sitecustomize.py").write_text(
+                "import os\n_kill = os.killpg\ndef killpg(*a):\n    _kill(*a)\n"
+                "    raise PermissionError(1, 'forced')\nos.killpg = killpg\n", encoding="utf-8")
+            _, gate = self.slow(td, f"sleep 37.{os.getpid()}; true")
+            res = gate({}, {"PYTHONPATH": str(eperm)})
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn("did not finish", res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+
+    def test_ending_the_hook_ends_the_command(self) -> None:
+        import signal
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            tag = f"33.{os.getpid()}"
+            repo = make_repo(td, self.harness([f"sleep {tag}; true"], deadline=60), {"a.txt": "x\n"})
+            proc = subprocess.Popen(["bash", str(HOOKS / "verify-gate.sh")], cwd=repo, stdin=subprocess.PIPE,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV)
+            proc.stdin.write(b"{}")
+            proc.stdin.close()
+            for _ in range(100):
+                if subprocess.run(["pgrep", "-f", f"^sleep {tag}"], capture_output=True).returncode == 0:
+                    break
+                time.sleep(0.1)
+            subprocess.run(["pkill", "-TERM", "-P", str(proc.pid)])  # the runner the hook started
+            proc.wait(timeout=20)
+            time.sleep(1)
+            alive = subprocess.run(["pgrep", "-f", f"sleep {tag}"], capture_output=True).returncode == 0
+            if alive:
+                subprocess.run(["pkill", "-f", f"sleep {tag}"])
+            self.assertFalse(alive, "ending the hook left the command running")
+
     def test_global_hook_never_runs_verify_by_itself(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = make_repo(td, self.harness(["exit 1"]), {"a.txt": "x\n"})
@@ -462,6 +531,17 @@ class TestVerifyGate(unittest.TestCase):
 
 
 class TestSecretScanConfig(unittest.TestCase):
+    def test_gitleaks_runs_as_source_dot_over_only_the_files_git_would_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, None, {"t.yaml": "a: 1\n", ".gitignore": "out/\n", "out/x.yaml": "b: 2\n"})
+            bindir = fake_bin(td, "gitleaks", 'echo "ARGS: $*" > "$LOG"\necho "FILES: $(find . -type f | sort | tr "\\n" " ")" >> "$LOG"\nexit 0\n')
+            log = pathlib.Path(td) / "args"
+            res = run_hook("secret-scan.sh", repo, bindir, extra_env={"LOG": str(log)})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            seen = log.read_text()
+            self.assertIn("--source .", seen)
+            self.assertIn("FILES: ./.gitignore ./t.yaml ", seen)
+
     @unittest.skipUnless(shutil.which("gitleaks"), "gitleaks not installed")
     def test_branch_scope_from_config_catches_a_committed_secret(self) -> None:
         fake_pat = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
