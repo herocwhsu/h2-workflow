@@ -17,12 +17,12 @@
  *   /gates [status | on | off | run]
  */
 
-import { exec } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { EditTracker } from "./lib/edit-tracker.ts";
+import { type CommandResult, runShellCommand } from "./lib/run-command.ts";
 import { type GateResultEvent, WORKFLOW_EVENTS } from "./workflow-events.ts";
 
 const MAX_GATE_RETRIES = 2;
@@ -74,31 +74,8 @@ function runCommand(
 	cwd: string,
 	signal?: AbortSignal,
 	timeoutMs = VERIFY_TIMEOUT_MS,
-): Promise<{ ok: boolean; exitCode: number; output: string }> {
-	return new Promise((resolve) => {
-		exec(
-			cmd,
-			{
-				cwd,
-				timeout: timeoutMs,
-				maxBuffer: 2 * 1024 * 1024,
-				signal,
-			},
-			(error, stdout, stderr) => {
-				const combined = [stdout, stderr].filter(Boolean).join("\n").trim();
-				const output =
-					combined.length > MAX_OUTPUT_CHARS
-						? `...[truncated]...\n${combined.slice(-MAX_OUTPUT_CHARS)}`
-						: combined;
-				if (!error) {
-					resolve({ ok: true, exitCode: 0, output });
-					return;
-				}
-				const exitCode = typeof error.code === "number" ? error.code : 1;
-				resolve({ ok: false, exitCode, output: output || error.message });
-			},
-		);
-	});
+): Promise<CommandResult> {
+	return runShellCommand(cmd, { cwd, timeoutMs, signal, maxOutputChars: MAX_OUTPUT_CHARS });
 }
 
 async function runVerifySuite(
@@ -106,7 +83,17 @@ async function runVerifySuite(
 	signal?: AbortSignal,
 ): Promise<{ ok: boolean; failedCmd?: string; exitCode?: number; output?: string; warnings?: string[] }> {
 	const warnings: string[] = [];
-	const commands = Array.isArray(harness.config.verify) ? harness.config.verify.filter(Boolean) : [];
+	let commands = Array.isArray(harness.config.verify) ? harness.config.verify.filter(Boolean) : [];
+	// The merge-base list plus what the turn added (hookcfg.py verify-cmds), so a turn cannot drop the
+	// commands it must pass by editing agent-harness.json. Same rule as the Stop hooks.
+	const hookcfg = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "hooks", "hookcfg.py");
+	if (fs.existsSync(hookcfg)) {
+		const listed = await runCommand(`python3 "${hookcfg}" verify-cmds "${harness.rootDir}"`, harness.rootDir, signal, 20_000);
+		if (!listed.ok) {
+			return { ok: false, failedCmd: "hookcfg.py verify-cmds", exitCode: listed.exitCode, output: listed.output };
+		}
+		commands = listed.output.split("\n").filter(Boolean);
+	}
 	for (const cmd of commands) {
 		const res = await runCommand(cmd, harness.rootDir, signal);
 		if (!res.ok) {
@@ -124,9 +111,11 @@ async function runVerifySuite(
 		);
 		if (fs.existsSync(bundledSemgrep)) {
 			const res = await runCommand(`bash "${bundledSemgrep}"`, harness.rootDir, signal, 90_000);
-			// Exit 1 is a semgrep tool failure (offline registry, timeout), not a finding:
-			// retrying the turn cannot fix it.
-			if (!res.ok && res.exitCode === 1) {
+			// Exit 1 is a semgrep tool failure (offline registry), not a finding: retrying the turn
+			// cannot fix it. A time-out is said as such: the scan is not skipped, it is too slow.
+			if (res.timedOut) {
+				warnings.push("semgrep timed out after 90 s and was stopped: the changed files were NOT scanned");
+			} else if (!res.ok && res.exitCode === 1) {
 				warnings.push(`semgrep did not run: ${res.output.slice(0, 200)}`);
 			} else if (!res.ok) {
 				return { ok: false, failedCmd: bundledSemgrep, exitCode: res.exitCode, output: res.output };
