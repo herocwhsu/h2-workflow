@@ -10,8 +10,8 @@ case "$agent:$event" in
   *) echo "global-hook.sh: usage: global-hook.sh <claude|agy|codex> <edit|stop>" >&2; exit 1 ;;
 esac
 case "$event" in
-  edit) hooks=(sh-check.sh) ;;
-  stop) hooks=(secret-scan.sh semgrep-runner.sh) ;;
+  edit) hooks=(sh-check.sh placeholder-guard.sh) ;;
+  stop) hooks=(secret-scan.sh semgrep-runner.sh checkov-guard.sh) ;;
 esac
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 input=$(cat)
@@ -21,10 +21,12 @@ skip() {
   exit 0
 }
 
-# Fast-path: edit hook only checks *.sh files; avoid spawning python3/git on other edits.
-# `.sh` followed by a non-identifier character: a Codex apply_patch names files inside
+# Fast-path: the edit hooks only check *.sh and YAML files; avoid spawning python3/git on other edits.
+# An extension followed by a non-identifier character: a Codex apply_patch names files inside
 # patch text (`foo.sh\n`), not quoted; `.shift()` or `.shape` must not count.
-if [[ "$event" == edit && "$input" != *.sh[!A-Za-z0-9_]* && "$input" != *.sh ]]; then
+if [[ "$event" == edit && "$input" != *.sh[!A-Za-z0-9_]* && "$input" != *.sh \
+  && "$input" != *.yaml[!A-Za-z0-9_]* && "$input" != *.yaml \
+  && "$input" != *.yml[!A-Za-z0-9_]* && "$input" != *.yml ]]; then
   skip
 fi
 
@@ -83,17 +85,43 @@ if [[ "$agent" == claude && "$event" == stop && "${OUTSIDE_AGENT_PURPOSE:-}" == 
   exit 0
 fi
 
+# One registration timeout covers every check of a Stop event (see cli_hooks.py), and a hook that
+# outlives it is dropped silently, with the checks behind it. Each check gets a deadline inside
+# the budget instead; the longest needed is 150 s.
+budget="${H2_HOOK_BUDGET:-280}"
+started=$SECONDS
+cap_of() {
+  case "$1" in
+    checkov-guard.sh) echo 150 ;;
+    *) echo 100 ;;
+  esac
+}
+within() { # <hook> <command...>: the command under the hook's deadline
+  local h="$1" secs; shift
+  if [[ "$event" == edit ]]; then
+    secs=60
+  else
+    secs=$(( budget - (SECONDS - started) - 10 ))
+    [[ "$secs" -le "$(cap_of "$h")" ]] || secs=$(cap_of "$h")
+    if [[ "$secs" -lt 1 ]]; then
+      echo "$h: skipped, the ${budget}s hook budget is used up" >&2
+      return 1
+    fi
+  fi
+  python3 "$here/deadline.py" "$secs" "$@"
+}
+
 rc=0 replies=()
 for h in "${run[@]}"; do
   if [[ "$agent" == claude ]]; then
     if [[ "$event" == stop ]]; then
       # Stop hooks ignore stdin; piping a large payload into them dies of SIGPIPE.
-      bash "$here/$h" </dev/null; r=$?
+      within "$h" bash "$here/$h" </dev/null; r=$?
     else
-      printf '%s' "$input" | bash "$here/$h"; r=$?
+      printf '%s' "$input" | within "$h" bash "$here/$h"; r=$?
     fi
   else
-    out=$(printf '%s' "$input" | bash "$here/agent-hook.sh" "$agent" "$event" "$here/$h"); r=$?
+    out=$(printf '%s' "$input" | within "$h" bash "$here/agent-hook.sh" "$agent" "$event" "$here/$h"); r=$?
     if [[ "$agent" == agy && "$event" == stop ]]; then
       [[ -n "$out" && "$out" != "{}" ]] && replies+=("$out")
     elif [[ -n "$out" ]]; then

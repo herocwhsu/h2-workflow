@@ -1,23 +1,32 @@
 #!/usr/bin/env bash
 # secret-scan.sh — Stop hook: gitleaks secret scan (+ osv-scanner where npm lockfiles exist)
-# Shared with the sibling repo — only the "repo config" block below may differ.
+# Per-repo settings: agent-harness.json `hooks.secretScan` {scope, osv, osvDir, enabled}; an env var wins over it.
 set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
-# --- repo config --------------------------------------------------------------
-# Global default disables OSV dependency scans; repos opt in via OSV_SCOPE=npm|recursive.
-OSV_SCOPE="${OSV_SCOPE:-off}"
-OSV_NPM_SCAN_DIR="${OSV_NPM_SCAN_DIR:-$REPO_ROOT}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if ! CFG=$(python3 "$HERE/hookcfg.py" get secretScan "$REPO_ROOT"); then
+  echo "secret-scan: invalid hooks config in agent-harness.json (see above); the scan did not run" >&2
+  exit 2
+fi
+eval "$CFG"
+[[ -z "$H_NOTE" ]] || echo "  NOTE  $H_NOTE" >&2
+if [[ "$H_ENABLED" != 1 ]]; then
+  echo "  SKIP  secretScan disabled for this repo"
+  exit 0
+fi
+# Default disables OSV dependency scans; a repo opts in with osv npm|recursive.
+OSV_SCOPE="${OSV_SCOPE:-${H_OSV:-off}}"
+OSV_NPM_SCAN_DIR="${OSV_NPM_SCAN_DIR:-${H_OSVDIR:-$REPO_ROOT}}"
 RELEVANT_RE='.'   # any change at all: a credential can land in any file
-# -------------------------------------------------------------------------------
 
-# Scope modes (SECRET_SCAN_SCOPE):
+# Scope modes (SECRET_SCAN_SCOPE or hooks.secretScan.scope):
 #   worktree (default) — staged, unstaged, and untracked files only (zero cost on read-only turns
 #                        even when the branch is ahead of upstream).
 #   branch             — merge-base '@{upstream}'..HEAD plus untracked files.
 #   tree               — full tracked + untracked tree.
-SCAN_SCOPE="${SECRET_SCAN_SCOPE:-worktree}"
+SCAN_SCOPE="${SECRET_SCAN_SCOPE:-${H_SCOPE:-worktree}}"
 
 changed_paths() {
   local re="$1" base

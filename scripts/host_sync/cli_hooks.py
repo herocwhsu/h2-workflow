@@ -15,6 +15,9 @@ SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
 CLAUDE_EDIT_MATCHER = "Edit|Write|MultiEdit"
 CODEX_EDIT_MATCHER = "apply_patch|file_edit|Edit|Write|MultiEdit"
 AGY_EDIT_MATCHER = "replace_file_content|write_to_file"
+# global-hook.sh keeps its checks within a 280 s budget (H2_HOOK_BUDGET); a hook that outlives
+# its timeout is dropped without a word, so this stays above that budget.
+GLOBAL_STOP_TIMEOUT = 300
 
 
 def _quote_path(path: pathlib.Path) -> str:
@@ -240,7 +243,7 @@ def reconcile_grouped_cli_hooks(
             "Stop",
             lambda c, a=agent: is_global_hook_cmd(c, a, "stop"),
             format_global_hook_cmd(global_hook_script, agent, "stop"),
-            timeout=120,
+            timeout=GLOBAL_STOP_TIMEOUT,
         ):
             any_changed = True
         if agent == "claude":
@@ -401,7 +404,7 @@ def reconcile_agy_hooks(
                 {
                     "type": "command",
                     "command": format_global_hook_cmd(global_hook_script, "agy", "stop"),
-                    "timeout": 120,
+                    "timeout": GLOBAL_STOP_TIMEOUT,
                 }
             ],
         }
