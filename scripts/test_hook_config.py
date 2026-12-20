@@ -101,7 +101,7 @@ class TestHookCfg(unittest.TestCase):
             (repo / "link").symlink_to("/tmp")
             res = cfg("get", "checkov", str(repo))
             self.assertEqual(res.returncode, 2, res.stdout)
-            self.assertIn("outside the repo", res.stderr)
+            self.assertIn("symlink", res.stderr)
 
     def test_bad_glob_and_bad_types_are_refused(self) -> None:
         self.check({"checkov": {"include": ["/abs/**"]}}, 2)
@@ -138,12 +138,79 @@ class TestHookCfg(unittest.TestCase):
             self.assertIn("H_ENABLED=1", res.stdout)
             self.assertIn("merge-base version", res.stdout)
 
-    def test_a_config_introduced_this_turn_applies(self) -> None:
+    def test_a_config_added_this_turn_waits_for_the_push(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = make_repo(td, {"hooks": {"checkov": {}}}, commit_harness=False)
             res = cfg("get", "checkov", str(repo))
-            self.assertIn("H_PRESENT=1", res.stdout)
-            self.assertIn("H_NOTE=''", res.stdout)
+            self.assertIn("H_PRESENT=0", res.stdout)
+            self.assertIn("merge-base version", res.stdout)
+
+    def test_a_config_committed_this_turn_still_waits_for_the_push(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {}}}, commit_harness=False)
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "config")
+            self.assertIn("H_PRESENT=0", cfg("get", "checkov", str(repo)).stdout)
+
+    def test_secret_scan_cannot_be_switched_off_by_a_new_block(self) -> None:
+        for base in (None, {"verify": ["true"]}):
+            with self.subTest(base=base), tempfile.TemporaryDirectory() as td:
+                repo = make_repo(td, base)
+                (repo / "agent-harness.json").write_text(json.dumps({"hooks": {"secretScan": {"enabled": False}}}), encoding="utf-8")
+                self.assertIn("H_ENABLED=1", cfg("get", "secretScan", str(repo)).stdout)
+
+    def test_a_symlinked_harness_file_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, None)
+            (repo / "real.json").write_text("{}", encoding="utf-8")
+            (repo / "agent-harness.json").symlink_to("real.json")
+            self.assertEqual(cfg("get", "checkov", str(repo)).returncode, 2)
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "link")
+            git(repo, "push", "-q")
+            self.assertIn("symlink", cfg("get", "checkov", str(repo)).stderr)
+
+    def test_dir_spellings_normalise(self) -> None:
+        for n, spelling in enumerate(("./apps", "apps/../apps", "apps//", "apps/.")):
+            with self.subTest(spelling=spelling), tempfile.TemporaryDirectory() as td:
+                repo = make_repo(td, {"hooks": {"checkov": {"dir": spelling}}})
+                res = subprocess.run(["python3", str(HOOKS / "hookcfg.py"), "match", "checkov", str(repo)],
+                                     input="apps/k8s/p.yaml\n", capture_output=True, text=True)
+                self.assertEqual(res.stdout.split(), ["apps/k8s/p.yaml"])
+
+    def test_dir_through_an_in_repo_symlink_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {"dir": "inlink"}}})
+            (repo / "apps").mkdir()
+            (repo / "inlink").symlink_to("apps")
+            res = cfg("get", "checkov", str(repo))
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("symlink", res.stderr)
+
+    def test_verify_commands_may_be_added_but_not_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"verify": ["a", "b"]})
+            (repo / "agent-harness.json").write_text(json.dumps({"verify": ["true", "b", "c"]}), encoding="utf-8")
+            res = cfg("verify-cmds", str(repo))
+            self.assertEqual(res.stdout.split("\n")[:-1], ["a", "b", "true", "c"])
+            (repo / "agent-harness.json").unlink()
+            self.assertEqual(cfg("verify-cmds", str(repo)).stdout.split("\n")[:-1], ["a", "b"])
+
+    def test_base_is_the_pushed_commit_while_the_branch_is_ahead(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, None)
+            pushed = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            (repo / "a.txt").write_text("x", encoding="utf-8")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "local")
+            self.assertEqual(cfg("base", str(repo)).stdout.strip(), pushed)
+
+    def test_base_without_an_upstream_is_head(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, None)
+            git(repo, "branch", "--unset-upstream")
+            head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            self.assertEqual(cfg("base", str(repo)).stdout.strip(), head)
 
 
 class TestCheckovGuard(unittest.TestCase):
@@ -165,7 +232,12 @@ class TestCheckovGuard(unittest.TestCase):
 
     def test_configured_scans_dir_with_baseline_and_skips(self) -> None:
         repo = make_repo(self.td.name, {"hooks": {"checkov": {"dir": "apps", "include": ["apps/**/*.yaml"]}}},
-                         {"apps/a/deploy.yaml": "a: 1\n", "apps/.checkov.baseline": "{}"})
+                         {"apps/.checkov.baseline": "{}"})
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "baseline")
+        git(repo, "push", "-q")
+        (repo / "apps/a").mkdir()
+        (repo / "apps/a/deploy.yaml").write_text("a: 1\n", encoding="utf-8")
         res = run_hook("checkov-guard.sh", repo, self.bin())
         self.assertEqual(res.returncode, 0, res.stderr)
         args = self.log.read_text()
@@ -225,6 +297,12 @@ class TestPlaceholderGuard(unittest.TestCase):
             self.assertEqual(self.edit(repo, "other/b.yaml").returncode, 0)
             self.assertEqual(self.edit(repo, "svc/fixtures/c.yaml").returncode, 0)
 
+    def test_a_file_name_starting_with_a_dash_is_still_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"placeholder": {}}}, {"-x.yaml": "host: 10.1.2.3\n"})
+            payload = json.dumps({"tool_input": {"file_path": str(repo / "-x.yaml")}})
+            self.assertEqual(run_hook("placeholder-guard.sh", repo, stdin=payload).returncode, 2)
+
     def test_credential_and_comment_handling(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = make_repo(td, {"hooks": {"placeholder": {}}},
@@ -233,6 +311,63 @@ class TestPlaceholderGuard(unittest.TestCase):
             res = self.edit(repo, "b.yaml")
             self.assertEqual(res.returncode, 2)
             self.assertIn("credential", res.stderr)
+
+
+class TestScope(unittest.TestCase):
+    def test_non_ascii_and_odd_names_are_in_the_change_set(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {"dir": "apps"}}},
+                             {"apps/k8s/部署.yaml": "a: 1\n", "apps/k8s/with space.yaml": "a: 1\n"})
+            bindir = fake_bin(td, "checkov", 'echo "$@" >> "$LOG"\nexit 0\n')
+            res = run_hook("checkov-guard.sh", repo, bindir, extra_env={"LOG": str(pathlib.Path(td) / "log")})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("nothing in scope", res.stdout)
+
+    def test_secret_in_a_non_ascii_file_name_is_scanned(self) -> None:
+        if not shutil.which("gitleaks"):
+            self.skipTest("gitleaks not installed")
+        fake_pat = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, None, {"設定.env": f"TOKEN={fake_pat}\n"})
+            res = run_hook("secret-scan.sh", repo)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+
+    def test_deep_paths_do_not_blow_up_the_matcher(self) -> None:
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {"include": ["*/*/*/*/*/*/*/*/*/*/x"] * 50}}})
+            deep = "/".join(["a"] * 500) + "/y.yaml\n"
+            start = time.time()
+            subprocess.run(["python3", str(HOOKS / "hookcfg.py"), "match", "checkov", str(repo)],
+                           input=deep, capture_output=True, text=True)
+            self.assertLess(time.time() - start, 5)
+
+
+class TestCheckovBaseline(unittest.TestCase):
+    def test_a_baseline_written_this_turn_is_not_used(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {}}}, {".checkov.baseline": '{"old": 1}'})
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "baseline")
+            git(repo, "push", "-q")
+            (repo / ".checkov.baseline").write_text('{"whitelisted": 1}', encoding="utf-8")
+            (repo / "x.yaml").write_text("a: 1\n", encoding="utf-8")
+            log = pathlib.Path(td) / "seen"
+            bindir = fake_bin(td, "checkov", 'while [[ $# -gt 0 ]]; do [[ $1 == --baseline ]] && cat "$2" > "$LOG"; shift; done\nexit 0\n')
+            res = run_hook("checkov-guard.sh", repo, bindir, extra_env={"LOG": str(log)})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(log.read_text(), '{"old": 1}')
+            self.assertIn("changed in this turn", res.stderr)
+
+    def test_no_baseline_works_under_the_system_bash(self) -> None:
+        if not os.path.exists("/bin/bash"):
+            self.skipTest("no /bin/bash")
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {}}}, {"x.yaml": "a: 1\n"})
+            bindir = fake_bin(td, "checkov", "exit 0\n")
+            env = {**ENV, "PATH": f"{bindir}:{ENV['PATH']}"}
+            res = subprocess.run(["/bin/bash", str(HOOKS / "checkov-guard.sh")], cwd=repo, text=True, capture_output=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
 class TestVerifyGate(unittest.TestCase):
@@ -276,6 +411,14 @@ class TestVerifyGate(unittest.TestCase):
             again = run_hook("verify-gate.sh", repo, stdin=json.dumps({"session_id": "s1", "stop_hook_active": True}))
             self.assertEqual(again.returncode, 0)
             self.assertIn("NOT verified", again.stdout)
+
+    def test_a_turn_cannot_drop_or_replace_the_verify_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, self.harness(["exit 3"]), {"a.txt": "x\n"})
+            (repo / "agent-harness.json").write_text(json.dumps(self.harness(["true"])), encoding="utf-8")
+            self.assertEqual(run_hook("verify-gate.sh", repo, stdin="{}").returncode, 2)
+            (repo / "agent-harness.json").unlink()
+            self.assertEqual(run_hook("verify-gate.sh", repo, stdin="{}").returncode, 2)
 
     def test_global_hook_never_runs_verify_by_itself(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -341,6 +484,37 @@ class TestDeadline(unittest.TestCase):
             self.assertFalse(marker.exists(), "a child outlived its deadline")
 
 
+class TestDeadlineSignals(unittest.TestCase):
+    def test_killing_deadline_py_stops_its_check_too(self) -> None:
+        import signal
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            marker = pathlib.Path(td) / "alive"
+            proc = subprocess.Popen(["python3", str(HOOKS / "deadline.py"), "30", "bash", "-c",
+                                     f"trap '' TERM; (sleep 5; touch {marker}) & sleep 30"])
+            time.sleep(1)
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=20), 128 + signal.SIGTERM)
+            time.sleep(5)
+            self.assertFalse(marker.exists(), "the check outlived the hook that was killed")
+
+
+class TestMissingHarnessFile(unittest.TestCase):
+    def test_deleting_agent_harness_json_does_not_switch_a_gate_off(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {}}}, {"x.yaml": "a: 1\n"})
+            (repo / "agent-harness.json").unlink()
+            res = cfg("get", "checkov", str(repo))
+            self.assertIn("H_PRESENT=1", res.stdout)
+            self.assertIn("merge-base version", res.stdout)
+
+    def test_removing_the_hooks_block_does_not_either(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {}}}, {"x.yaml": "a: 1\n"})
+            (repo / "agent-harness.json").write_text("{}", encoding="utf-8")
+            self.assertIn("H_PRESENT=1", cfg("get", "checkov", str(repo)).stdout)
+
+
 class TestGlobalHookBudget(unittest.TestCase):
     def test_stop_runs_checkov_for_a_configured_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -372,6 +546,24 @@ class TestGlobalHookBudget(unittest.TestCase):
             res = subprocess.run(["bash", str(HOOKS / "global-hook.sh"), "claude", "stop"], cwd="/",
                                  input=json.dumps({"cwd": str(repo)}), text=True, capture_output=True, env=env)
             self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+
+    def test_a_malformed_budget_falls_back_instead_of_skipping_everything(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {}}}, {"x.yaml": "a: 1\n"})
+            bindir = fake_bin(td, "checkov", 'echo "FAILED for resource: r"\nexit 1\n')
+            for value in ("1e3", "abc", ""):
+                with self.subTest(value=value):
+                    env = {**ENV, "PATH": f"{bindir}:{ENV['PATH']}", "H2_HOOK_BUDGET": value}
+                    res = subprocess.run(["/bin/bash", str(HOOKS / "global-hook.sh"), "claude", "stop"], cwd=repo,
+                                         input="{}", text=True, capture_output=True, env=env)
+                    self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+
+    def test_a_leading_zero_budget_is_decimal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {}}}, {"x.yaml": "a: 1\n"})
+            res = subprocess.run(["/bin/bash", str(HOOKS / "global-hook.sh"), "claude", "stop"], cwd=repo,
+                                 input="{}", text=True, capture_output=True, env={**ENV, "H2_HOOK_BUDGET": "08"})
+            self.assertNotIn("too great", res.stderr)
 
     def test_an_exhausted_budget_skips_loudly(self) -> None:
         with tempfile.TemporaryDirectory() as td:

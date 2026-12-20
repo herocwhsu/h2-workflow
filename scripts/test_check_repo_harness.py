@@ -102,7 +102,16 @@ class TestCheckRepoHarness(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = json.dumps({"hooks": {"verify": {"deadline": 90}, "checkov": {"dir": "."}}})
             repo = _repo(pathlib.Path(td), "hk2", {"agent-harness.json": cfg})
-            self.assertNotIn("hooks block", _check(repo).stdout)
+            res = _check(repo)
+            self.assertNotIn("hooks", res.stdout)
+            self.assertEqual(res.returncode, 0, res.stdout)
+
+    def test_hooks_as_a_list_is_still_the_legacy_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repo(pathlib.Path(td), "hk3", {"agent-harness.json": json.dumps({"hooks": ["x"]})})
+            res = _check(repo)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("legacy key 'hooks'", res.stdout)
 
     def test_retired_path_in_active_file_fails_but_history_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -48,19 +48,24 @@ def segment_match(pat: str, name: str) -> bool:
     return p == len(pat)
 
 
-def segments_match(pats: list, parts: list) -> bool:
-    """`**` spans zero or more segments (one or more when last); a table, not backtracking."""
-    np_, ns = len(pats), len(parts)
-    ok = [[False] * (ns + 1) for _ in range(np_ + 1)]
-    ok[np_][ns] = True
-    for i in range(np_ - 1, -1, -1):
-        for j in range(ns, -1, -1):
-            if pats[i] == "**":
-                ok[i][j] = (j < ns and (ok[i][j + 1] or ok[i + 1][j + 1])) if i == np_ - 1 else (
-                    ok[i + 1][j] or (j < ns and ok[i][j + 1]))
+def prefix_match(pats: list, parts: list, depth: int) -> bool:
+    """True when the pattern matches parts[:k] whole, for some 1 <= k <= depth. `**` spans zero or more
+    segments (one or more when last). One forward table for every k: linear in the path depth."""
+    np_ = len(pats)
+    prev = [True] + [False] * depth  # pats[:0] matches parts[:0] only
+    for i in range(1, np_ + 1):
+        pat = pats[i - 1]
+        cur = [False] * (depth + 1)
+        for j in range(depth + 1):
+            if pat == "**":
+                if i < np_:
+                    cur[j] = prev[j] or (j > 0 and cur[j - 1])
+                else:
+                    cur[j] = j > 0 and (prev[j - 1] or cur[j - 1])
             else:
-                ok[i][j] = j < ns and ok[i + 1][j + 1] and segment_match(pats[i], parts[j])
-    return ok[0][0]
+                cur[j] = j > 0 and prev[j - 1] and segment_match(pat, parts[j - 1])
+        prev = cur
+    return any(prev[1:])
 
 
 def compile_pattern(pat: str) -> tuple[list, bool, bool]:
@@ -82,7 +87,7 @@ def matches(rel: str, compiled: list[tuple[list, bool, bool]]) -> bool:
     for segs, anchored, dir_only in compiled:
         depth = len(parts) - 1 if dir_only else len(parts)
         if anchored:
-            if any(segments_match(segs, parts[:k]) for k in range(1, depth + 1)):
+            if prefix_match(segs, parts, depth):
                 return True
         elif any(segment_match(segs[0], part) for part in parts[:depth]):
             return True

@@ -53,7 +53,7 @@ def check_harness(repo: pathlib.Path) -> tuple[list[str], list[str]]:
     if not isinstance(cfg, dict):
         return ["agent-harness.json: not a JSON object"], infos
     for key in LEGACY_KEYS:
-        if key in cfg:
+        if key in cfg and not (key == "hooks" and isinstance(cfg[key], dict)):
             errors.append(f"agent-harness.json: legacy key '{key}' (agent-skills-setup schema)")
     skills = cfg.get("skills")
     if skills is not None:

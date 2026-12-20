@@ -13,7 +13,7 @@ Generic checks live here; a repo keeps only what is its own. Repo settings are t
 | `checkov-guard.sh` | stop | user-level | `hooks.checkov` exists |
 | `verify-gate.sh` | stop | **the repo**, through a shim | `hooks.verify` exists |
 
-`sync-host.py` registers `global-hook.sh <claude|codex|agy> <edit|stop>` once per user. The Pi gate (`extensions/harness-gates.ts`) runs the same scripts from the same file.
+`sync-host.py` registers `global-hook.sh <claude|codex|agy> <edit|stop>` once per user. The Pi gate (`extensions/harness-gates.ts`) runs `semgrep-runner.sh`, `checkov-guard.sh` and `secret-scan.sh` from the same file, plus the repo's `verify` commands; it has no edit-time hook besides the shell syntax check, so `placeholder-guard.sh` does not run there.
 
 `verify-gate.sh` is never run by the user-level hook: it executes the `verify` commands the repo declares, and a user-level hook running commands from any cloned repo would bypass the agent's own trust prompt. The repo opts in by wiring it itself, with its own timeout:
 
@@ -46,13 +46,13 @@ exec bash "$gate"
 }
 ```
 
-- `include` / `exclude` are the same gitignore-style globs as `semgrep.include` (`*`, `?`, `**` as a whole segment, a trailing `/`); an invalid one is an error, never a silent mismatch. Defaults: `verify` every path, `checkov` and `placeholder` every YAML file (under `dir` for checkov).
+- `include` / `exclude` are the same gitignore-style globs as `semgrep.include` (`*`, `?`, `**` as a whole segment, a trailing `/`); an invalid one is an error, never a silent mismatch. A pattern without a `/` matches at any depth (`init.sh` also matches `a/init.sh`); there is no way to anchor to the root. Defaults: `verify` every path, `checkov` and `placeholder` every YAML file (under `dir` for checkov).
 - `verify.deadline` (seconds, default 100): the time its commands get. Keep it below the timeout in the repo's hook registration: a hook that times out does not block, so on a deadline the gate blocks once itself ("NOT verified") and lets a second try pass with a warning.
-- `checkov.dir`, `baseline`, `osvDir`: repo-relative paths that must stay inside the repo (a symlink out is refused). `baseline` defaults to `<dir>/.checkov.baseline`; `skipChecks` defaults to `CKV_K8S_8, _9, _10, _28`.
+- `checkov.dir`, `baseline`, `osvDir`: repo-relative paths, normalised, that must stay inside the repo and go through no symlink. `baseline` defaults to `<dir>/.checkov.baseline`; `skipChecks` defaults to `CKV_K8S_8, _9, _10, _28`.
 - `secretScan.scope`: `worktree` (default: staged, unstaged and untracked files), `branch` (everything since the merge-base with upstream, so a session cannot commit a secret and then stop), `tree`. `osv`: `off` (default), `npm`, `recursive`. `SECRET_SCAN_SCOPE`, `OSV_SCOPE` and `OSV_NPM_SCAN_DIR` in the environment win over the file.
 - An unknown key, a wrong type, a newer `schema` or a path outside the repo makes the hook exit 2 with the reason: a typo cannot switch a gate off. `check-repo-harness.py` reports the same errors.
 
-**A turn cannot weaken its own gate.** `agent-harness.json` is repo content the agent can edit. When its `hooks` block differs from the one at the merge-base with upstream, the merge-base block is used (with a note) until the change is pushed. A block that is new in this turn applies at once, since there is nothing to weaken.
+**A turn cannot weaken its own gate.** `agent-harness.json` is repo content the agent can edit, delete or commit. The hooks read it as of the merge-base with upstream (else `origin/HEAD`, else `HEAD`), so a change takes effect once it is pushed, and a working copy that differs gets a note. This holds for the `hooks` block, for the `checkov` baseline (read from the merge-base as well, so a turn cannot whitelist its own findings) and for the `verify` commands: the merge-base list always runs, and commands the turn adds run too. A repo whose branch has no upstream and no `origin/HEAD` is measured against `HEAD`, so a commit made during the turn counts as already checked; give the branch an upstream. `agent-harness.json` must not be a symlink. The Pi gate runs the `verify` commands from the working copy, without this protection.
 
 ## Time
 

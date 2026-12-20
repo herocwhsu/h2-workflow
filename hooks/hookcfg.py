@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """Per-repo settings for the shared hooks: the `hooks` block of <repo>/agent-harness.json.
 
-  hookcfg.py get   <name> <repo>   shell assignments (H_*) for the hook
-  hookcfg.py match <name> <repo>   stdin: repo-relative paths; stdout: those the hook covers
+  hookcfg.py get        <name> <repo>   shell assignments (H_*) for the hook
+  hookcfg.py match [-z] <name> <repo>   stdin: repo-relative paths (NUL-separated with -z); stdout: those the hook covers
+  hookcfg.py verify-cmds <repo>         the commands verify-gate runs
+  hookcfg.py base <repo>                the commit the turn is measured against (empty: none)
+  hookcfg.py show <repo> <path>         <path> as of that commit (exit 1 if absent there)
 
 Names: checkov, placeholder, verify, secretScan. A hook other than secretScan runs only when its
 block exists (opt-in); `"enabled": false` turns it off. An unknown key, a wrong type or a path
 outside the repo exits 2 with the reason, so a typo cannot silently disable a gate.
 
-The file belongs to the repo and the agent can edit it mid-turn. When its `hooks` block differs from
-the one at the merge-base (same chain as semgrep-runner), the merge-base block is used and a note
-says so: a turn cannot weaken its own gate, and a change takes effect once it is committed and pushed.
+The file belongs to the repo and the agent can edit it mid-turn, so what applies is the file as of the
+merge-base (upstream, else origin/HEAD, else HEAD): a turn cannot weaken its own gate by deleting it,
+editing it or committing a change, and a change takes effect once it is pushed. A working copy that
+differs gets a note. Only a repo with no commit at all reads the working copy.
 """
 import json
+import os
 import pathlib
 import shlex
 import subprocess
@@ -53,37 +58,82 @@ def merge_base(repo: pathlib.Path) -> str:
     return head.stdout.strip() if head.returncode == 0 else ""
 
 
-def hooks_block(text: str, where: str):
+def parse(text: str, where: str):
     try:
         cfg = json.loads(text)
     except ValueError as exc:
         raise ConfigError(f"{where} is not valid JSON: {exc}")
-    block = cfg.get("hooks") if isinstance(cfg, dict) else None
+    if not isinstance(cfg, dict):
+        raise ConfigError(f"{where} is not a JSON object")
+    return cfg
+
+
+def hooks_of(cfg, where: str):
+    block = (cfg or {}).get("hooks")
     if block is not None and not isinstance(block, dict):
         raise ConfigError(f"{where}: hooks must be an object")
     return block
 
 
-def load(repo: pathlib.Path):
-    """(effective hooks block or None, note)"""
+def configs(repo: pathlib.Path):
+    """(working copy or None, merge-base copy or None, merge-base commit)"""
     path = repo / "agent-harness.json"
-    if not path.is_file():
-        return None, ""
-    try:
-        work = hooks_block(path.read_text(encoding="utf-8"), "agent-harness.json")
-    except OSError as exc:
-        raise ConfigError(f"cannot read agent-harness.json: {exc}")
+    if path.is_symlink():
+        raise ConfigError("agent-harness.json must not be a symlink")
+    work = None
+    if path.is_file():
+        try:
+            work = parse(path.read_text(encoding="utf-8"), "agent-harness.json")
+        except OSError as exc:
+            raise ConfigError(f"cannot read agent-harness.json: {exc}")
     base = merge_base(repo)
+    old = None
     if base:
+        tree = git(repo, "ls-tree", base, "--", "agent-harness.json").stdout
+        if tree.startswith("120000"):
+            raise ConfigError("agent-harness.json must not be a symlink")
         shown = git(repo, "show", f"{base}:agent-harness.json")
         if shown.returncode == 0:
-            try:
-                old = hooks_block(shown.stdout, "agent-harness.json at the merge-base")
-            except ConfigError:
-                old = None
-            if old is not None and old != work:
-                return old, "hooks config changed in this turn; using the merge-base version until it is pushed"
-    return work, ""
+            old = parse(shown.stdout, "agent-harness.json at the merge-base")
+    return work, old, base
+
+
+def load(repo: pathlib.Path):
+    """(effective hooks block or None, note)"""
+    work, old, base = configs(repo)
+    if not base:
+        return hooks_of(work, "agent-harness.json"), ""
+    block = hooks_of(old, "agent-harness.json at the merge-base")
+    if hooks_of(work, "agent-harness.json") != block:
+        return block, "agent-harness.json hooks differ from the merge-base; using the merge-base version until the change is pushed"
+    return block, ""
+
+
+def verify_commands(repo: pathlib.Path) -> list:
+    """The merge-base `verify` list plus commands the turn added: a turn can tighten, not loosen."""
+    work, old, base = configs(repo)
+    lists = []
+    for cfg in ((old, work) if base else (work,)):
+        value = (cfg or {}).get("verify", [])
+        if not isinstance(value, list) or not all(isinstance(c, str) for c in value):
+            raise ConfigError("verify must be a list of strings")
+        lists.append(value)
+    out = list(lists[0])
+    out += [c for c in lists[-1] if c not in out]
+    return out
+
+
+def clean_path(value, where: str, repo: pathlib.Path) -> str:
+    """A normalised repo-relative path that stays inside the repo and goes through no symlink."""
+    if not isinstance(value, str) or not value.strip() or value.startswith(("/", "-")):
+        raise ConfigError(f"{where} must be a repo-relative path")
+    root = os.path.realpath(repo)
+    lexical = os.path.normpath(os.path.join(root, value))
+    if lexical != root and not lexical.startswith(root + os.sep):
+        raise ConfigError(f"{where} {value!r} is outside the repo")
+    if os.path.realpath(lexical) != lexical:
+        raise ConfigError(f"{where} {value!r} goes through a symlink")
+    return os.path.relpath(lexical, root)
 
 
 def clean(name: str, raw, repo: pathlib.Path) -> dict:
@@ -103,11 +153,7 @@ def clean(name: str, raw, repo: pathlib.Path) -> dict:
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_DEADLINE:
                 raise ConfigError(f"{where} must be an integer from 1 to {MAX_DEADLINE} (seconds)")
         elif kind == "path":
-            if not isinstance(value, str) or not value.strip() or value.startswith(("/", "-")):
-                raise ConfigError(f"{where} must be a repo-relative path")
-            target = (repo / value).resolve()
-            if not target.is_relative_to(repo.resolve()):
-                raise ConfigError(f"{where} {value!r} is outside the repo")
+            value = clean_path(value, where, repo)
         elif kind == "globs":
             try:
                 value = pathglob.validate(value, where)
@@ -165,7 +211,7 @@ def cmd_get(name: str, repo: pathlib.Path) -> int:
     lines.append(sh("H_ENABLED", 0 if present is None or present.get("enabled") is False else 1))
     rootdir = cfg.get("dir", ".")
     lines.append(sh("H_DIR", (repo / rootdir).resolve()))
-    lines.append(sh("H_BASELINE", (repo / cfg.get("baseline", f"{rootdir}/.checkov.baseline")).resolve()))
+    lines.append(sh("H_BASELINE", cfg.get("baseline") or os.path.normpath(os.path.join(rootdir, ".checkov.baseline"))))
     lines.append(sh("H_SKIP", ",".join(cfg.get("skipChecks", DEFAULT_SKIP))))
     lines.append(sh("H_DEADLINE", cfg.get("deadline", 0)))
     lines.append(sh("H_SCOPE", cfg.get("scope", "")))
@@ -175,27 +221,49 @@ def cmd_get(name: str, repo: pathlib.Path) -> int:
     return 0
 
 
-def cmd_match(name: str, repo: pathlib.Path) -> int:
+def cmd_match(name: str, repo: pathlib.Path, nul: bool) -> int:
     cfg, _ = effective(name, repo)
     cfg = cfg or {}
     inc = [pathglob.compile_pattern(p) for p in includes(name, cfg)]
     exc = [pathglob.compile_pattern(p) for p in cfg.get("exclude", [])]
-    for line in sys.stdin.read().splitlines():
+    data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+    for line in data.split("\0" if nul else "\n"):
         if line and pathglob.matches(line, inc) and not (exc and pathglob.matches(line, exc)):
-            print(line)
+            sys.stdout.buffer.write(line.encode("utf-8", "surrogateescape") + b"\n")
     return 0
 
 
 def main(argv: list) -> int:
-    if len(argv) != 4 or argv[1] not in ("get", "match"):
-        print(__doc__, file=sys.stderr)
-        return 2
+    args = argv[1:]
     try:
-        repo = pathlib.Path(argv[3]).resolve()
-        return (cmd_get if argv[1] == "get" else cmd_match)(argv[2], repo)
+        if args[:1] == ["get"] and len(args) == 3:
+            return cmd_get(args[1], pathlib.Path(args[2]).resolve())
+        if args[:1] == ["match"] and len(args) in (3, 4):
+            nul = args[1] == "-z"
+            rest = args[2:] if nul else args[1:]
+            if len(rest) == 2:
+                return cmd_match(rest[0], pathlib.Path(rest[1]).resolve(), nul)
+        if args[:1] == ["verify-cmds"] and len(args) == 2:
+            for cmd in verify_commands(pathlib.Path(args[1]).resolve()):
+                print(cmd)
+            return 0
+        if args[:1] == ["base"] and len(args) == 2:
+            print(merge_base(pathlib.Path(args[1]).resolve()))
+            return 0
+        if args[:1] == ["show"] and len(args) == 3:
+            repo = pathlib.Path(args[1]).resolve()
+            base = merge_base(repo)
+            shown = subprocess.run(["git", "-C", str(repo), "show", f"{base}:{args[2]}"],
+                                   capture_output=True) if base else None
+            if shown is None or shown.returncode != 0:
+                return 1
+            sys.stdout.buffer.write(shown.stdout)
+            return 0
     except ConfigError as exc:
         print(f"hookcfg: {exc}", file=sys.stderr)
         return 2
+    print(__doc__, file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

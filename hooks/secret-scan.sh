@@ -31,15 +31,16 @@ SCAN_SCOPE="${SECRET_SCAN_SCOPE:-${H_SCOPE:-worktree}}"
 changed_paths() {
   local re="$1" base
   if [[ "$SCAN_SCOPE" == branch ]]; then
-    base=$(git -C "$REPO_ROOT" merge-base '@{upstream}' HEAD 2>/dev/null || echo HEAD)
+    base=$(python3 "$HERE/hookcfg.py" base "$REPO_ROOT" 2>/dev/null) || base=""
+    [[ -n "$base" ]] || base=HEAD
     {
-      git -C "$REPO_ROOT" diff --name-only "$base" 2>/dev/null || true
-      git -C "$REPO_ROOT" ls-files --others --exclude-standard 2>/dev/null || true
+      git -c core.quotePath=false -C "$REPO_ROOT" diff --name-only "$base" 2>/dev/null || true
+      git -c core.quotePath=false -C "$REPO_ROOT" ls-files --others --exclude-standard 2>/dev/null || true
     } | grep -E "$re" | sort -u || true
   else
     {
-      git -C "$REPO_ROOT" diff --name-only HEAD 2>/dev/null || true
-      git -C "$REPO_ROOT" ls-files --others --exclude-standard 2>/dev/null || true
+      git -c core.quotePath=false -C "$REPO_ROOT" diff --name-only HEAD 2>/dev/null || true
+      git -c core.quotePath=false -C "$REPO_ROOT" ls-files --others --exclude-standard 2>/dev/null || true
     } | grep -E "$re" | sort -u || true
   fi
 }

@@ -89,6 +89,7 @@ fi
 # outlives it is dropped silently, with the checks behind it. Each check gets a deadline inside
 # the budget instead; the longest needed is 150 s.
 budget="${H2_HOOK_BUDGET:-280}"
+[[ "$budget" =~ ^[0-9]+$ ]] && budget=$((10#$budget)) || budget=280
 started=$SECONDS
 cap_of() {
   case "$1" in
@@ -99,7 +100,7 @@ cap_of() {
 within() { # <hook> <command...>: the command under the hook's deadline
   local h="$1" secs; shift
   if [[ "$event" == edit ]]; then
-    secs=60
+    secs=45
   else
     secs=$(( budget - (SECONDS - started) - 10 ))
     [[ "$secs" -le "$(cap_of "$h")" ]] || secs=$(cap_of "$h")

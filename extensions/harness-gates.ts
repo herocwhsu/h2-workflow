@@ -43,7 +43,6 @@ interface AgentHarnessConfig {
 		args?: string[];
 	};
 	verify?: string[];
-	hooks?: { checkov?: { enabled?: boolean } };
 }
 
 interface RepoHarness {
@@ -135,8 +134,9 @@ async function runVerifySuite(
 		}
 	}
 
-	const alreadyRunsCheckov = commands.some((cmd) => /\bcheckov\b/.test(cmd));
-	if (!alreadyRunsCheckov && harness.config.hooks?.checkov && harness.config.hooks.checkov.enabled !== false) {
+	// Always run it: the script skips itself unless hooks.checkov is configured, and reads the
+	// merge-base copy of agent-harness.json, which a turn must not be able to weaken.
+	{
 		const bundledCheckov = path.resolve(
 			path.dirname(fileURLToPath(import.meta.url)),
 			"..",

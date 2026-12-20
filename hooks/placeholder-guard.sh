@@ -24,10 +24,10 @@ rel="${abs#"$(cd "$REPO_ROOT" && pwd -P)"/}"
 [[ -n "$(printf '%s\n' "$rel" | python3 "$here/hookcfg.py" match placeholder "$REPO_ROOT")" ]] || exit 0
 
 cd "$REPO_ROOT"
-if git ls-files --error-unmatch "$rel" &>/dev/null; then
+if git ls-files --error-unmatch -- "$rel" &>/dev/null; then
   added=$(git diff -U0 HEAD -- "$rel" 2>/dev/null | grep '^+[^+]' | cut -c2- || true)
 else
-  added=$(cat "$rel")
+  added=$(cat -- "$rel")
 fi
 added=$(echo "$added" | grep -vE '^[[:space:]]*#' || true)
 [[ -z "$added" ]] && exit 0

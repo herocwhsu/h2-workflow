@@ -20,24 +20,42 @@ def main() -> int:
     if not cmd:
         return 2
     proc = subprocess.Popen(cmd, start_new_session=True)
+    got: list = []
+
+    def on_signal(signum, _frame):
+        got.append(signum)
+        raise KeyboardInterrupt
+
+    # The agent killing the hook at its own timeout must not leave the check running on its own.
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, on_signal)
     try:
         return proc.wait(timeout=seconds) & 255
     except subprocess.TimeoutExpired:
         pass
     except KeyboardInterrupt:
-        pass
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError):
-            break
-        try:
-            proc.wait(timeout=5)
-            break
-        except subprocess.TimeoutExpired:
-            continue
+        stop_group(proc)
+        return 128 + (got[0] if got else signal.SIGINT)
+    stop_group(proc)
     print(f"{os.path.basename(cmd[-1])}: no result after {seconds}s, so this check did NOT run to the end", file=sys.stderr)
     return 1
+
+
+def stop_group(proc: subprocess.Popen) -> None:
+    """TERM the group, then KILL whatever ignored it (also grandchildren once the leader is gone)."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=2)
+    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 if __name__ == "__main__":

@@ -19,13 +19,24 @@ load_cfg() {
 }
 
 # changed_paths <name>: files the turn changed that hooks.<name> covers. Measured against the
-# merge-base with upstream, NOT HEAD: gating on uncommitted changes alone lets a session commit a
-# broken tree, stop, and skip every check. No upstream falls back to HEAD.
+# merge-base (hookcfg.py base), NOT HEAD: gating on uncommitted changes alone lets a session commit
+# a broken tree, stop, and skip every check. NUL-separated all the way, so odd file names count.
 changed_paths() {
+  set -o pipefail
   local base
-  base=$(git -C "$REPO_ROOT" merge-base '@{upstream}' HEAD 2>/dev/null || echo HEAD)
+  base=$(python3 "$HOOK_LIB_DIR/hookcfg.py" base "$REPO_ROOT") || return 1
+  [[ -n "$base" ]] || base=HEAD
   {
-    git -C "$REPO_ROOT" diff --name-only "$base" 2>/dev/null || true
-    git -C "$REPO_ROOT" ls-files --others --exclude-standard 2>/dev/null || true
-  } | sort -u | python3 "$HOOK_LIB_DIR/hookcfg.py" match "$1" "$REPO_ROOT"
+    git -c core.quotePath=false -C "$REPO_ROOT" diff -z --name-only "$base" -- 2>/dev/null || true
+    git -c core.quotePath=false -C "$REPO_ROOT" ls-files -z --others --exclude-standard 2>/dev/null || true
+  } | python3 "$HOOK_LIB_DIR/hookcfg.py" match -z "$1" "$REPO_ROOT"
+}
+
+# scoped_paths <name>: SCOPED = changed_paths; a failure to list them blocks instead of reading as "nothing changed".
+# shellcheck disable=SC2034  # SCOPED is read by the hook that sources this
+scoped_paths() {
+  SCOPED=$(changed_paths "$1") || {
+    echo "$1: could not list this turn's changes; the check did not run" >&2
+    exit 2
+  }
 }

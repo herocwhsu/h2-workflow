@@ -28,17 +28,14 @@ session=$(sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "
 again=""
 grep -qE '"stop_hook_active"[[:space:]]*:[[:space:]]*true' "$hook_input" && again=1
 [[ -n "$again" && -f "$timed_out" && "$(cat "$timed_out")" == "$session" ]] || rm -f "$timed_out"
-[[ -f agent-harness.json ]] || { echo "  SKIP  verify: no agent-harness.json"; exit 0; }
-if [[ -z "$(changed_paths verify)" ]]; then
+scoped_paths verify
+if [[ -z "$SCOPED" ]]; then
   echo "  SKIP  verify: turn changed nothing it covers"
   exit 0
 fi
 
-cmds=$(python3 -c '
-import json,sys
-for c in json.load(open("agent-harness.json")).get("verify", []):
-    print(c)
-' 2>/dev/null)
+# The merge-base list plus commands this turn added: a turn cannot drop the checks it must pass.
+cmds=$(python3 "$here/hookcfg.py" verify-cmds "$REPO_ROOT") || { echo "verify: cannot read the verify commands (see above); the tree is NOT verified" >&2; exit 2; }
 [[ -n "$cmds" ]] || { echo "  SKIP  verify: no verify commands in agent-harness.json"; exit 0; }
 
 out_file=$(mktemp); results=$(mktemp)
