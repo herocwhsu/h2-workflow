@@ -33,10 +33,11 @@ changed_list() {
   local base=HEAD
   if [[ "$SCAN_SCOPE" == branch ]]; then
     base=$(python3 "$HERE/hookcfg.py" base "$REPO_ROOT" 2>/dev/null) || base=""
-    if [[ -z "$base" || "$base" == "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null)" ]]; then
+    if ! git -C "$REPO_ROOT" rev-parse -q --verify '@{upstream}' >/dev/null 2>&1 \
+      && ! git -C "$REPO_ROOT" rev-parse -q --verify origin/HEAD >/dev/null 2>&1; then
       echo "  NOTE  branch scope without an upstream is measured against HEAD: set an upstream" >&2
-      base=HEAD
     fi
+    [[ -n "$base" ]] || base=HEAD
   fi
   git -c core.quotePath=false -C "$REPO_ROOT" diff -z --name-only "$base" -- 2>/dev/null || true
   git -c core.quotePath=false -C "$REPO_ROOT" ls-files -z --others --exclude-standard 2>/dev/null || true
