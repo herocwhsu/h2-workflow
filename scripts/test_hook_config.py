@@ -364,6 +364,15 @@ class TestGlobalHookBudget(unittest.TestCase):
                                  input="{}", text=True, capture_output=True, env=env)
             self.assertNotIn("FAILED for resource", res.stderr)
 
+    def test_a_job_can_check_another_repo_by_its_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"checkov": {}}}, {"x.yaml": "a: 1\n"})
+            bindir = fake_bin(td, "checkov", 'echo "FAILED for resource: r"\nexit 1\n')
+            env = {**ENV, "PATH": f"{bindir}:{ENV['PATH']}"}
+            res = subprocess.run(["bash", str(HOOKS / "global-hook.sh"), "claude", "stop"], cwd="/",
+                                 input=json.dumps({"cwd": str(repo)}), text=True, capture_output=True, env=env)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+
     def test_an_exhausted_budget_skips_loudly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = make_repo(td, {"hooks": {"checkov": {}}}, {"x.yaml": "a: 1\n"})

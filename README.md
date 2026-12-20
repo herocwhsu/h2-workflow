@@ -83,6 +83,7 @@ Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts`
 
 - [Host setup, credentials and uninstall](docs/host-setup.md)
 - [Per-repo `agent-harness.json`](docs/agent-harness.md): verify commands, skills, Semgrep scope
+- [Shared hooks](docs/hooks.md): what runs where, per-repo settings, inherit and override
 - [Subagents](docs/subagents.md): model allocation, usage limits, the read-only sandbox
 - [Outside agents](docs/outside-agents.md): runners, what each purpose may do, ordering, sandbox flow
 - [Kiro gateways](docs/kiro-gateways.md): install, update, uninstall

@@ -19,6 +19,7 @@ import sys
 H2_ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORK_SKILLS = H2_ROOT / "skills" / "work"
 SEMGREP_RUNNER = H2_ROOT / "hooks" / "semgrep-runner.sh"
+HOOKCFG = H2_ROOT / "hooks" / "hookcfg.py"
 
 LEGACY_KEYS = ("harness", "hooks", "skill_packs")
 RETIRED_PATH_RE = re.compile(r"\.agent-skills-setup|/pi-workflow/")
@@ -72,6 +73,13 @@ def check_harness(repo: pathlib.Path) -> tuple[list[str], list[str]]:
         if res.returncode != 0:
             detail = (res.stderr.strip() or res.stdout.strip()).splitlines()
             errors.append(f"agent-harness.json: semgrep block rejected: {detail[-1] if detail else res.returncode}")
+    if "hooks" in cfg:
+        for name in ("checkov", "placeholder", "verify", "secretScan"):
+            res = subprocess.run(["python3", str(HOOKCFG), "get", name, str(repo)], text=True, capture_output=True)
+            if res.returncode != 0:
+                detail = res.stderr.strip().splitlines()
+                errors.append(f"agent-harness.json: hooks block rejected: {detail[-1] if detail else res.returncode}")
+                break
     return errors, infos
 
 

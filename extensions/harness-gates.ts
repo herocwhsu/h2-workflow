@@ -43,6 +43,7 @@ interface AgentHarnessConfig {
 		args?: string[];
 	};
 	verify?: string[];
+	hooks?: { checkov?: { enabled?: boolean } };
 }
 
 interface RepoHarness {
@@ -130,6 +131,22 @@ async function runVerifySuite(
 				warnings.push(`semgrep did not run: ${res.output.slice(0, 200)}`);
 			} else if (!res.ok) {
 				return { ok: false, failedCmd: bundledSemgrep, exitCode: res.exitCode, output: res.output };
+			}
+		}
+	}
+
+	const alreadyRunsCheckov = commands.some((cmd) => /\bcheckov\b/.test(cmd));
+	if (!alreadyRunsCheckov && harness.config.hooks?.checkov && harness.config.hooks.checkov.enabled !== false) {
+		const bundledCheckov = path.resolve(
+			path.dirname(fileURLToPath(import.meta.url)),
+			"..",
+			"hooks",
+			"checkov-guard.sh",
+		);
+		if (fs.existsSync(bundledCheckov)) {
+			const res = await runCommand(`bash "${bundledCheckov}"`, harness.rootDir, signal, 150_000);
+			if (!res.ok) {
+				return { ok: false, failedCmd: bundledCheckov, exitCode: res.exitCode, output: res.output };
 			}
 		}
 	}

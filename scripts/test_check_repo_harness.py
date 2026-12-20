@@ -89,6 +89,21 @@ class TestCheckRepoHarness(unittest.TestCase):
             self.assertIn("semgrep", res.stdout)
             self.assertIn("invalid args", res.stdout)
 
+    def test_hooks_block_rejected_by_hookcfg_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = json.dumps({"hooks": {"verify": {"deadline": "soon"}}})
+            repo = _repo(pathlib.Path(td), "hk", {"agent-harness.json": cfg})
+            res = _check(repo)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("hooks block rejected", res.stdout)
+            self.assertIn("deadline", res.stdout)
+
+    def test_valid_hooks_block_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = json.dumps({"hooks": {"verify": {"deadline": 90}, "checkov": {"dir": "."}}})
+            repo = _repo(pathlib.Path(td), "hk2", {"agent-harness.json": cfg})
+            self.assertNotIn("hooks block", _check(repo).stdout)
+
     def test_retired_path_in_active_file_fails_but_history_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _repo(pathlib.Path(td), "refs", {
