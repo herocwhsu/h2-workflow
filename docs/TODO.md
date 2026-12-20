@@ -17,8 +17,11 @@ Handover list for the next session. Remove an item when it is done.
 
 ## Next improvements (ranked)
 
-1. **C11, shared hooks: cut over hangar and atelier.** h2-workflow now has `checkov-guard`, `placeholder-guard`, `verify-gate` and a configurable `secret-scan` (see [hooks.md](hooks.md)); the repos still run their own copies. Order: push h2-workflow, `pi update --extensions` (the user-level hooks run the installed copy), then per repo in one commit: add the `hooks` block to `agent-harness.json` (hangar: `verify` include list + `deadline` 540, `checkov`, `secretScan.scope=branch`, semgrep `include`; atelier: `checkov.dir=apps`, `placeholder.include=["*/deploy/k8s/*"]`, `secretScan.scope=branch` + `osv=npm` + `osvDir=apps`, `verify.deadline=100`), replace `verify-gate.sh` with the 4-line shim from hooks.md, delete the other copies and their wiring in `.claude/settings.json`, `.codex/hooks.json`, `.agents/hooks.json`, slim `scripts/test-hooks.sh`, update hangar's `docs/hooks.md`. The config applies only once pushed (merge-base rule), so push the config before removing the wiring, or the gates are off in between. Then drop `semgrep-guard.sh`.
-   - Not done yet: the Pi gate keys on the working copy of `agent-harness.json` and does not run `placeholder-guard`; a gate for a second repo edited through `--add-dir` in hangar's `auto-fix.sh` / `grype-scan.sh` (`echo '{"cwd": "<repo>"}' | bash hooks/global-hook.sh claude stop` after the agent ends); the hook timeouts of Codex and agy are unmeasured (Claude Code accepts at least 1500 s).
+1. **Shared hooks, remaining gaps** (the cut-over of hangar and atelier is done, see [hooks.md](hooks.md)):
+   - The Pi gate keys on the working copy of `agent-harness.json` (deleting it skips Pi's gates; its `verify` is not read from the merge-base) and does not run `placeholder-guard`.
+   - A gate for a second repo edited through `--add-dir` in hangar's `auto-fix.sh` / `grype-scan.sh`: run `echo '{"cwd": "<repo>"}' | bash hooks/global-hook.sh claude stop` after the agent ends.
+   - Codex and agy hook timeouts are unmeasured (Claude Code accepts at least 1500 s); `GLOBAL_STOP_TIMEOUT` is 300 for all three.
+   - `scripts/run-tests.py` failed once in about five runs, in a module not identified; suspect the `pgrep`-based timing tests in `test_hook_config.py` under parallel load.
 2. **Smaller items.**
    - The typecheck in `scripts/test_ts_units.py` skips without `tsc` (repo `node_modules/.bin` or `PATH`); install it on each host, e.g. `npm i --no-save --no-package-lock typescript@5`.
    - `polish-input` pads its entry with a fixed 1: Pi 1.10 does not pass `outputPad` to entry renderers.
