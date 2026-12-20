@@ -586,6 +586,10 @@ class TestDeadline(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertEqual(res.stdout, "hi")
 
+    def test_a_child_killed_by_a_signal_reports_128_plus_it(self) -> None:
+        res = self.run_deadline("5", "bash", "-c", "kill -TERM $$")
+        self.assertEqual(res.returncode, 143)
+
     def test_kills_the_whole_group_after_the_deadline(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             marker = pathlib.Path(td) / "alive"

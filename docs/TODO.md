@@ -12,7 +12,7 @@ Handover list for the next session. Remove an item when it is done.
 
 - `/agents` lists each role's model, the host-models cache and usage limits, and no `kiro-claude` on a host without the Kiro key.
 - Reviewer problems seen on this host, not yet investigated:
-  - `reviewer-edge` (subagent on `antigravity/gemini-4-neon`) twice returned an empty answer.
+  - `reviewer-edge` (subagent on `antigravity/gemini-4-neon`) returned an empty answer once in a parallel pair on 2026-12-19; later runs fell back to a Claude model and answered. Not reproduced.
   - `outside_agent` reviews on `agy:gemini` with `allowExec` stopped on `tool refused` (see `~/.pi/agent/state/outside-agent-runs.jsonl`).
 
 ## Next improvements (ranked)

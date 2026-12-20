@@ -30,13 +30,17 @@ def main() -> int:
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, on_signal)
     try:
-        return proc.wait(timeout=seconds) & 255
+        code = proc.wait(timeout=seconds)
+        return 128 - code if code < 0 else code & 255  # killed by signal N: 128+N, as a shell reports it
     except subprocess.TimeoutExpired:
         pass
     except KeyboardInterrupt:
         stop_group(proc)
         return 128 + (got[0] if got else signal.SIGINT)
-    stop_group(proc)
+    try:
+        stop_group(proc)
+    except KeyboardInterrupt:  # a signal landed before stop_group could ignore them
+        stop_group(proc)
     print(f"{os.path.basename(cmd[-1])}: no result after {seconds}s, so this check did NOT run to the end", file=sys.stderr)
     return 1
 
