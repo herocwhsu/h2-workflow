@@ -32,6 +32,8 @@ A portable **Pi package** (no Pi fork required) that brings a lean, model-agnost
 
 ## Quick Start on Any Host (macOS / Linux)
 
+Node 24 or newer is required (default it with `volta install node@24`, `nvm alias default 24` or your package manager): the extensions use regex modifiers that Node 22 rejects, and `langfuse-trace.ts` fails to load there.
+
 ```bash
 # 1. Install Pi (if not installed)
 curl -fsSL https://pi.dev/install.sh | sh
@@ -77,7 +79,7 @@ External skills stay pinned to a commit, so a plain update never pulls unreviewe
 
 Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts` also auto-applies updates on the next Pi startup.
 
-`python3 scripts/sync-host.py --doctor` lists the optional tools the hooks and agents use (gitleaks, osv-scanner, semgrep, shellcheck, node, tsc, the macOS sandbox), what each one is needed for, and exits 1 if any is missing.
+`python3 scripts/sync-host.py --doctor` lists the optional tools the hooks and agents use (gitleaks, osv-scanner, semgrep, shellcheck, node 24+, tsc, the macOS sandbox), what each one is needed for, and exits 1 if any is missing.
 
 ## Documentation
 

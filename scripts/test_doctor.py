@@ -15,7 +15,7 @@ class TestDoctor(unittest.TestCase):
     def test_reports_each_missing_tool_with_what_needs_it(self) -> None:
         present = {"gitleaks", "node", "sandbox-exec"}
         checks = diagnose(which=lambda name: f"/bin/{name}" if name in present else None, platform="darwin",
-                          repo_dir=pathlib.Path("/nonexistent"))
+                          repo_dir=pathlib.Path("/nonexistent"), node_version=lambda: (24, 0, 0))
         by_name = {c.name: c for c in checks}
         self.assertTrue(by_name["gitleaks"].ok)
         self.assertFalse(by_name["semgrep"].ok)
@@ -26,17 +26,33 @@ class TestDoctor(unittest.TestCase):
         self.assertIn("MISSING  semgrep", report)
         self.assertIn("ok       gitleaks", report)
 
+    def test_node_older_than_24_is_missing(self) -> None:
+        def node(version: tuple[int, int, int]):
+            checks = diagnose(which=lambda name: f"/bin/{name}", platform="darwin", node_version=lambda: version)
+            return next(c for c in checks if c.name == "node")
+
+        self.assertFalse(node((22, 22, 2)).ok)
+        self.assertIn("24", node((22, 22, 2)).detail)
+        self.assertTrue(node((24, 24, 0)).ok)
+        self.assertTrue(node((25, 0, 0)).ok)
+
+    def test_node_missing_is_reported_without_probing_a_version(self) -> None:
+        checks = diagnose(which=lambda name: None if name == "node" else f"/bin/{name}", platform="darwin",
+                          node_version=lambda: self.fail("must not probe a missing node"))
+        self.assertFalse(next(c for c in checks if c.name == "node").ok)
+
     def test_tsc_in_the_checkout_counts(self) -> None:
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             tsc = pathlib.Path(td) / "node_modules" / ".bin" / "tsc"
             tsc.parent.mkdir(parents=True)
             tsc.write_text("")
-            checks = diagnose(which=lambda name: None, platform="darwin", repo_dir=pathlib.Path(td))
+            checks = diagnose(which=lambda name: None, platform="darwin", repo_dir=pathlib.Path(td),
+                              node_version=lambda: (24, 0, 0))
             self.assertTrue(next(c for c in checks if c.name == "tsc").ok)
 
     def test_sandbox_is_missing_off_macos(self) -> None:
-        checks = diagnose(which=lambda name: f"/bin/{name}", platform="linux")
+        checks = diagnose(which=lambda name: f"/bin/{name}", platform="linux", node_version=lambda: (24, 0, 0))
         sandbox = next(c for c in checks if c.name == "sandbox")
         self.assertFalse(sandbox.ok)
         self.assertIn("macOS", sandbox.detail)
