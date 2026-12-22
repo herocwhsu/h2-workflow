@@ -1,6 +1,6 @@
 ---
 name: ups
-description: Configure NUT for APC UPS: 60-second power-loss → graceful shutdown + battery longevity settings. Subcommands: setup, status, battery-health, battery-replace, test-shutdown, remove.
+description: "Configure NUT for APC UPS: 60-second power-loss → graceful shutdown + battery longevity settings. Subcommands: setup, status, battery-health, battery-replace, test-shutdown, remove."
 ---
 
 # infra/ups
