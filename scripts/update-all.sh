@@ -78,17 +78,8 @@ PY
   version_row claude "$(cli_current claude)" "$(npm_latest @anthropic-ai/claude-code)"
   version_row codex "$(cli_current codex)" "$(npm_latest @openai/codex)"
   version_row agy "$(cli_current agy)" ""
-  local kiro_out kiro_cur kiro_latest=""
-  kiro_cur="$(cli_current kiro-cli)"
-  if [[ -n "$kiro_cur" ]]; then
-    kiro_out="$(run_timeout 60 kiro-cli update --check </dev/null 2>&1 || true)"
-    kiro_latest="$(grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' <<<"$kiro_out" | grep -vxF "$kiro_cur" | head -n1)"
-    if [[ -z "$kiro_latest" ]] && grep -qi "you are on the current version" <<<"$kiro_out"; then
-      kiro_latest="$kiro_cur"
-    fi
-  fi
-  version_row kiro-cli "$kiro_cur" "$kiro_latest"
-  echo "   (agy has no way to query its latest version; run \`agy update\` to check)"
+  version_row kiro-cli "$(cli_current kiro-cli)" ""
+  echo "   (agy and kiro-cli have no way to query their latest version; run \`agy update\` / \`kiro-cli update\` to check)"
 }
 
 update_clis() {
@@ -100,7 +91,13 @@ update_clis() {
       codex) run_timeout 600 codex update </dev/null ;;
       agy) run_timeout 600 agy update </dev/null ;;
       kiro-cli) run_timeout 600 kiro-cli update --non-interactive </dev/null ;;
-    esac || { echo "!! $c update failed" >&2; rc=1; }
+    esac || {
+      echo "!! $c update failed" >&2; rc=1
+      # kiro-cli replaces its .app bundle, which macOS blocks without App Management (never prompted over SSH).
+      if [[ "$c" == kiro-cli && "$(uname)" == Darwin ]]; then
+        echo "   hint: grant App Management to your terminal (or to /usr/libexec/sshd-keygen-wrapper over SSH) in System Settings > Privacy & Security, or run \`kiro-cli update\` from a local Terminal" >&2
+      fi
+    }
   done
   return $rc
 }

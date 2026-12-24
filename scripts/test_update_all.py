@@ -179,24 +179,33 @@ class TestUpdateAllScript(unittest.TestCase):
         self.assertNotIn("claude update", calls)
         self.assertNotIn("codex update", calls)
 
-    def test_check_preserves_prereleases_and_detects_kiro_updates(self):
+    def test_check_preserves_prereleases(self):
         self.fake_clis()
         (self.bin / "claude").write_text('#!/bin/sh\n[ "$1" = --version ] && { echo "1.0.0-beta.1 (Claude Code)"; exit 0; }\n')
         (self.bin / "claude").chmod(0o755)
-        (self.bin / "kiro-cli").write_text(
-            '#!/bin/sh\n[ "$1" = --version ] && { echo "kiro-cli 1.0.0"; exit 0; }\necho "Current version: 1.0.0"\necho "Latest version: 1.2.0"\n'
-        )
-        (self.bin / "kiro-cli").chmod(0o755)
         npm = self.bin / "npm"
         npm.write_text('#!/bin/sh\n[ "$1" = view ] && echo 1.0.0\n')
         npm.chmod(0o755)
         r, _ = self.run_script("--check")
         claude_line = next(l for l in r.stdout.splitlines() if l.strip().startswith("claude "))
-        kiro_line = next(l for l in r.stdout.splitlines() if l.strip().startswith("kiro-cli "))
         self.assertIn("1.0.0-beta.1", claude_line)
         self.assertIn("UPDATE AVAILABLE", claude_line)
-        self.assertIn("1.2.0", kiro_line)
-        self.assertIn("UPDATE AVAILABLE", kiro_line)
+
+    def test_check_reports_kiro_latest_as_unknown_without_running_its_updater(self):
+        self.fake_clis()
+        r, calls = self.run_script("--check")
+        kiro_line = next(l for l in r.stdout.splitlines() if l.strip().startswith("kiro-cli "))
+        self.assertEqual(kiro_line.split()[1:3], ["1.0.0", "?"])
+        self.assertFalse(any(c.startswith("kiro-cli") for c in calls), calls)
+
+    def test_failed_kiro_update_on_macos_points_to_app_management(self):
+        self.fake_clis(failing=("kiro-cli",))
+        uname = self.bin / "uname"
+        uname.write_text("#!/bin/sh\necho Darwin\n")
+        uname.chmod(0o755)
+        r, _ = self.run_script("--clis")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("App Management", r.stderr)
 
     def test_check_marks_missing_tools_and_unreachable_registry(self):
         r, _ = self.run_script("--check")
