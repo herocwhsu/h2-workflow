@@ -190,6 +190,7 @@ CATALOG_FILE="$LIB_DIR/../../catalog.json"
 PATCH_FILE="$LIB_DIR/patches/kiro-gateway-system-role.patch"
 PATCH_FILE_NAMESPACE="$LIB_DIR/patches/kiro-gateway-namespace-tools.patch"
 PATCH_FILE_TOOLINDEX="$LIB_DIR/patches/kiro-gateway-toolcall-index.patch"
+PATCH_FILE_PRICING="$LIB_DIR/patches/kiro-gateway-pricing.patch"
 PATCH_FILE_TELEMETRY="$LIB_DIR/patches/kiro-gateway-telemetry.patch"
 
 catalog_model() {
@@ -205,19 +206,28 @@ catalog_model() {
   echo "$fallback"
 }
 
-# _require_fix <label> <file> <marker-regex> <patch-file>
+# _require_fix <label> <file> <marker-regex> <patch-file> [extra-marker-regex ...]
 #
-# One tracked fix: assert its marker is present, else apply the patch and assert
-# again. Aborts loudly rather than building from known-broken code. Kept as a
-# helper because there are several of these and bash 3.2 has no associative
+# One tracked fix: assert all markers are present, else apply the patch and
+# assert again. Aborts loudly rather than building from known-broken code. Kept
+# as a helper because there are several of these and bash 3.2 has no associative
 # arrays to table-drive them.
 _require_fix() {
   local label="$1" file="$2" marker="$3" patch="$4"
+  shift 4
+  local extra_markers=("$@")
   local repo; repo="$(build_path)"
 
   [[ -f "$file" ]] || die "Cannot find $file — is the build path a kiro-gateway checkout?"
 
-  if grep -Eq "$marker" "$file"; then
+  local all_present=1 m
+  for m in "$marker" "${extra_markers[@]+"${extra_markers[@]}"}"; do
+    if ! grep -Eq "$m" "$file"; then
+      all_present=0
+      break
+    fi
+  done
+  if [[ "$all_present" -eq 1 ]]; then
     echo "Fix-guard: $label present."
     return 0
   fi
@@ -229,7 +239,9 @@ _require_fix() {
   else
     die "$label patch will not apply cleanly to $repo — aborting before build. Resolve manually."
   fi
-  grep -Eq "$marker" "$file" || die "Fix-guard: $label still absent after patch — aborting."
+  for m in "$marker" "${extra_markers[@]+"${extra_markers[@]}"}"; do
+    grep -Eq "$m" "$file" || die "Fix-guard: $label still absent after patch — aborting."
+  done
   echo "Fix-guard: $label patch applied."
   return 0
 }
@@ -275,10 +287,17 @@ fix_guard() {
     '^\s*assistant_tool_calls: Dict\[int' \
     "$PATCH_FILE_TOOLINDEX"
 
+  _require_fix "pricing suffix stripping and helium rule" \
+    "$repo/kiro/pricing.py" \
+    '^def _strip_effort_suffixes\(' \
+    "$PATCH_FILE_PRICING"
+
   _require_fix "telemetry normalization and OTLP fields" \
     "$repo/kiro/telemetry.py" \
     '^def canonicalize_model_name\(' \
-    "$PATCH_FILE_TELEMETRY"
+    "$PATCH_FILE_TELEMETRY" \
+    '^def _langfuse_response_ok\(' \
+    '^def _redact_error_window\('
 }
 
 # Expand a leading ~ to $HOME and make absolute.
@@ -369,6 +388,10 @@ start_container() {
   local data_dir; data_dir=$(kiro_data_dir)
   [[ -d "$data_dir" ]] || die "kiro data dir not found: $data_dir. Run Kiro CLI once, then retry."
   prepare_logs_dir "$sha" || return 1
+  local catalog_mount=()
+  if [[ -f "$CATALOG_FILE" ]]; then
+    catalog_mount=(-v "$CATALOG_FILE:/app/catalog.json:ro")
+  fi
   docker run -d \
     --name "$CONTAINER_NAME" \
     --restart unless-stopped \
@@ -377,6 +400,7 @@ start_container() {
     --env-file "$HOME/.env.kiro-gateway" \
     -v "${data_dir}:${CONTAINER_KIRO_DIR}:ro" \
     -v "$HOME/kiro-gateway-logs:/app/debug_logs" \
+    "${catalog_mount[@]+"${catalog_mount[@]}"}" \
     "kiro-gateway:$sha" \
     python main.py || return 1
   echo "Started $CONTAINER_NAME (kiro-gateway:$sha)"
@@ -429,20 +453,30 @@ render_env_file() {
   # umask scoped to a subshell so it doesn't leak to the rest of the script.
   ( umask 077
     printf 'PROXY_API_KEY=%s\nKIRO_CLI_DB_FILE=%s\nFIRST_TOKEN_TIMEOUT=240\nSTREAMING_READ_TIMEOUT=600\nSQLITE_READONLY=true\nFAKE_REASONING=false\nWEB_SEARCH_ENABLED=false\nDEFAULT_MAX_INPUT_TOKENS=1000000\n' "$key" "$db" > "$envf"
+    if [[ -f "$CATALOG_FILE" ]]; then
+      printf 'PRICING_CATALOG_FILE=/app/catalog.json\n' >> "$envf"
+    fi
     local lf_env="${LANGFUSE_ENV_FILE:-$HOME/.pi/agent/langfuse.env}"
     if [[ -f "$lf_env" ]]; then
-      local lf_host lf_pk lf_sk lf_cf_id lf_cf_secret lf_mode
+      local lf_host lf_pk lf_sk lf_cf_id lf_cf_secret lf_mode lf_skip
       lf_host=$(awk -F= '/^LANGFUSE_HOST=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
       lf_pk=$(awk -F= '/^LANGFUSE_PUBLIC_KEY=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
       lf_sk=$(awk -F= '/^LANGFUSE_SECRET_KEY=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
       lf_cf_id=$(awk -F= '/^CF_ACCESS_CLIENT_ID=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
       lf_cf_secret=$(awk -F= '/^CF_ACCESS_CLIENT_SECRET=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
       lf_mode=$(awk -F= '/^LANGFUSE_API_MODE=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
+      if [[ -n "${LANGFUSE_SKIP_CLIENTS+x}" ]]; then
+        lf_skip="$LANGFUSE_SKIP_CLIENTS"
+      elif grep -q '^LANGFUSE_SKIP_CLIENTS=' "$lf_env"; then
+        lf_skip=$(awk -F= '/^LANGFUSE_SKIP_CLIENTS=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
+      else
+        lf_skip="pi,claude-cli,codex,health-probe"
+      fi
       if [[ -n "$lf_host" && -n "$lf_pk" && -n "$lf_sk" ]]; then
         lf_host="${lf_host/localhost/host.docker.internal}"
         lf_host="${lf_host/127.0.0.1/host.docker.internal}"
         printf 'LANGFUSE_HOST=%s\nLANGFUSE_PUBLIC_KEY=%s\nLANGFUSE_SECRET_KEY=%s\nLANGFUSE_SKIP_CLIENTS=%s\n' \
-          "$lf_host" "$lf_pk" "$lf_sk" "${LANGFUSE_SKIP_CLIENTS:-pi,claude-cli,codex,health-probe}" >> "$envf"
+          "$lf_host" "$lf_pk" "$lf_sk" "$lf_skip" >> "$envf"
         if [[ -n "$lf_cf_id" && -n "$lf_cf_secret" ]]; then
           printf 'CF_ACCESS_CLIENT_ID=%s\nCF_ACCESS_CLIENT_SECRET=%s\n' "$lf_cf_id" "$lf_cf_secret" >> "$envf"
         fi

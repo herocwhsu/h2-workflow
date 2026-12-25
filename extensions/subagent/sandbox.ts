@@ -4,6 +4,7 @@
 export const DEFAULT_TOOLS = ["read", "bash", "edit", "write"] as const;
 const ALL_BUILTINS = [...DEFAULT_TOOLS, "grep", "find", "ls"] as const;
 const WRITE_TOOLS = ["edit", "write"];
+const READ_ONLY_BUILTINS = new Set(["read", "grep", "find", "ls"]);
 
 function globToRegExp(glob: string): RegExp {
 	const body = glob
@@ -49,6 +50,18 @@ export function needsRepoSandbox(tools: readonly string[] | undefined, field?: s
 	if (field === "readonly-repo") return true;
 	const t = effectiveTools(tools);
 	return t.includes("bash") && !t.some((x) => WRITE_TOOLS.includes(x));
+}
+
+export function isReadOnlyAgent(tools: readonly string[] | undefined, sandbox?: string): boolean {
+	if (sandbox === "readonly-repo") return true;
+	const entries = (tools ?? []).map((t) => t.trim()).filter(Boolean);
+	if (entries.length === 0) return false;
+	for (const entry of entries) {
+		if (entry.startsWith("-")) continue;
+		const name = entry.startsWith("+") ? entry.slice(1) : entry;
+		if (name.includes("*") || !READ_ONLY_BUILTINS.has(name)) return false;
+	}
+	return effectiveTools(entries).every((t) => READ_ONLY_BUILTINS.has(t));
 }
 
 export interface ToolArgs {

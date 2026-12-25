@@ -1,49 +1,8 @@
-diff --git a/kiro/pricing.py b/kiro/pricing.py
-index 13e9363..2f738ec 100644
---- a/kiro/pricing.py
-+++ b/kiro/pricing.py
-@@ -14,7 +14,17 @@ import pathlib
- import re
- from typing import Any, Optional
- 
--_EFFORT_SUFFIX_RE = re.compile(r"(?:-(?:l|m|h|xh|low|medium|high|xhigh)|:(?:low|medium|high|xhigh))$")
-+_EFFORT_SUFFIX_RE = re.compile(
-+    r"(?:-(?:l|m|h|xh|low|medium|high|xhigh|minimal|max|thinking|preview|latest)|:(?:low|medium|high|xhigh|minimal|max|thinking|preview|latest))$"
-+)
-+
-+
-+def _strip_effort_suffixes(model_base: str) -> str:
-+    while True:
-+        stripped = _EFFORT_SUFFIX_RE.sub("", model_base)
-+        if stripped == model_base:
-+            return model_base
-+        model_base = stripped
- 
- DEFAULT_PRICING_RULES: tuple[dict[str, Any], ...] = (
-     {"match": "opus-5.5|opus-5-5", "matchType": "substring", "input": 4.0, "output": 20.0, "cacheRead": 0.2, "cacheWrite": 5.0},
-@@ -25,7 +35,7 @@ DEFAULT_PRICING_RULES: tuple[dict[str, Any], ...] = (
-     {"match": "haiku", "matchType": "substring", "input": 0.8, "output": 4.0, "cacheRead": 0.08, "cacheWrite": 1.0},
-     {"match": "gpt-5|gpt-6", "matchType": "substring", "input": 2.0, "output": 10.0, "cacheRead": 0.2, "cacheWrite": 0.0},
-     {"match": "^gemini-4-hydrogen$", "matchType": "baseRegex", "input": 1.5, "output": 7.5, "cacheRead": 0.075, "cacheWrite": 0.0},
--    {"match": "^gemini-4-(?:argon|carbon|neon)$|^gemini-pro-orchestrator(?:$|[-@])", "matchType": "baseRegex", "input": 2.0, "output": 10.0, "cacheRead": 0.1, "cacheWrite": 0.0},
-+    {"match": "^gemini-(?:4-)?(?:argon|carbon|neon|helium)$|^gemini-pro-orchestrator(?:$|[-@])", "matchType": "baseRegex", "input": 2.0, "output": 10.0, "cacheRead": 0.1, "cacheWrite": 0.0},
-     {"match": "^gemini-3\\.(?:8|7|6)-flash$", "matchType": "baseRegex", "input": 0.75, "output": 3.75, "cacheRead": 0.075, "cacheWrite": 0.75},
-     {"match": "^gemini-3\\.5-flash$", "matchType": "baseRegex", "input": 1.5, "output": 9.0, "cacheRead": 0.15, "cacheWrite": 1.5},
-     {"match": "^gemini-3\\.1-pro", "matchType": "baseRegex", "input": 2.0, "output": 12.0, "cacheRead": 0.2, "cacheWrite": 2.0},
-@@ -92,7 +102,7 @@ def estimate_cost_usd(
-         return 0.0
- 
-     m = (model or "").lower()
--    base = _EFFORT_SUFFIX_RE.sub("", m.rsplit("/", 1)[-1])
-+    base = _strip_effort_suffixes(m.rsplit("/", 1)[-1])
- 
-     for rule in load_pricing_rules(catalog_file):
-         pattern = str(rule.get("match") or "")
 diff --git a/kiro/telemetry.py b/kiro/telemetry.py
-index 9a2be2a..ca2f703 100644
+index 9a2be2a..3068dfd 100644
 --- a/kiro/telemetry.py
 +++ b/kiro/telemetry.py
-@@ -11,7 +11,9 @@ duration, stop reason, errors, client) to:
+@@ -11,13 +11,15 @@ duration, stop reason, errors, client) to:
  import asyncio
  import base64
  import json
@@ -53,7 +12,14 @@ index 9a2be2a..ca2f703 100644
  import threading
  import uuid
  from dataclasses import asdict, dataclass, field
-@@ -27,6 +29,47 @@ from kiro.pricing import estimate_cost_usd
+ from datetime import datetime, timedelta, timezone
+ from pathlib import Path
+-from typing import Any, Dict, Mapping, Optional, Set
++from typing import Any, Callable, Dict, Mapping, Optional, Set
+ 
+ import httpx
+ from loguru import logger
+@@ -27,6 +29,107 @@ from kiro.pricing import estimate_cost_usd
  _FILE_LOCK = threading.Lock()
  _PENDING_TASKS: Set[asyncio.Task] = set()
  _WRITE_WARNED: Set[str] = set()
@@ -72,24 +38,84 @@ index 9a2be2a..ca2f703 100644
 +    )
 +
 +
-+_ERROR_SECRET_PATTERNS = (
-+    re.compile(r"\b(?:sk|pk)-lf-[A-Za-z0-9_-]{8,}"),
-+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
-+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"),
-+    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"),
-+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-+    re.compile(r"([a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s@/]+(?=@)", re.IGNORECASE),
-+    re.compile(r"((?:Proxy-)?Authorization[\"']?\s*:\s*[\"']?(?:(?:Bearer|Basic|Token|Digest)\s+)?)[^\s\"']+", re.IGNORECASE),
-+    re.compile(r"(\bBearer\s+)[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE),
-+    re.compile(r"((?:api[_-]?key|token|secret|passw(?:or)?d)[\"']?\s*[:=]\s*[\"']?)[^\s\"'&,;)]+", re.IGNORECASE),
++_REDACT_MARGIN = 4096
++_UNSAFE_TAIL = 1024
++_SECRET_WORD_RE = re.compile(
++    r"(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|passphrase|credentials?|"
++    r"authorization|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|"
++    r"cookie|session[_-]?id)(?-i:(?![a-z]))",
++    re.IGNORECASE,
++)
++_SHORT_SECRET_SUFFIX_RE = re.compile(r"(?:^|[_.-])_?(?:pass|pwd|auths?)$", re.IGNORECASE)
++_NOT_REDACTED = r"(?!(?:\w+\s+)?<REDACTED>(?:$|[\s\"',;)}&\]\\]))"
++_SK_CONTIGUOUS_RE = re.compile(r"[A-Za-z0-9_]{16}")
++
++
++def _is_secret_field(name: str) -> bool:
++    return bool(_SECRET_WORD_RE.search(name) or _SHORT_SECRET_SUFFIX_RE.search(name))
++
++
++_keep_sk: Callable[[str], bool] = lambda m: not _SK_CONTIGUOUS_RE.search(m[3:])
++_keep_non_secret: Callable[[str], bool] = lambda name: not _is_secret_field(name)
++
++_ERROR_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], Optional[Callable[[str], bool]], int], ...] = (
++    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)"), None, 0),
++    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), None, 0),
++    (re.compile(r"\b(?:sk|pk)-lf-[A-Za-z0-9_-]{8,}"), None, 0),
++    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), _keep_sk, 0),
++    (re.compile(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}"), None, 0),
++    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), None, 0),
++    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), None, 0),
++    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), None, 0),
++    (re.compile(r"\bnpm_[A-Za-z0-9]{30,}"), None, 0),
++    (re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]{10,}"), None, 0),
++    (re.compile(r"\bxapp-[A-Za-z0-9-]{10,}"), None, 0),
++    (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"), None, 0),
++    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), None, 0),
++    (re.compile(r"((?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s@/]+(?=@)", re.IGNORECASE), None, 0),
++    (re.compile(r"([?&](?:key|api[_-]?key|token|access[_-]?token|auth|sig|signature|secret|client[_-]?secret|password)=)[^&\s#\"']+", re.IGNORECASE), None, 0),
++    (re.compile(r"((?:Proxy-)?Authorization[\"']?\s*:\s*[\"']?(?:(?:Bearer|Basic|Token|Digest)\s+)?)[^\s\"']+", re.IGNORECASE), None, 0),
++    (re.compile(r"((?:Set-)?Cookie[\"']?\s*:\s*[\"']?)[^\r\n\"']+", re.IGNORECASE), None, 0),
++    (re.compile(r"(\bBearer\s+)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE), None, 0),
++    (re.compile(r"(\bmachine[ \t]+\S+[ \t][^\n]{0,256}?\bpassword[ \t]+)\S+", re.IGNORECASE), None, 0),
++    (re.compile(r"(\s(?:-u|--user)\s+[\"']?[^\s:\"'`]+:)[^\s\"']+"), None, 0),
++    (re.compile(r"(<([\w.-]+)>)[^<]+(?=</\2>)", re.IGNORECASE), _keep_non_secret, 2),
++    (re.compile(rf"(name:[ \t]*[\"']?(?<![\w.-])([\w.-]+)[\"']?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?value:[ \t]*){_NOT_REDACTED}\S[^\n]*", re.IGNORECASE), _keep_non_secret, 2),
++    (re.compile(rf"^([ \t]*(?:-[ \t]+)?[\"']?([\w.-]+)[\"']?[ \t]*:[ \t]*)(?![|>\{{\[]){_NOT_REDACTED}\S[^\n]*", re.IGNORECASE | re.MULTILINE), _keep_non_secret, 2),
++    (re.compile(rf'((?<![\w.-])([\w.-]+)["\']?\s*[:=](?!=)\s*"){_NOT_REDACTED}[^"\n]+(?=")', re.IGNORECASE), _keep_non_secret, 2),
++    (re.compile(rf"((?<![\w.-])([\w.-]+)[\"']?\s*[:=](?!=)\s*'){_NOT_REDACTED}[^'\n]+(?=')", re.IGNORECASE), _keep_non_secret, 2),
++    (re.compile(rf"((?<![\w.-])([\w.-]+)[\"']?\s*[:=](?!=)\s*){_NOT_REDACTED}[^\s\"'`;&,)}}\]]+", re.IGNORECASE), _keep_non_secret, 2),
++    (re.compile(rf'((?<!\\)\\+"([\w.-]+)\\+"\s*:\s*\\+"){_NOT_REDACTED}[^"\\]+', re.IGNORECASE), _keep_non_secret, 2),
 +)
 +
 +
++def _redact_error_window(text: str, window_limit: int) -> str:
++    truncated = len(text) > window_limit
++    out = text[:window_limit] if truncated else text
++    for pat, keep, name_group in _ERROR_SECRET_PATTERNS:
++        has_group = bool(pat.groups)
++
++        def _replace(
++            m: re.Match[str],
++            _keep: Optional[Callable[[str], bool]] = keep,
++            _has_group: bool = has_group,
++            _name_group: int = name_group,
++        ) -> str:
++            matched = m.group(0)
++            if _keep is not None:
++                arg = m.group(_name_group) if _name_group else matched
++                if _keep(arg):
++                    return matched
++            return f"{m.group(1)}<REDACTED>" if _has_group else "<REDACTED>"
++
++        out = pat.sub(_replace, out)
++    if truncated:
++        return out[: max(0, len(out) - _UNSAFE_TAIL)]
++    return out
++
++
 +def _redact_error_text(error: Any, limit: int = 500) -> str:
-+    text = str(error)
-+    for pat in _ERROR_SECRET_PATTERNS:
-+        text = pat.sub(r"\1<REDACTED>" if pat.groups else "<REDACTED>", text)
-+    return text[:limit]
++    return _redact_error_window(str(error), limit + _REDACT_MARGIN)[:limit]
 +
 +
 +def _normalize_model_ids(model: str) -> tuple[str, str]:
@@ -101,7 +127,7 @@ index 9a2be2a..ca2f703 100644
  
  
  def _utc_now_iso() -> str:
-@@ -105,6 +148,59 @@ def _iso_from_dt(dt: datetime) -> str:
+@@ -105,6 +208,59 @@ def _iso_from_dt(dt: datetime) -> str:
      return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
  
  
@@ -161,7 +187,7 @@ index 9a2be2a..ca2f703 100644
  def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
      trace_id = str(uuid.uuid4())
      gen_id = str(uuid.uuid4())
-@@ -123,7 +219,7 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
+@@ -123,7 +279,7 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
          ttft_clamped = min(float(event.ttft_ms), max(0.0, float(event.duration_ms or 0.0)))
          completion_start_ts = _iso_from_dt(start_dt + timedelta(milliseconds=ttft_clamped))
  
@@ -170,7 +196,7 @@ index 9a2be2a..ca2f703 100644
      level = "ERROR" if event.status_code >= 400 or event.error else "DEFAULT"
  
      tags = [
-@@ -131,13 +227,14 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
+@@ -131,13 +287,14 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
          f"harness:{event.client}",
          f"client:{event.client}",
          f"endpoint:{event.endpoint}",
@@ -187,7 +213,7 @@ index 9a2be2a..ca2f703 100644
      metadata: Dict[str, Any] = {
          "source": "kiro-gateway",
          "endpoint": event.endpoint,
-@@ -161,7 +258,8 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
+@@ -161,7 +318,8 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
      if event.account_id:
          metadata["account_id"] = event.account_id
      if event.error:
@@ -197,7 +223,7 @@ index 9a2be2a..ca2f703 100644
  
      usage_body: Dict[str, Any] = {
          "input": event.input_tokens,
-@@ -180,19 +278,21 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
+@@ -180,19 +338,21 @@ def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
          "startTime": start_ts,
          "endTime": end_ts,
          "level": level,
@@ -220,7 +246,7 @@ index 9a2be2a..ca2f703 100644
          "metadata": metadata,
      }
  
-@@ -206,22 +306,36 @@ def build_langfuse_otlp(event: UsageEvent) -> Dict[str, Any]:
+@@ -206,22 +366,36 @@ def build_langfuse_otlp(event: UsageEvent) -> Dict[str, Any]:
      """Build an OTLP/HTTP JSON payload for Langfuse v4 /api/public/otel/v1/traces."""
      trace_id = uuid.uuid4().hex
      span_id = uuid.uuid4().hex[:16]
@@ -266,7 +292,7 @@ index 9a2be2a..ca2f703 100644
      ]
      if event.truncated:
          tags.append("truncated")
-@@ -230,11 +344,19 @@ def build_langfuse_otlp(event: UsageEvent) -> Dict[str, Any]:
+@@ -230,11 +404,19 @@ def build_langfuse_otlp(event: UsageEvent) -> Dict[str, Any]:
          {"key": "langfuse.observation.type", "value": {"stringValue": "generation"}},
          {"key": "langfuse.trace.name", "value": {"stringValue": f"kiro-gateway:{event.client}"}},
          {"key": "langfuse.trace.tags", "value": {"arrayValue": {"values": [{"stringValue": t} for t in tags]}}},
@@ -287,7 +313,7 @@ index 9a2be2a..ca2f703 100644
          },
          {"key": "langfuse.observation.metadata.source", "value": {"stringValue": "kiro-gateway"}},
          {"key": "langfuse.observation.metadata.endpoint", "value": {"stringValue": event.endpoint}},
-@@ -247,23 +369,29 @@ def build_langfuse_otlp(event: UsageEvent) -> Dict[str, Any]:
+@@ -247,23 +429,29 @@ def build_langfuse_otlp(event: UsageEvent) -> Dict[str, Any]:
              "key": "langfuse.observation.cost_details",
              "value": {"stringValue": json.dumps({"total": cost_usd})},
          })
@@ -328,7 +354,7 @@ index 9a2be2a..ca2f703 100644
              }],
          }]
      }
-@@ -293,7 +421,7 @@ async def emit_langfuse(
+@@ -293,7 +481,7 @@ async def emit_langfuse(
          return False
  
      if skip_clients is None:
@@ -337,7 +363,7 @@ index 9a2be2a..ca2f703 100644
          skip_clients = {item.strip().lower() for item in raw_skip.split(",") if item.strip()}
  
      if event.client.lower() in skip_clients:
-@@ -325,7 +453,10 @@ async def emit_langfuse(
+@@ -325,7 +513,10 @@ async def emit_langfuse(
                  json=payload,
              )
              if resp.status_code < 300:

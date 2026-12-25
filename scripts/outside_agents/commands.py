@@ -193,9 +193,10 @@ def cmd_run(a: argparse.Namespace) -> int:
             )
             # Owner decision 2026-10-20: a fresh context makes a reviewer independent,
             # whatever its model family.
+            run_fam = model_family(resolved_model) if resolved_model else "unknown"
             telemetry._log_outside_run(
                 name=name,
-                family=model_family(model) if model else KINDS[name].family,
+                family=run_fam if run_fam != "unknown" else KINDS[name].family,
                 purpose=a.purpose,
                 caller_family=a.from_,
                 exit_code=0,

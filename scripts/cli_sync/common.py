@@ -88,7 +88,7 @@ SECRET_PATTERNS: tuple[SecretPattern, ...] = (
     (re.compile(rf'((?<![\w.-])([\w.-]+)["\']?\s*[:=](?!=)\s*"){NOT_REDACTED}[^"\n]+(?=")', re.IGNORECASE), _keep_non_secret, 2),
     (re.compile(rf"((?<![\w.-])([\w.-]+)[\"']?\s*[:=](?!=)\s*'){NOT_REDACTED}[^'\n]+(?=')", re.IGNORECASE), _keep_non_secret, 2),
     (re.compile(rf"((?<![\w.-])([\w.-]+)[\"']?\s*[:=](?!=)\s*){NOT_REDACTED}[^\s\"'`;&,)}}\]]+", re.IGNORECASE), _keep_non_secret, 2),
-    (re.compile(rf'(\\+"([\w.-]+)\\+"\s*:\s*\\+"){NOT_REDACTED}[^"\\]+', re.IGNORECASE), _keep_non_secret, 2),
+    (re.compile(rf'((?<!\\)\\+"([\w.-]+)\\+"\s*:\s*\\+"){NOT_REDACTED}[^"\\]+', re.IGNORECASE), _keep_non_secret, 2),
 )
 
 _TMP_ROOTS = (
@@ -227,12 +227,20 @@ def format_payload(value: Any, capture: str) -> Any:
 def format_status_message(value: Any, capture: str, max_chars: int = 500) -> Optional[str]:
     if value is None or capture == "metadata":
         return None
-    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-    text = text.strip()
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if capture == "sanitized":
+            return redact_clip(text, max_chars)
+        return clip_text(text, max_chars)
+    try:
+        payload = redact_value(value, max_chars) if capture == "sanitized" else value
+        text = json.dumps(payload, ensure_ascii=False, default=str).strip()
+    except Exception:
+        return "[unserializable]"
     if not text:
         return None
-    if capture == "sanitized":
-        return redact_clip(text, max_chars)
     return clip_text(text, max_chars)
 
 

@@ -297,7 +297,15 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         env_text = (self.home / ".env.kiro-gateway").read_text()
         self.assertIn("LANGFUSE_SKIP_CLIENTS=pi,claude-cli,codex,health-probe", env_text)
 
-    def _prepare_fake_repo(self, *, with_telemetry_marker: bool) -> pathlib.Path:
+    def _prepare_fake_repo(
+        self,
+        *,
+        with_telemetry_marker: bool,
+        with_pricing_marker: bool | None = None,
+        partial_telemetry: bool = False,
+    ) -> pathlib.Path:
+        if with_pricing_marker is None:
+            with_pricing_marker = with_telemetry_marker
         repo = self.root / "repo"
         kiro = repo / "kiro"
         kiro.mkdir(parents=True, exist_ok=True)
@@ -306,11 +314,22 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
             "def _flatten_tool_namespaces(declarations):\n"
             "    assistant_tool_calls: Dict[int, dict] = {}\n"
         )
-        telemetry_text = (
-            "def canonicalize_model_name(model: str) -> str:\n    return model\n"
-            if with_telemetry_marker
-            else "def build_langfuse_batch(event):\n    return []\n"
+        pricing_text = (
+            "def _strip_effort_suffixes(model_base: str) -> str:\n    return model_base\n"
+            if with_pricing_marker
+            else "def estimate_cost_usd(model, inp, out):\n    return 0.0\n"
         )
+        (kiro / "pricing.py").write_text(pricing_text)
+        if with_telemetry_marker and not partial_telemetry:
+            telemetry_text = (
+                "def canonicalize_model_name(model: str) -> str:\n    return model\n"
+                "def _langfuse_response_ok(resp, use_otel):\n    return True\n"
+                "def _redact_error_window(text, limit):\n    return text\n"
+            )
+        elif partial_telemetry:
+            telemetry_text = "def canonicalize_model_name(model: str) -> str:\n    return model\n"
+        else:
+            telemetry_text = "def build_langfuse_batch(event):\n    return []\n"
         (kiro / "telemetry.py").write_text(telemetry_text)
         return repo
 
@@ -341,13 +360,16 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Fix-guard: telemetry normalization and OTLP fields present.", r.stdout)
+        self.assertIn("Fix-guard: pricing suffix stripping and helium rule present.", r.stdout)
         self.assertFalse(git_log.exists(), "git must not be called when all markers are present")
 
-    def test_fix_guard_applies_telemetry_patch_when_marker_missing(self):
-        repo = self._prepare_fake_repo(with_telemetry_marker=False)
+    def test_fix_guard_applies_split_pricing_and_telemetry_patches(self):
+        repo = self._prepare_fake_repo(with_telemetry_marker=False, with_pricing_marker=False)
         git_log = self.root / "git.calls"
-        patch_path = SCRIPT.parent / "patches" / "kiro-gateway-telemetry.patch"
-        self.assertTrue(patch_path.is_file(), f"missing tracked patch: {patch_path}")
+        pricing_patch = SCRIPT.parent / "patches" / "kiro-gateway-pricing.patch"
+        telemetry_patch = SCRIPT.parent / "patches" / "kiro-gateway-telemetry.patch"
+        self.assertTrue(pricing_patch.is_file(), f"missing tracked patch: {pricing_patch}")
+        self.assertTrue(telemetry_patch.is_file(), f"missing tracked patch: {telemetry_patch}")
         r = self._run_real_fix_guard(
             f"""
             git() {{
@@ -355,8 +377,14 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
               if [[ "$*" == *" apply --check "* ]]; then
                 return 0
               fi
-              if [[ "$*" == *" apply "* ]]; then
+              if [[ "$*" == *"{pricing_patch}"* ]]; then
+                printf 'def _strip_effort_suffixes(model_base: str) -> str:\\n    return model_base\\n' >> "{repo}/kiro/pricing.py"
+                return 0
+              fi
+              if [[ "$*" == *"{telemetry_patch}"* ]]; then
                 printf 'def canonicalize_model_name(model: str) -> str:\\n    return model\\n' >> "{repo}/kiro/telemetry.py"
+                printf 'def _langfuse_response_ok(resp, use_otel):\\n    return True\\n' >> "{repo}/kiro/telemetry.py"
+                printf 'def _redact_error_window(text, limit):\\n    return text\\n' >> "{repo}/kiro/telemetry.py"
                 return 0
               fi
               return 1
@@ -365,14 +393,76 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
             """
         )
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Fix-guard: pricing suffix stripping and helium rule patch applied.", r.stdout)
         self.assertIn("Fix-guard: telemetry normalization and OTLP fields patch applied.", r.stdout)
         calls = git_log.read_text().splitlines()
-        self.assertEqual(len(calls), 2)
-        self.assertIn(f"apply --check {patch_path}", calls[0])
-        self.assertIn(f"apply {patch_path}", calls[1])
+        self.assertEqual(len(calls), 4)
+        self.assertIn(f"apply --check {pricing_patch}", calls[0])
+        self.assertIn(f"apply {pricing_patch}", calls[1])
+        self.assertIn(f"apply --check {telemetry_patch}", calls[2])
+        self.assertIn(f"apply {telemetry_patch}", calls[3])
+
+    def test_fix_guard_detects_partial_telemetry_markers(self):
+        repo = self._prepare_fake_repo(with_telemetry_marker=True, with_pricing_marker=True, partial_telemetry=True)
+        git_log = self.root / "git.calls"
+        telemetry_patch = SCRIPT.parent / "patches" / "kiro-gateway-telemetry.patch"
+        r = self._run_real_fix_guard(
+            f"""
+            git() {{
+              echo "$*" >> "{git_log}"
+              if [[ "$*" == *" apply --check "* ]]; then
+                return 0
+              fi
+              if [[ "$*" == *"{telemetry_patch}"* ]]; then
+                printf 'def _langfuse_response_ok(resp, use_otel):\\n    return True\\n' >> "{repo}/kiro/telemetry.py"
+                printf 'def _redact_error_window(text, limit):\\n    return text\\n' >> "{repo}/kiro/telemetry.py"
+                return 0
+              fi
+              return 1
+            }}
+            fix_guard
+            """
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Fix-guard: pricing suffix stripping and helium rule present.", r.stdout)
+        self.assertIn("Fix-guard: telemetry normalization and OTLP fields patch applied.", r.stdout)
+
+    def test_render_env_file_respects_langfuse_skip_clients_and_catalog_path(self):
+        lf_env = self.home / ".pi" / "agent" / "langfuse.env"
+        lf_env.write_text(
+            "LANGFUSE_HOST=http://localhost:3000\n"
+            "LANGFUSE_PUBLIC_KEY=pk-lf-test\n"
+            "LANGFUSE_SECRET_KEY=sk-lf-test\n"
+            'LANGFUSE_SKIP_CLIENTS="pi,custom-cli"\n'
+        )
+        r = self.run_bash(
+            """
+            read_proxy_key() { echo testkey; }
+            sync_hermes_env_key() { :; }
+            render_env_file
+            """,
+            {"LANGFUSE_ENV_FILE": str(lf_env)},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env_text = (self.home / ".env.kiro-gateway").read_text()
+        self.assertIn("PRICING_CATALOG_FILE=/app/catalog.json", env_text)
+        self.assertIn("LANGFUSE_SKIP_CLIENTS=pi,custom-cli", env_text)
+
+        # Explicit empty caller env must be preserved, not overwritten by default.
+        r_empty = self.run_bash(
+            """
+            read_proxy_key() { echo testkey; }
+            sync_hermes_env_key() { :; }
+            render_env_file
+            """,
+            {"LANGFUSE_ENV_FILE": str(lf_env), "LANGFUSE_SKIP_CLIENTS": ""},
+        )
+        self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+        env_empty = (self.home / ".env.kiro-gateway").read_text()
+        self.assertIn("LANGFUSE_SKIP_CLIENTS=\n", env_empty)
 
     def test_fix_guard_fails_when_telemetry_patch_missing_or_marker_still_absent(self):
-        self._prepare_fake_repo(with_telemetry_marker=False)
+        self._prepare_fake_repo(with_telemetry_marker=False, with_pricing_marker=True)
         # Missing patch file
         r_missing = self._run_real_fix_guard(
             f"""

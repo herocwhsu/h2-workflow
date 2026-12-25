@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { effectiveTools, isInside, needsRepoSandbox, unsandboxedFallback } from "./sandbox.ts";
+import { effectiveTools, isInside, isReadOnlyAgent, needsRepoSandbox, unsandboxedFallback } from "./sandbox.ts";
 
 test("bash without edit/write is sandboxed even when the field is missing or misspelled", () => {
 	assert.equal(needsRepoSandbox(["read", "bash"]), true);
@@ -42,4 +42,14 @@ test("isInside matches path segments, not string prefixes", () => {
 	assert.equal(isInside("/a/repo/x", "/a/repo"), true);
 	assert.equal(isInside("/a/repo", "/a/repo"), true);
 	assert.equal(isInside("/a/repo2", "/a/repo"), false);
+});
+
+test("isReadOnlyAgent allows retrying sandboxed and strictly read-only built-in agents", () => {
+	assert.equal(isReadOnlyAgent(["read", "grep", "find", "ls"]), true);
+	assert.equal(isReadOnlyAgent(["read", "bash"], "readonly-repo"), true);
+	assert.equal(isReadOnlyAgent(["-bash", "-edit", "-write"]), true);
+	assert.equal(isReadOnlyAgent(undefined), false);
+	assert.equal(isReadOnlyAgent(["read", "edit"]), false);
+	assert.equal(isReadOnlyAgent(["read", "mcp_write"]), false);
+	assert.equal(isReadOnlyAgent(["read", "r*"]), false);
 });

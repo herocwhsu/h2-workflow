@@ -1787,6 +1787,18 @@ class TestLegacyRuntime(unittest.TestCase):
         self._sync()
         self.assertEqual(json.loads((self.pi / "credentials.json").read_text()), {"agent-skills-setup:a:u": "1"})
 
+    def test_estimate_cost_usd_effort_suffix_strip_is_linear(self):
+        import time
+
+        from host_sync.catalog import _strip_effort_suffixes, estimate_cost_usd
+
+        self.assertEqual(_strip_effort_suffixes("gemini-4-neon-h-preview"), "gemini-4-neon")
+        adversarial = "-h" * 5000 + "x"
+        t0 = time.perf_counter()
+        estimate_cost_usd(adversarial, 1000, 1000)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        self.assertLess(elapsed_ms, 50.0, f"estimate_cost_usd took {elapsed_ms:.1f} ms on adversarial suffixes")
+
 
 if __name__ == "__main__":
     unittest.main()

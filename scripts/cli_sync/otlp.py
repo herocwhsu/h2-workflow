@@ -403,12 +403,18 @@ def _post_json_batch(
                     return batch_len - n_err, n_err
             elif kind == "otlp":
                 partial = data.get("partialSuccess")
-                if isinstance(partial, dict):
-                    raw_rejected = partial.get("rejectedSpans")
+                if isinstance(partial, dict) and "rejectedSpans" in partial and partial["rejectedSpans"] is not None:
+                    raw_rejected = partial["rejectedSpans"]
+                    if isinstance(raw_rejected, bool):
+                        return 0, batch_len
                     try:
-                        rejected = int(raw_rejected) if raw_rejected is not None and not isinstance(raw_rejected, bool) else 0
+                        rejected = int(raw_rejected)
                     except (TypeError, ValueError):
-                        rejected = 0
+                        return 0, batch_len
+                    if isinstance(raw_rejected, float) and raw_rejected != rejected:
+                        return 0, batch_len
+                    if rejected < 0:
+                        return 0, batch_len
                     if rejected > 0:
                         n_err = min(rejected, batch_len)
                         return batch_len - n_err, n_err
@@ -450,30 +456,41 @@ def post_events(
             )
             sent += s
             failed += f
-            if f == 0 and on_batch_sent is not None:
+            if f > 0:
+                failed += (len(spans) - (i + len(span_batch))) + len(scores)
+                return sent, failed
+            if on_batch_sent is not None:
                 flat_ids = [eid for group in ev_id_groups for eid in group if eid]
                 if flat_ids:
                     on_batch_sent(flat_ids)
 
-        for batch in chunked(scores, BATCH_SIZE):
+        for i in range(0, len(scores), BATCH_SIZE):
+            batch = scores[i : i + BATCH_SIZE]
             s, f = _post_json_batch(
                 f"{cfg['host']}/api/public/ingestion", {"batch": batch}, headers, len(batch), "ingestion", opener=opener
             )
             sent += s
             failed += f
-            if f == 0 and on_batch_sent is not None:
+            if f > 0:
+                failed += len(scores) - (i + len(batch))
+                return sent, failed
+            if on_batch_sent is not None:
                 ids = [str(e["id"]) for e in batch if e.get("id")]
                 if ids:
                     on_batch_sent(ids)
         return sent, failed
 
-    for batch in chunked(events, BATCH_SIZE):
+    for i in range(0, len(events), BATCH_SIZE):
+        batch = events[i : i + BATCH_SIZE]
         s, f = _post_json_batch(
             f"{cfg['host']}/api/public/ingestion", {"batch": batch}, headers, len(batch), "ingestion", opener=opener
         )
         sent += s
         failed += f
-        if f == 0 and on_batch_sent is not None:
+        if f > 0:
+            failed += len(events) - (i + len(batch))
+            return sent, failed
+        if on_batch_sent is not None:
             ids = [str(e["id"]) for e in batch if e.get("id")]
             if ids:
                 on_batch_sent(ids)

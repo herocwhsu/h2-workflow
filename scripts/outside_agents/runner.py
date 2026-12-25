@@ -210,4 +210,6 @@ def run_one(
             return "error", f"cannot re-read git status for {repo}; discarding the result"
         if after != before:
             return "error", f"workspace {repo} changed during {purpose}; discarding the result"
-    return _classify_output(proc.returncode, stdout, stderr)
+    return _classify_output(
+        proc.returncode, stdout, stderr, inspect_rc0_stderr=(KINDS[name].runner == "agy")
+    )

@@ -11,9 +11,9 @@ Handover list for the next session. Remove an item when it is done.
 ## Check after the Pi restart
 
 - `/agents` lists each role's model, the host-models cache and usage limits, and no `kiro-claude` on a host without the Kiro key.
-- Reviewer problems seen on this host, not yet investigated:
-  - `reviewer-edge` (subagent on `antigravity/gemini-4-neon`) returned an empty answer once in a parallel pair on 2026-12-19; later runs fell back to a Claude model and answered. Not reproduced.
-  - `outside_agent` reviews on `agy:gemini` with `allowExec` stopped on `tool refused` (see `~/.pi/agent/state/outside-agent-runs.jsonl`).
+- Reviewer problems fixed in code — run a live smoke check after the Pi restart, then remove:
+  - `reviewer-edge` (subagent on `antigravity/gemini-4-neon`) empty answer once in a parallel pair on 2026-12-19: fixed in `6e10286` (joins multi-part output and retries empty final output on read-only agents).
+  - `outside_agent` reviews on `agy:gemini` with `allowExec` stopped on `tool refused`: fixed in `014ad59` (RE2 `(?s)^.*$` multiline allowlist and `agy`-scoped `rc == 0` stderr denial check).
 
 ## Next improvements (ranked)
 

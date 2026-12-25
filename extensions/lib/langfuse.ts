@@ -78,7 +78,7 @@ const SECRET_PATTERNS: readonly SecretPattern[] = [
 	{ re: new RegExp(String.raw`((?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*")${NOT_REDACTED}[^"\n]+(?=")`, "gi"), nameGroup: 2, keep: isNonSecret },
 	{ re: new RegExp(String.raw`((?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*')${NOT_REDACTED}[^'\n]+(?=')`, "gi"), nameGroup: 2, keep: isNonSecret },
 	{ re: new RegExp(String.raw`((?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*)${NOT_REDACTED}[^\s"'\`;&,)}\]]+`, "gi"), nameGroup: 2, keep: isNonSecret },
-	{ re: new RegExp(String.raw`(\\+"([\w.-]+)\\+"\s*:\s*\\+")${NOT_REDACTED}[^"\\]+`, "gi"), nameGroup: 2, keep: isNonSecret },
+	{ re: new RegExp(String.raw`((?<!\\)\\+"([\w.-]+)\\+"\s*:\s*\\+")${NOT_REDACTED}[^"\\]+`, "gi"), nameGroup: 2, keep: isNonSecret },
 ];
 /** Enough slack past a clip limit that a secret starting before the limit is redacted whole. */
 const REDACT_MARGIN = 4096;
@@ -208,6 +208,23 @@ export function formatPayload(value: unknown, capture: CaptureMode): unknown {
 	}
 }
 
+export function formatStatusMessage(value: unknown, capture: CaptureMode, maxChars = 500): string | undefined {
+	if (value === undefined || value === null || capture === "metadata") return undefined;
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		if (!trimmed) return undefined;
+		return capture === "sanitized" ? redactClip(trimmed, maxChars) : clipText(trimmed, maxChars);
+	}
+	try {
+		const payload = capture === "sanitized" ? redactValue(value, maxChars) : value;
+		const text = stringify(payload).trim();
+		if (!text) return undefined;
+		return clipText(text, maxChars);
+	} catch {
+		return "[unserializable]";
+	}
+}
+
 export function parseEnvFile(filePath: string): Record<string, string> {
 	const result: Record<string, string> = {};
 	if (!fs.existsSync(filePath)) return result;
@@ -306,7 +323,10 @@ export function checkIngestionResponse(status: number, bodyText: string): string
 	} catch {
 		return `Non-JSON response (HTTP ${status}): ${bodyText.slice(0, 120)}`;
 	}
-	if (parsed && typeof parsed === "object" && "errors" in parsed) {
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return `Invalid ingestion response object (HTTP ${status}): ${bodyText.slice(0, 120)}`;
+	}
+	if ("errors" in parsed) {
 		const errors = (parsed as { errors?: unknown }).errors;
 		if (Array.isArray(errors) && errors.length > 0) {
 			return `HTTP ${status}: ${errors.length} ingestion error(s): ${JSON.stringify(errors[0]).slice(0, 200)}`;
@@ -323,12 +343,27 @@ export function checkOtlpResponse(status: number, bodyText: string): string | nu
 	} catch {
 		return `OTLP non-JSON response (HTTP ${status}): ${bodyText.slice(0, 120)}`;
 	}
-	if (parsed && typeof parsed === "object" && "partialSuccess" in parsed) {
-		const ps = (parsed as { partialSuccess?: { rejectedSpans?: unknown; errorMessage?: unknown } }).partialSuccess;
-		const rejected = Number(ps?.rejectedSpans ?? 0);
-		if (Number.isFinite(rejected) && rejected > 0) {
-			const detail = ps?.errorMessage ? ` (${String(ps.errorMessage)})` : "";
-			return `OTLP partial failure: ${rejected} span(s) rejected${detail}`;
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return `OTLP invalid response object (HTTP ${status}): ${bodyText.slice(0, 120)}`;
+	}
+	if ("partialSuccess" in parsed) {
+		const ps = (parsed as { partialSuccess?: unknown }).partialSuccess;
+		if (ps && typeof ps === "object" && !Array.isArray(ps) && "rejectedSpans" in ps) {
+			const raw = (ps as { rejectedSpans?: unknown; errorMessage?: unknown }).rejectedSpans;
+			if (raw !== undefined && raw !== null) {
+				if (typeof raw === "boolean") {
+					return `OTLP invalid rejectedSpans value: ${String(raw)}`;
+				}
+				const rejected = typeof raw === "string" && raw.trim() === "" ? Number.NaN : Number(raw);
+				if (!Number.isInteger(rejected) || rejected < 0) {
+					return `OTLP invalid rejectedSpans value: ${String(raw)}`;
+				}
+				if (rejected > 0) {
+					const errMsg = (ps as { errorMessage?: unknown }).errorMessage;
+					const detail = errMsg ? ` (${String(errMsg)})` : "";
+					return `OTLP partial failure: ${rejected} span(s) rejected${detail}`;
+				}
+			}
 		}
 	}
 	return null;
@@ -395,7 +430,14 @@ export function buildOtlpPayload(
 		}
 	}
 
-	type SpanEntry = { obsId: string; isGen: boolean; body: Record<string, unknown>; timestamp: string; type: string };
+	type SpanEntry = {
+		obsId: string;
+		isGen: boolean;
+		body: Record<string, unknown>;
+		timestamp: string;
+		updateTimestamp?: string;
+		type: string;
+	};
 	const childEntries: SpanEntry[] = [];
 	const mergedSpans = new Map<string, SpanEntry>();
 
@@ -419,6 +461,7 @@ export function buildOtlpPayload(
 				isGen: false,
 				type: "span-create",
 				timestamp: ev.timestamp,
+				...(ev.type === "span-update" ? { updateTimestamp: ev.timestamp } : {}),
 				body: {
 					...b,
 					...(b.metadata && typeof b.metadata === "object"
@@ -434,6 +477,7 @@ export function buildOtlpPayload(
 		const prev = existing.body;
 		const nextMeta = shallowMergeMetadata(prev.metadata, b.metadata);
 		if (ev.type === "span-update") {
+			existing.updateTimestamp = ev.timestamp;
 			existing.body = {
 				...b,
 				...prev,
@@ -517,7 +561,7 @@ export function buildOtlpPayload(
 			}
 		}
 		const startNano = isoToUnixNano(b.startTime ?? entry.timestamp);
-		const rawEndNano = isoToUnixNano(b.endTime ?? b.startTime ?? entry.timestamp);
+		const rawEndNano = isoToUnixNano(b.endTime ?? entry.updateTimestamp ?? b.startTime ?? entry.timestamp);
 		const endNano = BigInt(rawEndNano) < BigInt(startNano) ? startNano : rawEndNano;
 		recordBound(rawTid, BigInt(startNano), BigInt(endNano));
 		childSpans.push({

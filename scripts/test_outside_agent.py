@@ -281,22 +281,83 @@ class TestSharedLimits(unittest.TestCase):
 
     def test_exit_zero_with_partial_stdout_and_diagnostic_stderr_is_not_ok(self):
         cls, out = oa_classify._classify_output(
-            0, "Let me inspect the file first.", "Tool write_file auto-denied in plan mode"
+            0,
+            "Let me inspect the file first.",
+            "Tool write_file auto-denied in plan mode",
+            inspect_rc0_stderr=True,
         )
         self.assertEqual(cls, "error")
         self.assertIn("auto-denied", out)
         self.assertIn("Let me inspect", out)
 
         cls2, out2 = oa_classify._classify_output(
-            0, "Checking diff...", "Individual quota reached. Resets in 2h."
+            0,
+            "Checking diff...",
+            "Individual quota reached. Resets in 2h.",
+            inspect_rc0_stderr=True,
         )
         self.assertEqual(cls2, "rate_limit")
         self.assertIn("quota reached", out2.lower())
         self.assertIn("Checking diff", out2)
 
-        cls3, out3 = oa_classify._classify_output(0, "Final answer.", "harmless warning")
+        cls3, out3 = oa_classify._classify_output(
+            0, "Final answer.", "harmless warning", inspect_rc0_stderr=True
+        )
         self.assertEqual(cls3, "ok")
         self.assertEqual(out3, "Final answer.")
+
+    def test_exit_zero_with_stdout_ignores_stderr_by_default_for_non_agy_runners(self):
+        cls, out = oa_classify._classify_output(
+            0,
+            "## Review\nNo defects found.",
+            "exec: grep quota tests -> Tool write_file auto-denied in plan mode ... PASSED",
+        )
+        self.assertEqual(cls, "ok")
+        self.assertEqual(out, "## Review\nNo defects found.")
+
+        cls2, out2 = oa_classify._classify_output(
+            0,
+            "## Review\nNo defects found.",
+            "exec: git diff -> Individual quota reached. Resets in 2h.",
+        )
+        self.assertEqual(cls2, "ok")
+        self.assertEqual(out2, "## Review\nNo defects found.")
+
+    def test_cmd_run_logs_consistent_family_fallback_for_outside_run_and_attempt(self):
+        logged_runs = []
+        logged_attempts = []
+        with (
+            unittest.mock.patch.object(oa_state, "read_conf", return_value=["agy:gemini"]),
+            unittest.mock.patch.object(oa_state, "load_state", return_value={"auth": {}, "last_used": {}, "limits": {}}),
+            unittest.mock.patch.object(oa_state, "save_state"),
+            unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+            unittest.mock.patch.object(oa_runner, "run_one", return_value=("ok", "LGTM")),
+            unittest.mock.patch.object(
+                oa_telemetry, "_log_outside_run", side_effect=lambda **kw: logged_runs.append(kw)
+            ),
+            unittest.mock.patch.object(
+                oa_telemetry,
+                "_log_attempt",
+                side_effect=lambda *args, **kw: logged_attempts.append((args, kw)),
+            ),
+        ):
+            rc = oa_commands.main([
+                "run", "--purpose", "review", "--from", "claude",
+                "--agent", "agy:gemini", "--model", "custom-alias", "review this",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(logged_runs[-1]["family"], "gemini")
+            self.assertEqual(logged_attempts[-1][1]["model"], "custom-alias")
+
+            logged_runs.clear()
+            with unittest.mock.patch.object(oa_commands, "model_for", return_value="claude-opus-5.5"):
+                rc2 = oa_commands.main([
+                    "run", "--purpose", "review", "--from", "claude",
+                    "--agent", "agy:gemini", "review this",
+                ])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(logged_runs[-1]["family"], "claude")
+            self.assertEqual(logged_runs[-1]["model"], "claude-opus-5.5")
 
     def test_model_family_recognizes_claude_short_aliases(self):
         for alias in ("opus", "sonnet", "haiku"):

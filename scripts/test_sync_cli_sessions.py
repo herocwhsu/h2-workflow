@@ -356,7 +356,7 @@ class TestSyncCliSessions(unittest.TestCase):
             self.assertAlmostEqual(score_map["tool_success_rate"], 1.0)
             self.assertEqual(score_map["turns_per_trace"], 1)
             self.assertEqual(score_map["tool_calls_per_trace"], 1)
-            self.assertIn("cache_hit_rate", score_map)
+            self.assertNotIn("cache_hit_rate", score_map)
 
     def test_agy_session_parses_turns_usage_model_tools_and_errors(self):
         base = 1796870560
@@ -1646,6 +1646,170 @@ class TestSyncCliSessions(unittest.TestCase):
             else:
                 os.environ["LANGFUSE_EXCLUDE_CWDS"] = old_env
 
+    def test_redact_text_backslash_run_is_linear(self):
+        import time
+
+        from cli_sync.common import redact_text
+
+        t0 = time.perf_counter()
+        redact_text("\\" * 8000 + "a")
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        self.assertLess(elapsed_ms, 50.0, f"redact_text took {elapsed_ms:.1f} ms on backslash run")
+
+    def test_format_status_message_redacts_structured_dicts(self):
+        from cli_sync.common import format_status_message
+
+        nested = format_status_message(
+            {"credentials": {"host": "db.internal", "val": "topsecret123"}},
+            "sanitized",
+        )
+        self.assertNotIn("db.internal", nested)
+        self.assertNotIn("topsecret123", nested)
+
+        quoted = format_status_message(
+            {"password": 'foo"bar_real_secret'},
+            "sanitized",
+        )
+        self.assertNotIn("bar_real_secret", quoted)
+
+        self.assertIsNone(format_status_message({"error": "secret"}, "metadata"))
+
+    def test_otlp_post_json_batch_fails_closed_on_malformed_rejected_spans(self):
+        from cli_sync.otlp import _post_json_batch
+
+        class _Resp:
+            status = 200
+
+            def __init__(self, body: str):
+                self._body = body
+
+            def read(self):
+                return self._body.encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _Opener:
+            def __init__(self, body: str):
+                self._body = body
+
+            def open(self, req, timeout=10):
+                return _Resp(self._body)
+
+        for bad_val in (True, "all", 1.5, -1):
+            body = json.dumps({"partialSuccess": {"rejectedSpans": bad_val}})
+            s, f = _post_json_batch("http://x/otel", {}, {}, 3, "otlp", opener=_Opener(body))
+            self.assertEqual((s, f), (0, 3), f"expected fail-closed for rejectedSpans={bad_val!r}")
+
+    def test_post_events_short_circuits_after_span_batch_failure(self):
+        from cli_sync import otlp
+
+        calls = []
+
+        class _Resp:
+            def __init__(self, status: int, body: str):
+                self.status = status
+                self._body = body
+
+            def read(self):
+                return self._body.encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _Opener:
+            def open(self, req, timeout=10):
+                calls.append(req.full_url)
+                if "otel" in req.full_url:
+                    return _Resp(500, "boom")
+                return _Resp(200, "{}")
+
+        events = [
+            {
+                "id": f"e{i}",
+                "type": "span-create",
+                "timestamp": "2026-12-20T00:00:00Z",
+                "body": {
+                    "id": f"s{i}",
+                    "traceId": "t1",
+                    "name": f"span-{i}",
+                    "startTime": "2026-12-20T00:00:00Z",
+                    "endTime": "2026-12-20T00:00:01Z",
+                },
+            }
+            for i in range(60)
+        ]
+        events.append({
+            "id": "sc1",
+            "type": "score-create",
+            "timestamp": "2026-12-20T00:00:01Z",
+            "body": {"id": "score1", "traceId": "t1", "name": "ok", "value": 1},
+        })
+        marked = []
+        sent, failed = otlp.post_events(
+            events,
+            {"host": "http://lf", "api_mode": "otel", "public_key": "pk", "secret_key": "sk"},
+            opener=_Opener(),
+            on_batch_sent=lambda ids: marked.extend(ids),
+        )
+        self.assertEqual(sent, 0)
+        self.assertEqual(failed, 61)
+        self.assertEqual(len(calls), 1, f"expected short-circuit after 1st failed batch, got {calls}")
+        self.assertEqual(marked, [])
+
+    def test_codex_parser_skips_cache_hit_rate_for_kiro_without_cache_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "codex-kiro.jsonl"
+            write_jsonl(p, [
+                {
+                    "timestamp": "2026-12-20T00:00:00Z",
+                    "type": "session_meta",
+                    "payload": {"id": "sess-ck", "cwd": "/work/proj", "model_provider": "kiro"},
+                },
+                {
+                    "timestamp": "2026-12-20T00:00:01Z",
+                    "type": "turn_context",
+                    "payload": {"turn_id": "t1", "model": "gpt-5.6-terra", "cwd": "/work/proj"},
+                },
+                {
+                    "timestamp": "2026-12-20T00:00:02Z",
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                },
+                {
+                    "timestamp": "2026-12-20T00:00:03Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": 1000,
+                                "output_tokens": 200,
+                                "cached_input_tokens": 0,
+                            },
+                            "last_token_usage": {
+                                "input_tokens": 1000,
+                                "output_tokens": 200,
+                                "cached_input_tokens": 0,
+                            },
+                        },
+                    },
+                },
+                {
+                    "timestamp": "2026-12-20T00:00:04Z",
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
+                },
+            ])
+            evs = self.mod.parse_codex_session(p)
+            score_names = {e["body"]["name"] for e in evs if e["type"] == "score-create"}
+            self.assertNotIn("cache_hit_rate", score_names)
 
 
 if __name__ == "__main__":

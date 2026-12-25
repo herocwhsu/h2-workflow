@@ -10,6 +10,7 @@ import {
 	checkOtlpResponse,
 	clipText,
 	formatPayload,
+	formatStatusMessage,
 	type IngestionEvent,
 	inferSkillAndTask,
 	isAgyBridgeToolHop,
@@ -324,6 +325,7 @@ test("redaction stays fast on adversarial and large inputs", () => {
 		`machine ${"x ".repeat(2_000)}y`,
 		`${"token_".repeat(4_000)}x`,
 		`<${"token_".repeat(2_000)}x`,
+		`${"\\".repeat(8_000)}a`,
 	];
 	for (const input of inputs) {
 		const t0 = performance.now();
@@ -331,8 +333,12 @@ test("redaction stays fast on adversarial and large inputs", () => {
 		redactClip(input);
 		assert.ok(performance.now() - t0 < 200, `${JSON.stringify(input.slice(0, 12))} took ${performance.now() - t0} ms`);
 	}
+	const largePayload = {
+		files: Array.from({ length: 1_000_000 }, (_, i) => `/repo/src/file-${i}.ts`),
+		bytes: new Uint8Array(2_000_000),
+	};
 	const t0 = performance.now();
-	sanitized({ files: Array.from({ length: 1_000_000 }, (_, i) => `/repo/src/file-${i}.ts`), bytes: new Uint8Array(2_000_000) });
+	sanitized(largePayload);
 	assert.ok(performance.now() - t0 < 500, `large payload took ${performance.now() - t0} ms`);
 });
 
@@ -737,4 +743,55 @@ test("isAgyBridgeToolHop returns false for non-bridge assistant messages", () =>
 		),
 		false,
 	);
+});
+
+test("formatStatusMessage respects capture mode and redacts structured objects", () => {
+	assert.equal(formatStatusMessage("secret api_key=" + "abc123" + "def456", "metadata"), undefined);
+	assert.equal(formatStatusMessage({ error: "secret" }, "metadata"), undefined);
+	assert.equal(formatStatusMessage("   ", "sanitized"), undefined);
+	const nested = formatStatusMessage({ credentials: { host: "db.internal", val: "topsecret123" } }, "sanitized");
+	assert.ok(nested);
+	assert.doesNotMatch(nested, /db\.internal|topsecret123/);
+	const quoted = formatStatusMessage({ password: 'foo"bar_real_secret' }, "sanitized");
+	assert.ok(quoted);
+	assert.doesNotMatch(quoted, /bar_real_secret/);
+	assert.equal(formatStatusMessage("raw error text", "full"), "raw error text");
+});
+
+test("checkIngestionResponse and checkOtlpResponse fail closed on non-object JSON and malformed rejectedSpans", () => {
+	for (const body of ['"ok"', "true", "null", "[]"]) {
+		assert.ok(checkIngestionResponse(200, body), `ingestion should reject ${body}`);
+		assert.ok(checkOtlpResponse(200, body), `otlp should reject ${body}`);
+	}
+	for (const val of [true, "all", 1.5, -1, ""]) {
+		const body = JSON.stringify({ partialSuccess: { rejectedSpans: val } });
+		assert.ok(checkOtlpResponse(200, body), `otlp should reject rejectedSpans=${JSON.stringify(val)}`);
+	}
+	assert.equal(checkOtlpResponse(200, JSON.stringify({ partialSuccess: { rejectedSpans: 0 } })), null);
+	assert.equal(checkOtlpResponse(200, JSON.stringify({ partialSuccess: { rejectedSpans: "0" } })), null);
+	assert.ok(checkOtlpResponse(200, JSON.stringify({ partialSuccess: { rejectedSpans: "2" } })));
+});
+
+test("buildOtlpPayload preserves outer span-update timestamp when span-create arrives out of order", () => {
+	const tid = "trace-ooo-1";
+	const sid = "span-ooo-1";
+	const payload = buildOtlpPayload([
+		{
+			id: "e-upd",
+			type: "span-update",
+			timestamp: "2026-12-20T00:00:10.000Z",
+			body: { id: sid, traceId: tid, output: "done" },
+		},
+		{
+			id: "e-cre",
+			type: "span-create",
+			timestamp: "2026-12-20T00:00:02.000Z",
+			body: { id: sid, traceId: tid, name: "orig", startTime: "2026-12-20T00:00:02.000Z" },
+		},
+	]);
+	const spans = (payload.resourceSpans as Array<{ scopeSpans: Array<{ spans: Array<Record<string, unknown>> }> }>)[0]
+		.scopeSpans[0].spans;
+	assert.equal(spans.length, 1);
+	assert.ok(BigInt(String(spans[0].endTimeUnixNano)) > BigInt(String(spans[0].startTimeUnixNano)));
+	assert.equal(spans[0].name, "orig");
 });

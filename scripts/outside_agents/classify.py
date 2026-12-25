@@ -125,23 +125,28 @@ def classify(rc: int, output: str) -> str:
     return "error"
 
 
-def _classify_output(rc: int, stdout: str, stderr: str) -> tuple[str, str]:
+def _classify_output(
+    rc: int, stdout: str, stderr: str, *, inspect_rc0_stderr: bool = False
+) -> tuple[str, str]:
     stdout, stderr = stdout or "", stderr or ""
     if rc == 0 and stderr.strip():
         # A headless agy exits 0 and names a refused tool, or a used-up quota, on stderr.
         err = ESC_RE.sub("", stderr).strip()
         if not stdout.strip():
             return ("rate_limit" if qlimits.parse_limit(err, _now()) else "error"), err
-        if qlimits.parse_limit(err, _now()):
-            return "rate_limit", f"{ESC_RE.sub('', stdout).strip()}\n{err}"
-        if TOOL_DENIAL_RE.search(err):
-            return "error", f"{ESC_RE.sub('', stdout).strip()}\n{err}"
+        if inspect_rc0_stderr:
+            if qlimits.parse_limit(err, _now()):
+                return "rate_limit", f"{ESC_RE.sub('', stdout).strip()}\n{err}"
+            if TOOL_DENIAL_RE.search(err):
+                return "error", f"{ESC_RE.sub('', stdout).strip()}\n{err}"
     out = ESC_RE.sub("", stdout + (stderr if rc else "")).strip()
     return classify(rc, out), out
 
 
-def classify_result(rc: int, stdout: str, stderr: str) -> str:
-    return _classify_output(rc, stdout, stderr)[0]
+def classify_result(
+    rc: int, stdout: str, stderr: str, *, inspect_rc0_stderr: bool = False
+) -> str:
+    return _classify_output(rc, stdout, stderr, inspect_rc0_stderr=inspect_rc0_stderr)[0]
 
 
 ESC_RE = re.compile(r"\x1b\][^\x07]*\x07|\x1b\[[0-9;?]*[A-Za-z]")

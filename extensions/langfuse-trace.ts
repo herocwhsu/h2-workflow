@@ -36,6 +36,7 @@ import {
 	checkOtlpResponse,
 	extractAssistantText,
 	formatPayload,
+	formatStatusMessage,
 	type IngestionEvent,
 	inferSkillAndTask,
 	isAgyBridgeToolHop,
@@ -327,7 +328,9 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const flush = async (): Promise<boolean> => {
+	let flushChain: Promise<boolean> = Promise.resolve(true);
+
+	const runFlush = async (): Promise<boolean> => {
 		if (!isReady()) return true;
 		await drainSpool();
 		if (queue.length === 0) return true;
@@ -350,6 +353,12 @@ export default function (pi: ExtensionAPI) {
 			appendSpool(getAgentDir(), config.host, batch);
 			return false;
 		}
+	};
+
+	const flush = (): Promise<boolean> => {
+		const next = flushChain.catch(() => false).then(runFlush);
+		flushChain = next;
+		return next;
 	};
 
 	pi.events.on(WORKFLOW_EVENTS.WORK_CHANGED, (data) => {
@@ -569,6 +578,7 @@ export default function (pi: ExtensionAPI) {
 		const turnStartedAt = activeRun.turnStartedAt ?? now;
 		activeRun.turnStartedAt = undefined;
 
+		const genStatusMsg = msg.errorMessage ? formatStatusMessage(msg.errorMessage, currentCapture()) : undefined;
 		enqueue(
 			"generation-create",
 			{
@@ -581,7 +591,7 @@ export default function (pi: ExtensionAPI) {
 				endTime: now,
 				output: formatPayload(assistantText, currentCapture()),
 				level: msg.stopReason === "error" ? "ERROR" : "DEFAULT",
-				...(msg.errorMessage ? { statusMessage: redactClip(msg.errorMessage, 500) } : {}),
+				...(genStatusMsg ? { statusMessage: genStatusMsg } : {}),
 				...(hasUsage
 					? {
 							usage: {
@@ -631,6 +641,7 @@ export default function (pi: ExtensionAPI) {
 		const started = activeRun.toolStarts.get(event.toolCallId);
 		activeRun.toolStarts.delete(event.toolCallId);
 
+		const toolStatusMsg = event.isError ? formatStatusMessage(event.result, currentCapture()) : undefined;
 		enqueue(
 			"span-create",
 			{
@@ -641,6 +652,7 @@ export default function (pi: ExtensionAPI) {
 				startTime: started?.startedAt ?? now,
 				endTime: now,
 				level: event.isError ? "ERROR" : "DEFAULT",
+				...(toolStatusMsg ? { statusMessage: toolStatusMsg } : {}),
 				input: formatPayload(started?.args, currentCapture()),
 				output: formatPayload(event.result, currentCapture()),
 				metadata: {
@@ -753,7 +765,9 @@ export default function (pi: ExtensionAPI) {
 			const kiroWithoutCacheData =
 				run.totalCacheRead === 0 &&
 				run.totalCacheWrite === 0 &&
-				(run.lastProvider === "kiro-claude" || run.lastProvider === "kiro-claude-acp");
+				(run.lastProvider === "kiro-claude" ||
+					run.lastProvider === "kiro-claude-acp" ||
+					run.lastProvider === "kiro-codex");
 			if (promptTokens > 0 && !kiroWithoutCacheData) {
 				const hitRate = Number(Math.min(1, Math.max(0, run.totalCacheRead / promptTokens)).toFixed(4));
 				enqueue(

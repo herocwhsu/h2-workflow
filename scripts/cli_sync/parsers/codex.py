@@ -333,6 +333,7 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
                 total_in=max(0, total_in - total_cr),
                 total_cache_r=total_cr,
                 total_cache_w=total_cw,
+                emit_cache_hit=not (model_provider == "kiro" and total_cr == 0 and total_cw == 0),
             )
         )
 

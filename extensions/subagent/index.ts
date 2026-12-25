@@ -56,7 +56,7 @@ import {
 } from "./results.ts";
 import { renderSubagentResult, resultLabel } from "./render.ts";
 import { killProcessTree, OWN_PROCESS_GROUP, stopGroupOnExit } from "./process.ts";
-import { isInside, unsandboxedFallback } from "./sandbox.ts";
+import { isInside, isReadOnlyAgent, unsandboxedFallback } from "./sandbox.ts";
 import { findAgentByName } from "../lib/agent-names.ts";
 import { modelUnavailable, overloaded, transientFailure } from "../lib/child-failure.ts";
 import { parseCheckOutput, parseRecordOutput, untilLabel } from "../lib/limits-client.ts";
@@ -356,7 +356,7 @@ async function runSingleAgent(
 			}
 			return result;
 		}
-		const canRetry = !outcome.madeToolCalls || agent.sandbox === "readonly-repo";
+		const canRetry = !outcome.madeToolCalls || isReadOnlyAgent(agent.tools, agent.sandbox);
 		if (limit.limited && limit.until) {
 			const note = `rate-limited until ${untilLabel(limit.until)}`;
 			if (!canRetry) {
