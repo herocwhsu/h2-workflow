@@ -297,6 +297,113 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         env_text = (self.home / ".env.kiro-gateway").read_text()
         self.assertIn("LANGFUSE_SKIP_CLIENTS=pi,claude-cli,codex,health-probe", env_text)
 
+    def _prepare_fake_repo(self, *, with_telemetry_marker: bool) -> pathlib.Path:
+        repo = self.root / "repo"
+        kiro = repo / "kiro"
+        kiro.mkdir(parents=True, exist_ok=True)
+        (kiro / "models_anthropic.py").write_text('    role: Literal["user", "assistant", "system", "developer"]\n')
+        (kiro / "responses_adapter.py").write_text(
+            "def _flatten_tool_namespaces(declarations):\n"
+            "    assistant_tool_calls: Dict[int, dict] = {}\n"
+        )
+        telemetry_text = (
+            "def canonicalize_model_name(model: str) -> str:\n    return model\n"
+            if with_telemetry_marker
+            else "def build_langfuse_batch(event):\n    return []\n"
+        )
+        (kiro / "telemetry.py").write_text(telemetry_text)
+        return repo
+
+    def _run_real_fix_guard(self, body: str, extra_env=None):
+        env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "PI_CODING_AGENT_DIR": str(self.home / ".pi" / "agent"),
+            "CANONICAL_DIR": str(self.root / "repo"),
+            **(extra_env or {}),
+        }
+        script = textwrap.dedent(
+            f"""
+            set -euo pipefail
+            source "{SCRIPT}"
+            """
+        ) + textwrap.dedent(body)
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
+
+    def test_fix_guard_detects_telemetry_marker_without_applying_patch(self):
+        self._prepare_fake_repo(with_telemetry_marker=True)
+        git_log = self.root / "git.calls"
+        r = self._run_real_fix_guard(
+            f"""
+            git() {{ echo "$*" >> "{git_log}"; return 1; }}
+            fix_guard
+            """
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Fix-guard: telemetry normalization and OTLP fields present.", r.stdout)
+        self.assertFalse(git_log.exists(), "git must not be called when all markers are present")
+
+    def test_fix_guard_applies_telemetry_patch_when_marker_missing(self):
+        repo = self._prepare_fake_repo(with_telemetry_marker=False)
+        git_log = self.root / "git.calls"
+        patch_path = SCRIPT.parent / "patches" / "kiro-gateway-telemetry.patch"
+        self.assertTrue(patch_path.is_file(), f"missing tracked patch: {patch_path}")
+        r = self._run_real_fix_guard(
+            f"""
+            git() {{
+              echo "$*" >> "{git_log}"
+              if [[ "$*" == *" apply --check "* ]]; then
+                return 0
+              fi
+              if [[ "$*" == *" apply "* ]]; then
+                printf 'def canonicalize_model_name(model: str) -> str:\\n    return model\\n' >> "{repo}/kiro/telemetry.py"
+                return 0
+              fi
+              return 1
+            }}
+            fix_guard
+            """
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Fix-guard: telemetry normalization and OTLP fields patch applied.", r.stdout)
+        calls = git_log.read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertIn(f"apply --check {patch_path}", calls[0])
+        self.assertIn(f"apply {patch_path}", calls[1])
+
+    def test_fix_guard_fails_when_telemetry_patch_missing_or_marker_still_absent(self):
+        self._prepare_fake_repo(with_telemetry_marker=False)
+        # Missing patch file
+        r_missing = self._run_real_fix_guard(
+            f"""
+            PATCH_FILE_TELEMETRY="{self.root}/does-not-exist.patch"
+            git() {{ return 0; }}
+            fix_guard
+            """
+        )
+        self.assertNotEqual(r_missing.returncode, 0)
+        self.assertIn("Fix patch missing", r_missing.stderr)
+
+        # Patch check fails
+        r_check = self._run_real_fix_guard(
+            """
+            git() { return 1; }
+            fix_guard
+            """
+        )
+        self.assertNotEqual(r_check.returncode, 0)
+        self.assertIn("will not apply cleanly", r_check.stderr)
+
+        # Patch applies but marker is still absent
+        r_absent = self._run_real_fix_guard(
+            """
+            git() { return 0; }
+            fix_guard
+            """
+        )
+        self.assertNotEqual(r_absent.returncode, 0)
+        self.assertIn("still absent after patch", r_absent.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

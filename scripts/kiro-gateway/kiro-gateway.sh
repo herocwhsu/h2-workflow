@@ -190,6 +190,7 @@ CATALOG_FILE="$LIB_DIR/../../catalog.json"
 PATCH_FILE="$LIB_DIR/patches/kiro-gateway-system-role.patch"
 PATCH_FILE_NAMESPACE="$LIB_DIR/patches/kiro-gateway-namespace-tools.patch"
 PATCH_FILE_TOOLINDEX="$LIB_DIR/patches/kiro-gateway-toolcall-index.patch"
+PATCH_FILE_TELEMETRY="$LIB_DIR/patches/kiro-gateway-telemetry.patch"
 
 catalog_model() {
   local agent="$1" tier="$2" fallback="$3"
@@ -273,6 +274,11 @@ fix_guard() {
     "$repo/kiro/responses_adapter.py" \
     '^\s*assistant_tool_calls: Dict\[int' \
     "$PATCH_FILE_TOOLINDEX"
+
+  _require_fix "telemetry normalization and OTLP fields" \
+    "$repo/kiro/telemetry.py" \
+    '^def canonicalize_model_name\(' \
+    "$PATCH_FILE_TELEMETRY"
 }
 
 # Expand a leading ~ to $HOME and make absolute.
