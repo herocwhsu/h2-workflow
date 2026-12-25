@@ -723,3 +723,33 @@ export function extractAssistantText(msg: AssistantMessage): string {
 	}
 	return out;
 }
+
+const AGY_BRIDGE_TOOL_PREFIXES = ["agy-replay-", "pi-bridge-", "agy-native-"] as const;
+
+export function isAgyBridgeToolHop(msg: AssistantMessage): boolean {
+	if (msg.provider !== "antigravity" || msg.stopReason !== "toolUse") return false;
+	if (msg.errorMessage) return false;
+	if (!msg.usage) return false;
+	if (
+		(msg.usage.input ?? 0) !== 0 ||
+		(msg.usage.output ?? 0) !== 0 ||
+		(msg.usage.cacheRead ?? 0) !== 0 ||
+		(msg.usage.cacheWrite ?? 0) !== 0 ||
+		(msg.usage.totalTokens ?? 0) !== 0 ||
+		(msg.usage.cost?.total ?? 0) !== 0
+	) {
+		return false;
+	}
+	let toolCallCount = 0;
+	for (const part of msg.content) {
+		if (part.type === "text" && part.text.trim().length > 0) return false;
+		if (part.type === "thinking" && part.thinking.trim().length > 0) return false;
+		if (part.type === "toolCall") {
+			if (typeof part.id !== "string" || !AGY_BRIDGE_TOOL_PREFIXES.some((p) => part.id.startsWith(p) && part.id.length > p.length)) {
+				return false;
+			}
+			toolCallCount += 1;
+		}
+	}
+	return toolCallCount > 0;
+}

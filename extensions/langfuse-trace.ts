@@ -38,6 +38,7 @@ import {
 	formatPayload,
 	type IngestionEvent,
 	inferSkillAndTask,
+	isAgyBridgeToolHop,
 	loadConfig,
 	type OtlpTraceContext,
 	parseStringArrayEnv,
@@ -74,6 +75,7 @@ interface ActiveRun {
 	totalCacheWrite: number;
 	totalCost: number;
 	turns: number;
+	agyBridgeHops: number;
 	toolCalls: number;
 	toolErrors: number;
 	toolStarts: Map<string, { startedAt: string; toolName: string; args: unknown }>;
@@ -433,6 +435,7 @@ export default function (pi: ExtensionAPI) {
 			totalCacheWrite: 0,
 			totalCost: 0,
 			turns: 0,
+			agyBridgeHops: 0,
 			toolCalls: 0,
 			toolErrors: 0,
 			toolStarts: new Map(),
@@ -513,6 +516,36 @@ export default function (pi: ExtensionAPI) {
 		const now = new Date().toISOString();
 		const modelStr = msg.provider ? `${msg.provider}/${msg.model}` : msg.model;
 		const assistantText = extractAssistantText(msg);
+
+		if (isAgyBridgeToolHop(msg)) {
+			activeRun.agyBridgeHops += 1;
+			if (!activeRun.lastModel) activeRun.lastModel = modelStr;
+			if (!activeRun.lastProvider) activeRun.lastProvider = msg.provider ?? "";
+			const startTime = activeRun.turnStartedAt ?? now;
+			activeRun.turnStartedAt = undefined;
+			enqueue(
+				"span-create",
+				{
+					id: randomUUID(),
+					traceId: activeRun.traceId,
+					...(activeRun.parentObservationId ? { parentObservationId: activeRun.parentObservationId } : {}),
+					name: `${activeRun.skillName}:agy-hop-${activeRun.agyBridgeHops}`,
+					startTime,
+					endTime: now,
+					output: formatPayload(assistantText, currentCapture()),
+					metadata: {
+						agy_bridge_hop: true,
+						skill_name: activeRun.skillName,
+						task_type: activeRun.taskType,
+						provider: msg.provider,
+						model: modelStr,
+						stopReason: msg.stopReason,
+					},
+				},
+				now,
+			);
+			return;
+		}
 
 		const inputTok = msg.usage?.input ?? 0;
 		const outputTok = msg.usage?.output ?? 0;
@@ -651,6 +684,7 @@ export default function (pi: ExtensionAPI) {
 						skill_name: run.skillName,
 						model: run.lastModel,
 						turns: run.turns,
+						...(run.agyBridgeHops > 0 ? { agy_bridge_hops: run.agyBridgeHops } : {}),
 						aborted,
 						error: run.hasError,
 						cache_read: run.totalCacheRead,
@@ -683,6 +717,7 @@ export default function (pi: ExtensionAPI) {
 						project,
 						cwd,
 						turns: run.turns,
+						...(run.agyBridgeHops > 0 ? { agy_bridge_hops: run.agyBridgeHops } : {}),
 						aborted,
 						error: run.hasError,
 						input_tokens: run.totalInput,

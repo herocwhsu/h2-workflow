@@ -12,6 +12,7 @@ import {
 	formatPayload,
 	type IngestionEvent,
 	inferSkillAndTask,
+	isAgyBridgeToolHop,
 	loadConfig,
 	parseEnvFile,
 	parseStringArrayEnv,
@@ -625,4 +626,115 @@ test("redactText hides escaped-JSON secrets and values prefixed with <REDACTED>"
 	assert.doesNotMatch(redactText(escaped), /sup3rsecretvalue123/);
 	assert.doesNotMatch(redactText(`password=<REDACTED>${"real"}pass99`), /realpass99/);
 	assert.equal(redactText("password=<REDACTED> ok"), "password=<REDACTED> ok");
+});
+
+const makeAgyMsg = (overrides: Record<string, unknown> = {}) =>
+	({
+		role: "assistant",
+		provider: "antigravity",
+		model: "gemini-2.5-pro",
+		stopReason: "toolUse",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+		content: [{ type: "toolCall", id: "agy-replay-1", name: "bash", arguments: {} }],
+		...overrides,
+	}) as Parameters<typeof isAgyBridgeToolHop>[0];
+
+test("isAgyBridgeToolHop returns true for antigravity zero-usage bridge tool hops", () => {
+	assert.equal(isAgyBridgeToolHop(makeAgyMsg()), true);
+	assert.equal(
+		isAgyBridgeToolHop(makeAgyMsg({ content: [{ type: "toolCall", id: "pi-bridge-2", name: "read", arguments: {} }] })),
+		true,
+	);
+	assert.equal(
+		isAgyBridgeToolHop(makeAgyMsg({ content: [{ type: "toolCall", id: "agy-native-3", name: "grep", arguments: {} }] })),
+		true,
+	);
+	assert.equal(
+		isAgyBridgeToolHop(
+			makeAgyMsg({
+				content: [
+					{ type: "text", text: "   \n\t  " },
+					{ type: "toolCall", id: "agy-replay-1", name: "read", arguments: {} },
+					{ type: "toolCall", id: "pi-bridge-2", name: "edit", arguments: {} },
+					{ type: "toolCall", id: "agy-native-3", name: "bash", arguments: {} },
+				],
+			}),
+		),
+		true,
+	);
+});
+
+test("isAgyBridgeToolHop returns false for non-bridge assistant messages", () => {
+	assert.equal(isAgyBridgeToolHop(makeAgyMsg({ provider: "anthropic" })), false);
+	assert.equal(isAgyBridgeToolHop(makeAgyMsg({ stopReason: "stop" })), false);
+	assert.equal(isAgyBridgeToolHop(makeAgyMsg({ stopReason: "error" })), false);
+	assert.equal(isAgyBridgeToolHop(makeAgyMsg({ errorMessage: "upstream reset" })), false);
+	assert.equal(isAgyBridgeToolHop(makeAgyMsg({ usage: undefined })), false);
+	assert.equal(
+		isAgyBridgeToolHop(makeAgyMsg({ usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0.05 } } })),
+		false,
+	);
+	assert.equal(
+		isAgyBridgeToolHop(
+			makeAgyMsg({
+				content: [
+					{ type: "thinking", thinking: "reasoning" },
+					{ type: "toolCall", id: "agy-native-1", name: "read", arguments: {} },
+				],
+			}),
+		),
+		false,
+	);
+	assert.equal(
+		isAgyBridgeToolHop(makeAgyMsg({ content: [{ type: "toolCall", id: "agy-replay-", name: "bash", arguments: {} }] })),
+		false,
+	);
+	assert.equal(
+		isAgyBridgeToolHop(makeAgyMsg({ usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } })),
+		false,
+	);
+	assert.equal(
+		isAgyBridgeToolHop(makeAgyMsg({ usage: { input: 0, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } })),
+		false,
+	);
+	assert.equal(
+		isAgyBridgeToolHop(makeAgyMsg({ usage: { input: 0, output: 0, cacheRead: 5, cacheWrite: 0, totalTokens: 0 } })),
+		false,
+	);
+	assert.equal(
+		isAgyBridgeToolHop(makeAgyMsg({ usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 2, totalTokens: 0 } })),
+		false,
+	);
+	assert.equal(
+		isAgyBridgeToolHop(makeAgyMsg({ usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10 } })),
+		false,
+	);
+	assert.equal(
+		isAgyBridgeToolHop(
+			makeAgyMsg({
+				content: [
+					{ type: "text", text: "Let me check that." },
+					{ type: "toolCall", id: "agy-replay-1", name: "bash", arguments: {} },
+				],
+			}),
+		),
+		false,
+	);
+	assert.equal(isAgyBridgeToolHop(makeAgyMsg({ content: [] })), false);
+	assert.equal(isAgyBridgeToolHop(makeAgyMsg({ content: [{ type: "text", text: "" }] })), false);
+	assert.equal(
+		isAgyBridgeToolHop(makeAgyMsg({ content: [{ type: "toolCall", id: "toolu_123", name: "bash", arguments: {} }] })),
+		false,
+	);
+	assert.equal(
+		isAgyBridgeToolHop(
+			makeAgyMsg({
+				content: [
+					{ type: "toolCall", id: "agy-replay-1", name: "read", arguments: {} },
+					{ type: "toolCall", id: "toolu_123", name: "bash", arguments: {} },
+				],
+			}),
+		),
+		false,
+	);
 });
