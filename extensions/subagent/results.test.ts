@@ -73,3 +73,48 @@ test("usage is summed across results, except the context size", () => {
 	const total = aggregateUsage([result({ usage }), result({ usage })]);
 	assert.deepEqual(total, { input: 2, output: 4, cacheRead: 6, cacheWrite: 8, cost: 1, contextTokens: 0, turns: 2 });
 });
+
+test("getFinalOutput joins non-empty text blocks and skips whitespace-only assistant messages", () => {
+	const messages = [
+		assistant([{ type: "text", text: "earlier" }]),
+		assistant([{ type: "text", text: "   " }, { type: "thinking", thinking: "hmm" }]),
+		assistant([{ type: "text", text: "" }, { type: "toolCall", name: "read", arguments: {} }]),
+	];
+	assert.equal(getFinalOutput(messages), "earlier");
+
+	const multi = [
+		assistant([
+			{ type: "text", text: "   " },
+			{ type: "text", text: "part one" },
+			{ type: "toolCall", name: "bash", arguments: {} },
+			{ type: "text", text: "part two" },
+		]),
+	];
+	assert.equal(getFinalOutput(multi), "part one\npart two");
+});
+
+test("classifyExit treats zero-exit with empty final output as failed with diagnostic details", () => {
+	const ok = { code: 0, signal: null };
+	const messages = [assistant([{ type: "thinking", thinking: "pondering" }, { type: "text", text: "  " }])];
+	const res = classifyExit(
+		{ stopReason: "stop", messages, usage: { turns: 2, output: 42 } },
+		ok,
+		false,
+		getFinalOutput(messages),
+	);
+	assert.equal(res.status, "failed");
+	assert.match(res.errorMessage ?? "", /empty final output/i);
+	assert.match(res.errorMessage ?? "", /stopReason=stop/);
+	assert.match(res.errorMessage ?? "", /turns=2/);
+	assert.match(res.errorMessage ?? "", /outputTokens=42/);
+	assert.match(res.errorMessage ?? "", /thinking=yes/);
+	assert.match(res.errorMessage ?? "", /toolCalls=no/);
+
+	const withOutput = classifyExit(
+		{ stopReason: "stop", messages: [assistant([{ type: "text", text: "ok" }])], usage: { turns: 1, output: 5 } },
+		ok,
+		false,
+		"ok",
+	);
+	assert.equal(withOutput.status, "completed");
+});

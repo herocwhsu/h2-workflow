@@ -47,9 +47,11 @@ export function getFinalOutput(messages: Message[]): string {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const msg = messages[i];
 		if (msg.role === "assistant") {
+			const parts: string[] = [];
 			for (const part of msg.content) {
-				if (part.type === "text") return part.text;
+				if (part.type === "text" && part.text.trim().length > 0) parts.push(part.text);
 			}
+			if (parts.length > 0) return parts.join("\n");
 		}
 	}
 	return "";
@@ -149,11 +151,34 @@ export interface ProcessOutcome {
 	spawnError?: Error;
 }
 
+function emptyOutputErrorMessage(
+	result: Pick<SingleResult, "stopReason" | "errorMessage"> & { messages?: Message[]; usage?: Partial<UsageStats> },
+): string {
+	const hasThinking = Boolean(
+		result.messages?.some((m) => m.role === "assistant" && m.content.some((p) => p.type === "thinking")),
+	);
+	const hasToolCalls = Boolean(
+		result.messages?.some(
+			(m) => m.role === "toolResult" || (m.role === "assistant" && m.content.some((p) => p.type === "toolCall")),
+		),
+	);
+	const details = [
+		`stopReason=${result.stopReason ?? "unknown"}`,
+		`turns=${result.usage?.turns ?? 0}`,
+		`outputTokens=${result.usage?.output ?? 0}`,
+		`thinking=${hasThinking ? "yes" : "no"}`,
+		`toolCalls=${hasToolCalls ? "yes" : "no"}`,
+	].join(", ");
+	const msg = `Subagent exited 0 with empty final output (${details})`;
+	return result.errorMessage ? `${result.errorMessage}; ${msg}` : msg;
+}
+
 /** Final status of a child that ran: abort wins, then spawn errors, signals, exit codes, then the last stop reason. */
 export function classifyExit(
-	result: Pick<SingleResult, "stopReason" | "errorMessage">,
+	result: Pick<SingleResult, "stopReason" | "errorMessage"> & { messages?: Message[]; usage?: Partial<UsageStats> },
 	outcome: ProcessOutcome,
 	wasAborted: boolean,
+	finalOutput?: string,
 ): { status: ChildStatus; errorMessage?: string } {
 	if (wasAborted) return { status: "aborted", errorMessage: result.errorMessage || "Subagent was aborted" };
 	if (outcome.spawnError) {
@@ -167,6 +192,10 @@ export function classifyExit(
 	}
 	if (result.stopReason === "aborted") return { status: "aborted", errorMessage: result.errorMessage };
 	if (result.stopReason === "error") return { status: "failed", errorMessage: result.errorMessage };
+	const resolvedOutput = finalOutput ?? (result.messages !== undefined ? getFinalOutput(result.messages) : undefined);
+	if (resolvedOutput !== undefined && resolvedOutput.trim() === "") {
+		return { status: "failed", errorMessage: emptyOutputErrorMessage(result) };
+	}
 	return { status: "completed", errorMessage: result.errorMessage };
 }
 

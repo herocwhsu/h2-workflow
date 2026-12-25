@@ -58,7 +58,7 @@ import { renderSubagentResult, resultLabel } from "./render.ts";
 import { killProcessTree, OWN_PROCESS_GROUP, stopGroupOnExit } from "./process.ts";
 import { isInside, unsandboxedFallback } from "./sandbox.ts";
 import { findAgentByName } from "../lib/agent-names.ts";
-import { modelUnavailable, overloaded } from "../lib/child-failure.ts";
+import { modelUnavailable, overloaded, transientFailure } from "../lib/child-failure.ts";
 import { parseCheckOutput, parseRecordOutput, untilLabel } from "../lib/limits-client.ts";
 import { HostAllocation, type SubagentCatalog } from "../lib/subagent-allocation.ts";
 import {
@@ -356,9 +356,10 @@ async function runSingleAgent(
 			}
 			return result;
 		}
+		const canRetry = !outcome.madeToolCalls || agent.sandbox === "readonly-repo";
 		if (limit.limited && limit.until) {
 			const note = `rate-limited until ${untilLabel(limit.until)}`;
-			if (outcome.madeToolCalls) {
+			if (!canRetry) {
 				// It may have changed files: never re-run it, say why it stopped.
 				result.modelLabel = `${result.modelLabel ?? agent.name} [${note}; partial work, not re-run]`;
 				return result;
@@ -371,8 +372,10 @@ async function runSingleAgent(
 			await allocation?.markUnusable(current.model, evidence.trim(), {
 				reprobe: /model "[^"]+" not found/i.test(evidence),
 			});
-		} else if (overloaded(outcome)) {
+		} else if (overloaded({ ...outcome, canRetry })) {
 			notes[current.model] = "overloaded";
+		} else if (transientFailure({ ...outcome, canRetry })) {
+			notes[current.model] = /empty final output/i.test(evidence) ? "empty output" : "transient failure";
 		} else {
 			return result;
 		}
@@ -492,6 +495,11 @@ async function runSingleAgentOnce(
 		args.push(`Task: ${task}`);
 		emitUpdate();
 		let wasAborted = false;
+		const nonJsonLines: string[] = [];
+		let nonJsonBytes = 0;
+		let nonJsonTruncated = false;
+		const NON_JSON_BYTE_CAP = 4096;
+		const NON_JSON_LINE_CAP = 50;
 		const outcome = await new Promise<ProcessOutcome>((resolve) => {
 			let invocation = getPiInvocation(args);
 			if (sandboxed && !sandboxAvailable) {
@@ -519,6 +527,16 @@ async function runSingleAgentOnce(
 				try {
 					event = JSON.parse(line) as JsonAgentSessionEvent;
 				} catch {
+					const trimmed = line.trim();
+					if (nonJsonLines.length >= NON_JSON_LINE_CAP || nonJsonBytes >= NON_JSON_BYTE_CAP) {
+						nonJsonTruncated = true;
+						return;
+					}
+					const remaining = NON_JSON_BYTE_CAP - nonJsonBytes;
+					const piece = trimmed.length > remaining ? trimmed.slice(0, remaining) : trimmed;
+					if (piece.length < trimmed.length) nonJsonTruncated = true;
+					nonJsonLines.push(piece);
+					nonJsonBytes += piece.length + 1;
 					return;
 				}
 				if (event.type !== "message_end") return;
@@ -632,9 +650,13 @@ async function runSingleAgentOnce(
 		currentResult.exitCode = outcome.code;
 		currentResult.terminationSignal = outcome.signal ?? undefined;
 
-		const final = classifyExit(currentResult, outcome, wasAborted);
+		const final = classifyExit(currentResult, outcome, wasAborted, getFinalOutput(currentResult.messages));
 		currentResult.status = final.status;
 		currentResult.errorMessage = final.errorMessage;
+		if (final.status === "failed" && nonJsonLines.length > 0) {
+			const diag = `non-json stdout:\n${nonJsonLines.join("\n")}${nonJsonTruncated ? "\n...[truncated]" : ""}`;
+			currentResult.stderr = currentResult.stderr ? `${currentResult.stderr.trimEnd()}\n${diag}\n` : `${diag}\n`;
+		}
 		return currentResult;
 	} finally {
 		if (tmpPromptPath) {
