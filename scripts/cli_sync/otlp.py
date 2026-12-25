@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import math
 import os
 import re
 import time
@@ -398,20 +399,30 @@ def _post_json_batch(
                 return 0, batch_len
             if kind == "ingestion":
                 errs = data.get("errors")
-                if isinstance(errs, list) and errs:
-                    n_err = min(len(errs), batch_len)
-                    return batch_len - n_err, n_err
+                if errs is not None:
+                    if isinstance(errs, list):
+                        if errs:
+                            n_err = min(len(errs), batch_len)
+                            return batch_len - n_err, n_err
+                    elif errs:
+                        return 0, batch_len
             elif kind == "otlp":
                 partial = data.get("partialSuccess")
+                if partial is not None and not isinstance(partial, dict):
+                    return 0, batch_len
                 if isinstance(partial, dict) and "rejectedSpans" in partial and partial["rejectedSpans"] is not None:
                     raw_rejected = partial["rejectedSpans"]
                     if isinstance(raw_rejected, bool):
                         return 0, batch_len
-                    try:
+                    if isinstance(raw_rejected, int):
+                        rejected = raw_rejected
+                    elif isinstance(raw_rejected, float):
+                        if not math.isfinite(raw_rejected) or raw_rejected != int(raw_rejected):
+                            return 0, batch_len
                         rejected = int(raw_rejected)
-                    except (TypeError, ValueError):
-                        return 0, batch_len
-                    if isinstance(raw_rejected, float) and raw_rejected != rejected:
+                    elif isinstance(raw_rejected, str) and re.fullmatch(r"\d+", raw_rejected.strip()):
+                        rejected = int(raw_rejected.strip())
+                    else:
                         return 0, batch_len
                     if rejected < 0:
                         return 0, batch_len
@@ -419,7 +430,7 @@ def _post_json_batch(
                         n_err = min(rejected, batch_len)
                         return batch_len - n_err, n_err
             return batch_len, 0
-    except (OSError, http.client.HTTPException, ValueError):
+    except (OSError, http.client.HTTPException, ValueError, OverflowError):
         return 0, batch_len
 
 

@@ -85,8 +85,8 @@ SECRET_PATTERNS: tuple[SecretPattern, ...] = (
     (re.compile(r"(<([\w.-]+)>)[^<]+(?=</\2>)", re.IGNORECASE), _keep_non_secret, 2),
     (re.compile(rf"(name:[ \t]*[\"']?(?<![\w.-])([\w.-]+)[\"']?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?value:[ \t]*){NOT_REDACTED}\S[^\n]*", re.IGNORECASE), _keep_non_secret, 2),
     (re.compile(rf"^([ \t]*(?:-[ \t]+)?[\"']?([\w.-]+)[\"']?[ \t]*:[ \t]*)(?![|>\{{\[]){NOT_REDACTED}\S[^\n]*", re.IGNORECASE | re.MULTILINE), _keep_non_secret, 2),
-    (re.compile(rf'((?<![\w.-])([\w.-]+)["\']?\s*[:=](?!=)\s*"){NOT_REDACTED}[^"\n]+(?=")', re.IGNORECASE), _keep_non_secret, 2),
-    (re.compile(rf"((?<![\w.-])([\w.-]+)[\"']?\s*[:=](?!=)\s*'){NOT_REDACTED}[^'\n]+(?=')", re.IGNORECASE), _keep_non_secret, 2),
+    (re.compile(rf'((?<![\w.-])([\w.-]+)["\']?\s*[:=](?!=)\s*"){NOT_REDACTED}(?:\\.|[^"\\\n])+(?=")', re.IGNORECASE), _keep_non_secret, 2),
+    (re.compile(rf"((?<![\w.-])([\w.-]+)[\"']?\s*[:=](?!=)\s*'){NOT_REDACTED}(?:\\.|[^'\\\n])+(?=')", re.IGNORECASE), _keep_non_secret, 2),
     (re.compile(rf"((?<![\w.-])([\w.-]+)[\"']?\s*[:=](?!=)\s*){NOT_REDACTED}[^\s\"'`;&,)}}\]]+", re.IGNORECASE), _keep_non_secret, 2),
     (re.compile(rf'((?<!\\)\\+"([\w.-]+)\\+"\s*:\s*\\+"){NOT_REDACTED}[^"\\]+', re.IGNORECASE), _keep_non_secret, 2),
 )

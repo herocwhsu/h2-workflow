@@ -61,7 +61,8 @@ export function isReadOnlyAgent(tools: readonly string[] | undefined, sandbox?: 
 		const name = entry.startsWith("+") ? entry.slice(1) : entry;
 		if (name.includes("*") || !READ_ONLY_BUILTINS.has(name)) return false;
 	}
-	return effectiveTools(entries).every((t) => READ_ONLY_BUILTINS.has(t));
+	const effective = effectiveTools(entries);
+	return effective.length > 0 && effective.every((t) => READ_ONLY_BUILTINS.has(t));
 }
 
 export interface ToolArgs {

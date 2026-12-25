@@ -60,6 +60,8 @@ class TestAgainstInstalledPi(unittest.TestCase):
     def test_extensions_typecheck_against_installed_pi(self) -> None:
         tsc = _tsc()
         if not tsc:
+            if os.environ.get("H2_REQUIRE_TSC") == "1":
+                self.fail("tsc not found (H2_REQUIRE_TSC=1)")
             self.skipTest("tsc not found")
         with tempfile.TemporaryDirectory() as tmp:
             root = self._mirror(tmp)

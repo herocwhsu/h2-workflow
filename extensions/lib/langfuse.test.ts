@@ -752,7 +752,7 @@ test("formatStatusMessage respects capture mode and redacts structured objects",
 	const nested = formatStatusMessage({ credentials: { host: "db.internal", val: "topsecret123" } }, "sanitized");
 	assert.ok(nested);
 	assert.doesNotMatch(nested, /db\.internal|topsecret123/);
-	const quoted = formatStatusMessage({ password: 'foo"bar_real_secret' }, "sanitized");
+	const quoted = formatStatusMessage({ error: 'password="foo\\"bar_real_secret"' }, "sanitized");
 	assert.ok(quoted);
 	assert.doesNotMatch(quoted, /bar_real_secret/);
 	assert.equal(formatStatusMessage("raw error text", "full"), "raw error text");
@@ -763,7 +763,19 @@ test("checkIngestionResponse and checkOtlpResponse fail closed on non-object JSO
 		assert.ok(checkIngestionResponse(200, body), `ingestion should reject ${body}`);
 		assert.ok(checkOtlpResponse(200, body), `otlp should reject ${body}`);
 	}
-	for (const val of [true, "all", 1.5, -1, ""]) {
+	for (const badErr of ['"boom"', '{"msg":"fail"}', "1"]) {
+		assert.ok(
+			checkIngestionResponse(200, `{"errors":${badErr}}`),
+			`ingestion should reject non-array errors=${badErr}`,
+		);
+	}
+	for (const badPs of ['"error"', "[1,2]", "1"]) {
+		assert.ok(
+			checkOtlpResponse(200, `{"partialSuccess":${badPs}}`),
+			`otlp should reject non-object partialSuccess=${badPs}`,
+		);
+	}
+	for (const val of [true, "all", 1.5, -1, "", [], [0], "0.0", "0x0"]) {
 		const body = JSON.stringify({ partialSuccess: { rejectedSpans: val } });
 		assert.ok(checkOtlpResponse(200, body), `otlp should reject rejectedSpans=${JSON.stringify(val)}`);
 	}
@@ -789,6 +801,7 @@ test("buildOtlpPayload preserves outer span-update timestamp when span-create ar
 			body: { id: sid, traceId: tid, name: "orig", startTime: "2026-12-20T00:00:02.000Z" },
 		},
 	]);
+	assert.ok(payload);
 	const spans = (payload.resourceSpans as Array<{ scopeSpans: Array<{ spans: Array<Record<string, unknown>> }> }>)[0]
 		.scopeSpans[0].spans;
 	assert.equal(spans.length, 1);

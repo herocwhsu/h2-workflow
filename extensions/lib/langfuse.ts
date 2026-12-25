@@ -75,8 +75,8 @@ const SECRET_PATTERNS: readonly SecretPattern[] = [
 	{ re: /(<([\w.-]+)>)[^<]+(?=<\/\2>)/gi, nameGroup: 2, keep: isNonSecret },
 	{ re: new RegExp(String.raw`(name:[ \t]*["']?(?<![\w.-])([\w.-]+)["']?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?value:[ \t]*)${NOT_REDACTED}\S[^\n]*`, "gi"), nameGroup: 2, keep: isNonSecret },
 	{ re: new RegExp(String.raw`^([ \t]*(?:-[ \t]+)?["']?([\w.-]+)["']?[ \t]*:[ \t]*)(?![|>{\[])${NOT_REDACTED}\S[^\n]*`, "gim"), nameGroup: 2, keep: isNonSecret },
-	{ re: new RegExp(String.raw`((?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*")${NOT_REDACTED}[^"\n]+(?=")`, "gi"), nameGroup: 2, keep: isNonSecret },
-	{ re: new RegExp(String.raw`((?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*')${NOT_REDACTED}[^'\n]+(?=')`, "gi"), nameGroup: 2, keep: isNonSecret },
+	{ re: new RegExp(String.raw`((?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*")${NOT_REDACTED}(?:\\.|[^"\\\n])+(?=")`, "gi"), nameGroup: 2, keep: isNonSecret },
+	{ re: new RegExp(String.raw`((?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*')${NOT_REDACTED}(?:\\.|[^'\\\n])+(?=')`, "gi"), nameGroup: 2, keep: isNonSecret },
 	{ re: new RegExp(String.raw`((?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*)${NOT_REDACTED}[^\s"'\`;&,)}\]]+`, "gi"), nameGroup: 2, keep: isNonSecret },
 	{ re: new RegExp(String.raw`((?<!\\)\\+"([\w.-]+)\\+"\s*:\s*\\+")${NOT_REDACTED}[^"\\]+`, "gi"), nameGroup: 2, keep: isNonSecret },
 ];
@@ -328,8 +328,13 @@ export function checkIngestionResponse(status: number, bodyText: string): string
 	}
 	if ("errors" in parsed) {
 		const errors = (parsed as { errors?: unknown }).errors;
-		if (Array.isArray(errors) && errors.length > 0) {
-			return `HTTP ${status}: ${errors.length} ingestion error(s): ${JSON.stringify(errors[0]).slice(0, 200)}`;
+		if (errors !== undefined && errors !== null) {
+			if (!Array.isArray(errors)) {
+				return `HTTP ${status}: invalid ingestion errors field: ${JSON.stringify(errors).slice(0, 120)}`;
+			}
+			if (errors.length > 0) {
+				return `HTTP ${status}: ${errors.length} ingestion error(s): ${JSON.stringify(errors[0]).slice(0, 200)}`;
+			}
 		}
 	}
 	return null;
@@ -348,13 +353,20 @@ export function checkOtlpResponse(status: number, bodyText: string): string | nu
 	}
 	if ("partialSuccess" in parsed) {
 		const ps = (parsed as { partialSuccess?: unknown }).partialSuccess;
+		if (ps !== undefined && ps !== null && (typeof ps !== "object" || Array.isArray(ps))) {
+			return `OTLP invalid partialSuccess field: ${JSON.stringify(ps).slice(0, 120)}`;
+		}
 		if (ps && typeof ps === "object" && !Array.isArray(ps) && "rejectedSpans" in ps) {
 			const raw = (ps as { rejectedSpans?: unknown; errorMessage?: unknown }).rejectedSpans;
 			if (raw !== undefined && raw !== null) {
-				if (typeof raw === "boolean") {
+				let rejected: number;
+				if (typeof raw === "number") {
+					rejected = raw;
+				} else if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+					rejected = Number(raw.trim());
+				} else {
 					return `OTLP invalid rejectedSpans value: ${String(raw)}`;
 				}
-				const rejected = typeof raw === "string" && raw.trim() === "" ? Number.NaN : Number(raw);
 				if (!Number.isInteger(rejected) || rejected < 0) {
 					return `OTLP invalid rejectedSpans value: ${String(raw)}`;
 				}

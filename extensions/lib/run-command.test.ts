@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
-import { runShellCommand } from "./run-command.ts";
+import { runCommandArgv, runShellCommand } from "./run-command.ts";
 
 const here = process.cwd();
 
@@ -45,4 +45,20 @@ test("long output is cut to the end", async () => {
 	const r = await runShellCommand("yes line | head -n 5000", { cwd: here, timeoutMs: 5000, maxOutputChars: 100 });
 	assert.ok(r.output.startsWith("...[truncated]..."));
 	assert.ok(r.output.length < 200);
+});
+
+test("input is written to stdin when provided", async () => {
+	const r = await runShellCommand("cat", { cwd: here, timeoutMs: 5000, input: "hello stdin" });
+	assert.deepEqual([r.ok, r.exitCode, r.output], [true, 0, "hello stdin"]);
+});
+
+test("runCommandArgv bypasses shell expansion and separates stdout when requested", async () => {
+	const literal = "$(echo SHOULD_NOT_RUN)";
+	const r = await runCommandArgv("printf", ["%s", literal], {
+		cwd: here,
+		timeoutMs: 5000,
+		separateStdout: true,
+	});
+	assert.equal(r.ok, true);
+	assert.equal(r.stdout, literal);
 });

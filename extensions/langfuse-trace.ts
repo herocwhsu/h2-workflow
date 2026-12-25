@@ -330,7 +330,7 @@ export default function (pi: ExtensionAPI) {
 
 	let flushChain: Promise<boolean> = Promise.resolve(true);
 
-	const runFlush = async (): Promise<boolean> => {
+	const runFlush = async (ctx: OtlpTraceContext | undefined): Promise<boolean> => {
 		if (!isReady()) return true;
 		await drainSpool();
 		if (queue.length === 0) return true;
@@ -338,7 +338,7 @@ export default function (pi: ExtensionAPI) {
 		queue = [];
 
 		try {
-			const failed = await sendBatch(batch, activeRun?.traceContext ?? lastTraceContext);
+			const failed = await sendBatch(batch, ctx);
 			sentCount += batch.length - failed.length;
 			if (failed.length === 0) {
 				lastError = null;
@@ -355,8 +355,9 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const flush = (): Promise<boolean> => {
-		const next = flushChain.catch(() => false).then(runFlush);
+	const flush = (ctx?: OtlpTraceContext): Promise<boolean> => {
+		const snapCtx = ctx ?? activeRun?.traceContext ?? lastTraceContext;
+		const next = flushChain.catch(() => false).then(() => runFlush(snapCtx));
 		flushChain = next;
 		return next;
 	};

@@ -22,10 +22,48 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEMPLATES_DIR="$(cd "$HERE/../templates/semgrep" && pwd)"
 REPO_ROOT="$(git -C "${REPO_ARG:-$PWD}" rev-parse --show-toplevel 2>/dev/null || (cd "${REPO_ARG:-$PWD}" && pwd))"
 HARNESS_FILE="$REPO_ROOT/agent-harness.json"
+HARNESS_TMP=""
+cleanup_harness() {
+  if [[ -n "$HARNESS_TMP" ]]; then
+    rm -f "$HARNESS_TMP"
+  fi
+}
+trap cleanup_harness EXIT
 
-if [[ ! -f "$HARNESS_FILE" ]]; then
-  echo "  SKIP  no agent-harness.json in $REPO_ROOT"
-  exit 0
+if [[ -L "$HARNESS_FILE" ]]; then
+  echo "semgrep-runner: agent-harness.json must not be a symlink" >&2
+  exit 2
+fi
+
+HARNESS_BASE="$(python3 "$HERE/hookcfg.py" base "$REPO_ROOT" 2>/dev/null || true)"
+if [[ -n "$HARNESS_BASE" ]]; then
+  tree_entry="$(git -C "$REPO_ROOT" ls-tree "$HARNESS_BASE" -- agent-harness.json 2>/dev/null || true)"
+  if [[ "$tree_entry" == 120000* ]]; then
+    echo "semgrep-runner: agent-harness.json must not be a symlink" >&2
+    exit 2
+  fi
+  BASE_HARNESS_TMP="$(mktemp)"
+  rc=0
+  python3 "$HERE/hookcfg.py" show "$REPO_ROOT" agent-harness.json > "$BASE_HARNESS_TMP" 2>/dev/null || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    HARNESS_FILE="$BASE_HARNESS_TMP"
+    HARNESS_TMP="$BASE_HARNESS_TMP"
+  elif [[ "$rc" -eq 1 ]]; then
+    rm -f "$BASE_HARNESS_TMP"
+    if [[ ! -f "$HARNESS_FILE" ]]; then
+      echo "  SKIP  no agent-harness.json in $REPO_ROOT"
+      exit 0
+    fi
+  else
+    rm -f "$BASE_HARNESS_TMP"
+    echo "semgrep-runner: failed to read agent-harness.json at merge-base (rc=$rc)" >&2
+    exit 2
+  fi
+else
+  if [[ ! -f "$HARNESS_FILE" ]]; then
+    echo "  SKIP  no agent-harness.json in $REPO_ROOT"
+    exit 0
+  fi
 fi
 
 python3 - "$HARNESS_FILE" "$TEMPLATES_DIR" "$REPO_ROOT" "$DRY_RUN" "$SCAN_ALL" "$HERE" <<'PY'

@@ -13,7 +13,7 @@ Generic checks live here; a repo keeps only what is its own. Repo settings are t
 | `checkov-guard.sh` | stop | user-level | `hooks.checkov` exists |
 | `verify-gate.sh` | stop | **the repo**, through a shim | `hooks.verify` exists |
 
-`sync-host.py` registers `global-hook.sh <claude|codex|agy> <edit|stop>` once per user. The Pi gate (`extensions/harness-gates.ts`) runs `semgrep-runner.sh`, `checkov-guard.sh` and `secret-scan.sh` from the same file, plus the repo's `verify` commands; it has no edit-time hook besides the shell syntax check, so `placeholder-guard.sh` does not run there.
+`sync-host.py` registers `global-hook.sh <claude|codex|agy> <edit|stop>` once per user. The Pi gate (`extensions/harness-gates.ts`) reads `agent-harness.json` from the merge-base when present there (via `hookcfg.py`, failing closed on symlink/corrupt/unreadable config, and falling back to the repo-root working copy only when absent at merge-base or when no git base exists) and runs `semgrep-runner.sh`, `checkov-guard.sh`, `secret-scan.sh`, `placeholder-guard.sh` (right after configured YAML edits, before any commit can hide the diff), and the repo's `verify` commands.
 
 `verify-gate.sh` is never run by the user-level hook: it executes the `verify` commands the repo declares, and a user-level hook running commands from any cloned repo would bypass the agent's own trust prompt. The repo opts in by wiring it itself, with its own timeout:
 
@@ -54,7 +54,7 @@ exec bash "$gate"
 
 **A turn cannot weaken its own gate.** `agent-harness.json` is repo content the agent can edit, delete or commit. The hooks read it as of the merge-base with upstream (else `origin/HEAD`, else `HEAD`), so a change takes effect once it is pushed, and a working copy that differs gets a note. The same goes for everything else that tunes a check: the `checkov` baseline and `.checkov.yaml`, the `verify` commands (the merge-base list always runs, commands the turn adds run too), and `.gitleaksignore` and `.gitleaks.toml`. So a false positive that needs an ignore entry stays blocked until a human pushes that entry. `agent-harness.json` must not be a symlink.
 
-What this does not stop: the base is a local git ref, so a turn that rewrites `refs/remotes/origin/*` or the branch's upstream moves the base with it; a branch with no upstream and no `origin/HEAD` is measured against `HEAD`, so a commit made during the turn counts as already checked (give the branch an upstream); the `verify` commands still run the working tree's scripts (`./init.sh`); an inline `gitleaks:allow` comment is honoured; and the Pi gate finds its repo by the working copy (deleting `agent-harness.json` skips its gates). These are guards against mistakes and shortcuts, not a sandbox.
+What this does not stop: the base is a local git ref, so a turn that rewrites `refs/remotes/origin/*` or the branch's upstream moves the base with it; a branch with no upstream and no `origin/HEAD` is measured against `HEAD`, so a commit made during the turn counts as already checked (give the branch an upstream); the `verify` commands still run the working tree's scripts (`./init.sh`); and an inline `gitleaks:allow` comment is honoured. These are guards against mistakes and shortcuts, not a sandbox.
 
 ## Time
 

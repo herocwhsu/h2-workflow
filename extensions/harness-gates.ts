@@ -3,13 +3,15 @@
  *
  * Bridges a repo's `agent-harness.json` verify commands
  * into Pi's mechanical `agent_before_settle` lifecycle, plus quick shell-syntax checks
- * on `.sh` edits.
+ * on `.sh` edits and `placeholder-guard.sh` on `.yaml`/`.yml` edits (when configured).
  *
  * Behavior:
- *   - Auto-activates in repos containing `agent-harness.json` (zero friction in other repos).
+ *   - Auto-activates in repos containing `agent-harness.json` (read from the merge-base
+ *     via `hooks/hookcfg.py`, failing closed on symlink/corrupt/unreadable merge-base config).
  *   - Tracks whether `edit` or `write` modified files during the current run.
+ *   - Runs `placeholder-guard.sh` right after YAML edits (before any commit can hide the diff).
  *   - Before settling after file edits, runs `verify` commands from `agent-harness.json`
- *     plus the bundled `hooks/semgrep-runner.sh` and `hooks/secret-scan.sh`.
+ *     plus the bundled `hooks/semgrep-runner.sh`, `hooks/checkov-guard.sh`, and `hooks/secret-scan.sh`.
  *   - On failure, feeds error output back to the model and continues automatically
  *     (up to MAX_GATE_RETRIES per run to avoid infinite loops).
  *
@@ -22,52 +24,14 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { EditTracker } from "./lib/edit-tracker.ts";
-import { type CommandResult, runShellCommand } from "./lib/run-command.ts";
+import { type HarnessResolution, type RepoHarness, resolveRepoHarness } from "./lib/harness-gates.ts";
+import { type CommandResult, runCommandArgv, runShellCommand } from "./lib/run-command.ts";
 import { type GateResultEvent, WORKFLOW_EVENTS } from "./workflow-events.ts";
 
 const MAX_GATE_RETRIES = 2;
 const VERIFY_TIMEOUT_MS = 300_000;
 const MAX_OUTPUT_CHARS = 5000;
-
-interface AgentHarnessConfig {
-	project?: { name?: string };
-	stack?: string[];
-	skills?: string[];
-	semgrep?: {
-		enabled?: boolean;
-		extends?: string[];
-		rulesets?: string[];
-		include?: string[];
-		exclude?: string[];
-		extraConfig?: string;
-		args?: string[];
-	};
-	verify?: string[];
-}
-
-interface RepoHarness {
-	rootDir: string;
-	configPath: string;
-	config: AgentHarnessConfig;
-}
-
-function findRepoHarness(cwd: string): RepoHarness | null {
-	let current = path.resolve(cwd);
-	while (true) {
-		const candidate = path.join(current, "agent-harness.json");
-		if (fs.existsSync(candidate)) {
-			try {
-				const parsed = JSON.parse(fs.readFileSync(candidate, "utf-8")) as AgentHarnessConfig;
-				return { rootDir: current, configPath: candidate, config: parsed };
-			} catch {
-				return null;
-			}
-		}
-		const parent = path.dirname(current);
-		if (parent === current) return null;
-		current = parent;
-	}
-}
+const HOOKS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "hooks");
 
 function runCommand(
 	cmd: string,
@@ -86,13 +50,19 @@ async function runVerifySuite(
 	let commands = Array.isArray(harness.config.verify) ? harness.config.verify.filter(Boolean) : [];
 	// The merge-base list plus what the turn added (hookcfg.py verify-cmds), so a turn cannot drop the
 	// commands it must pass by editing agent-harness.json. Same rule as the Stop hooks.
-	const hookcfg = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "hooks", "hookcfg.py");
+	const hookcfg = path.join(HOOKS_DIR, "hookcfg.py");
 	if (fs.existsSync(hookcfg)) {
-		const listed = await runCommand(`python3 "${hookcfg}" verify-cmds "${harness.rootDir}"`, harness.rootDir, signal, 20_000);
+		const listed = await runCommandArgv("python3", [hookcfg, "verify-cmds", harness.rootDir], {
+			cwd: harness.rootDir,
+			timeoutMs: 20_000,
+			signal,
+			maxOutputChars: MAX_OUTPUT_CHARS,
+			separateStdout: true,
+		});
 		if (!listed.ok) {
 			return { ok: false, failedCmd: "hookcfg.py verify-cmds", exitCode: listed.exitCode, output: listed.output };
 		}
-		commands = listed.output.split("\n").filter(Boolean);
+		commands = (listed.stdout ?? "").split("\n").filter(Boolean);
 	}
 	for (const cmd of commands) {
 		const res = await runCommand(cmd, harness.rootDir, signal);
@@ -103,14 +73,14 @@ async function runVerifySuite(
 
 	const alreadyRunsSemgrep = commands.some((cmd) => /\bsemgrep\b/.test(cmd));
 	if (!alreadyRunsSemgrep && harness.config.semgrep && harness.config.semgrep.enabled !== false) {
-		const bundledSemgrep = path.resolve(
-			path.dirname(fileURLToPath(import.meta.url)),
-			"..",
-			"hooks",
-			"semgrep-runner.sh",
-		);
+		const bundledSemgrep = path.join(HOOKS_DIR, "semgrep-runner.sh");
 		if (fs.existsSync(bundledSemgrep)) {
-			const res = await runCommand(`bash "${bundledSemgrep}"`, harness.rootDir, signal, 90_000);
+			const res = await runCommandArgv("bash", [bundledSemgrep], {
+				cwd: harness.rootDir,
+				timeoutMs: 90_000,
+				signal,
+				maxOutputChars: MAX_OUTPUT_CHARS,
+			});
 			// Exit 1 is a semgrep tool failure (offline registry), not a finding: retrying the turn
 			// cannot fix it. A time-out is said as such: the scan is not skipped, it is too slow.
 			if (res.timedOut) {
@@ -125,31 +95,29 @@ async function runVerifySuite(
 
 	// Always run it: the script skips itself unless hooks.checkov is configured, and reads the
 	// merge-base copy of agent-harness.json, which a turn must not be able to weaken.
-	{
-		const bundledCheckov = path.resolve(
-			path.dirname(fileURLToPath(import.meta.url)),
-			"..",
-			"hooks",
-			"checkov-guard.sh",
-		);
-		if (fs.existsSync(bundledCheckov)) {
-			const res = await runCommand(`bash "${bundledCheckov}"`, harness.rootDir, signal, 150_000);
-			if (!res.ok) {
-				return { ok: false, failedCmd: bundledCheckov, exitCode: res.exitCode, output: res.output };
-			}
+	const bundledCheckov = path.join(HOOKS_DIR, "checkov-guard.sh");
+	if (fs.existsSync(bundledCheckov)) {
+		const res = await runCommandArgv("bash", [bundledCheckov], {
+			cwd: harness.rootDir,
+			timeoutMs: 150_000,
+			signal,
+			maxOutputChars: MAX_OUTPUT_CHARS,
+		});
+		if (!res.ok) {
+			return { ok: false, failedCmd: bundledCheckov, exitCode: res.exitCode, output: res.output };
 		}
 	}
 
 	const alreadyScansSecrets = commands.some((cmd) => /\b(gitleaks|secret-scan\.sh)\b/.test(cmd));
 	if (!alreadyScansSecrets) {
-		const bundledSecretScan = path.resolve(
-			path.dirname(fileURLToPath(import.meta.url)),
-			"..",
-			"hooks",
-			"secret-scan.sh",
-		);
+		const bundledSecretScan = path.join(HOOKS_DIR, "secret-scan.sh");
 		if (fs.existsSync(bundledSecretScan)) {
-			const res = await runCommand(`bash "${bundledSecretScan}"`, harness.rootDir, signal, 60_000);
+			const res = await runCommandArgv("bash", [bundledSecretScan], {
+				cwd: harness.rootDir,
+				timeoutMs: 60_000,
+				signal,
+				maxOutputChars: MAX_OUTPUT_CHARS,
+			});
 			if (!res.ok) {
 				return { ok: false, failedCmd: bundledSecretScan, exitCode: res.exitCode, output: res.output };
 			}
@@ -164,38 +132,43 @@ export default function (pi: ExtensionAPI) {
 		process.env.H2_WORKFLOW_DISABLE_GATES === "1" ? false : null;
 	let editedThisRun = false;
 	let editedShellFiles = new Set<string>();
+	let pendingPlaceholderFailures = new Map<string, { exitCode: number; output: string }>();
 	let retriesThisRun = 0;
 
-	const isEnabledFor = (harness: RepoHarness | null): boolean => {
+	const isEnabledFor = (res: HarnessResolution): boolean => {
 		if (enabledOverride !== null) return enabledOverride;
-		return harness !== null;
+		return res.status !== "none";
 	};
 
 	const updateStatus = (ctx: ExtensionContext) => {
 		if (!ctx.hasUI) return;
-		const harness = findRepoHarness(ctx.cwd);
-		if (!isEnabledFor(harness) || !harness) {
+		const res = resolveRepoHarness(ctx.cwd);
+		if (!isEnabledFor(res) || res.status === "none") {
 			ctx.ui.setStatus("harness-gates", undefined);
 			return;
 		}
-		const count = harness.config.verify?.length ?? 0;
-		ctx.ui.setStatus(
-			"harness-gates",
-			ctx.ui.theme.fg("dim", `gates:${count}`),
-		);
+		if (res.status === "error") {
+			ctx.ui.setStatus("harness-gates", ctx.ui.theme.fg("error", "gates:ERR"));
+			return;
+		}
+		const count = res.harness.config.verify?.length ?? 0;
+		ctx.ui.setStatus("harness-gates", ctx.ui.theme.fg("dim", `gates:${count}`));
+	};
+
+	const resetRunState = () => {
+		editedThisRun = false;
+		editedShellFiles = new Set<string>();
+		pendingPlaceholderFailures = new Map<string, { exitCode: number; output: string }>();
+		retriesThisRun = 0;
 	};
 
 	pi.on("session_start", (_event, ctx) => {
-		editedThisRun = false;
-		editedShellFiles = new Set<string>();
-		retriesThisRun = 0;
+		resetRunState();
 		updateStatus(ctx);
 	});
 
 	pi.on("agent_settled", () => {
-		editedThisRun = false;
-		editedShellFiles = new Set<string>();
-		retriesThisRun = 0;
+		resetRunState();
 	});
 
 	const editTracker = new EditTracker();
@@ -208,9 +181,49 @@ export default function (pi: ExtensionAPI) {
 		if (!edited) return;
 
 		editedThisRun = true;
-		if (filePath && filePath.endsWith(".sh")) {
-			const resolved = path.resolve(ctx.cwd, filePath);
+		if (!filePath) return;
+		const resolved = path.resolve(ctx.cwd, filePath);
+		if (resolved.endsWith(".sh")) {
 			editedShellFiles.add(resolved);
+			return;
+		}
+		if (resolved.endsWith(".yaml") || resolved.endsWith(".yml")) {
+			const res = resolveRepoHarness(ctx.cwd);
+			if (!isEnabledFor(res) || res.status === "none") return;
+			const placeholderConfigured =
+				res.status === "ok" &&
+				Boolean(res.harness.config.hooks?.placeholder && res.harness.config.hooks.placeholder.enabled !== false);
+			if (res.status === "ok" && !placeholderConfigured) return;
+
+			const bundledPlaceholderGuard = path.join(HOOKS_DIR, "placeholder-guard.sh");
+			if (!fs.existsSync(bundledPlaceholderGuard) || !fs.existsSync(resolved)) return;
+			const guard = await runCommandArgv("bash", [bundledPlaceholderGuard], {
+				cwd: ctx.cwd,
+				timeoutMs: 15_000,
+				signal: ctx.signal,
+				maxOutputChars: MAX_OUTPUT_CHARS,
+				input: JSON.stringify({ tool_input: { file_path: resolved } }),
+			});
+			if (!guard.ok) {
+				pendingPlaceholderFailures.set(resolved, { exitCode: guard.exitCode, output: guard.output });
+				pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
+					gate: "placeholder_guard",
+					passed: false,
+					exitCode: guard.exitCode,
+					command: `placeholder-guard.sh ${path.basename(resolved)}`,
+					detail: guard.output,
+				} satisfies GateResultEvent);
+			} else {
+				pendingPlaceholderFailures.delete(resolved);
+				if (placeholderConfigured) {
+					pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
+						gate: "placeholder_guard",
+						passed: true,
+						exitCode: 0,
+						command: `placeholder-guard.sh ${path.basename(resolved)}`,
+					} satisfies GateResultEvent);
+				}
+			}
 		}
 	});
 
@@ -218,13 +231,18 @@ export default function (pi: ExtensionAPI) {
 		if (event.outcome !== "completed" || !event.context.canContinue) return;
 		if (!editedThisRun) return;
 
-		const harness = findRepoHarness(ctx.cwd);
-		if (!isEnabledFor(harness)) return;
+		const resolution = resolveRepoHarness(ctx.cwd);
+		if (!isEnabledFor(resolution)) return;
 
 		// Fast syntax check for any modified shell scripts
 		for (const shFile of editedShellFiles) {
 			if (!fs.existsSync(shFile)) continue;
-			const syntax = await runCommand(`bash -n "${shFile}"`, ctx.cwd, ctx.signal, 15_000);
+			const syntax = await runCommandArgv("bash", ["-n", shFile], {
+				cwd: ctx.cwd,
+				timeoutMs: 15_000,
+				signal: ctx.signal,
+				maxOutputChars: MAX_OUTPUT_CHARS,
+			});
 			if (!syntax.ok) {
 				pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
 					gate: "shell_syntax",
@@ -264,9 +282,61 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
-		if (!harness) return;
+		// Block settling if any YAML edit failed placeholder-guard.sh (checked at edit time, before any commit).
+		if (pendingPlaceholderFailures.size > 0 && retriesThisRun < MAX_GATE_RETRIES) {
+			const [failedYaml, failure] = pendingPlaceholderFailures.entries().next().value!;
+			retriesThisRun += 1;
+			return {
+				entries: [
+					...event.entries,
+					{
+						type: "custom_message",
+						customType: "harness-gate-failed",
+						content: [
+							`[Harness Gate] Placeholder guard failed for ${failedYaml} (exit ${failure.exitCode}):`,
+							"```",
+							failure.output || "(no output)",
+							"```",
+							"Fix the placeholder-guard failure before finishing.",
+						].join("\n"),
+						display: true,
+					},
+				],
+				continue: true,
+			};
+		}
+
+		if (resolution.status === "none") return;
 		if (retriesThisRun >= MAX_GATE_RETRIES) return;
 
+		if (resolution.status === "error") {
+			pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
+				gate: "harness_verify",
+				passed: false,
+				exitCode: 2,
+				command: "agent-harness.json",
+				detail: resolution.reason,
+			} satisfies GateResultEvent);
+			retriesThisRun += 1;
+			return {
+				entries: [
+					...event.entries,
+					{
+						type: "custom_message",
+						customType: "harness-gate-failed",
+						content: [
+							"[Harness Gate] Failed to load agent-harness.json:",
+							resolution.reason,
+							"Fix the harness configuration error before finishing.",
+						].join("\n"),
+						display: true,
+					},
+				],
+				continue: true,
+			};
+		}
+
+		const harness = resolution.harness;
 		if (ctx.hasUI) {
 			ctx.ui.notify(
 				`Running harness verify (${harness.config.project?.name ?? path.basename(harness.rootDir)})...`,
@@ -286,6 +356,7 @@ export default function (pi: ExtensionAPI) {
 		if (result.ok) {
 			editedThisRun = false;
 			editedShellFiles.clear();
+			pendingPlaceholderFailures.clear();
 			return;
 		}
 
@@ -315,7 +386,7 @@ export default function (pi: ExtensionAPI) {
 		description: "Inspect, toggle, or run agent-harness.json verification gates (status|on|off|run)",
 		handler: async (args, ctx) => {
 			const sub = (args.trim().split(/\s+/)[0] || "status").toLowerCase();
-			const harness = findRepoHarness(ctx.cwd);
+			const resolution = resolveRepoHarness(ctx.cwd);
 
 			if (sub === "on") {
 				enabledOverride = true;
@@ -326,14 +397,20 @@ export default function (pi: ExtensionAPI) {
 			if (sub === "off") {
 				enabledOverride = false;
 				updateStatus(ctx);
-				ctx.ui.notify("Harness gates: OFF", "info");
+				ctx.ui.notify("Harness gates: OFF", "info",
+				);
 				return;
 			}
 			if (sub === "run") {
-				if (!harness) {
+				if (resolution.status === "none") {
 					ctx.ui.notify("No agent-harness.json found in this directory tree.", "warning");
 					return;
 				}
+				if (resolution.status === "error") {
+					ctx.ui.notify(`Harness config error: ${resolution.reason}`, "error");
+					return;
+				}
+				const harness = resolution.harness;
 				ctx.ui.notify(`Running verify suite in ${harness.rootDir}...`, "info");
 				const res = await runVerifySuite(harness);
 				for (const w of res.warnings ?? []) ctx.ui.notify(w, "warning");
@@ -352,10 +429,16 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
-			const enabled = isEnabledFor(harness);
-			const verifyList = harness?.config.verify?.join(", ") || "none";
+			const enabled = isEnabledFor(resolution);
+			const configInfo =
+				resolution.status === "ok"
+					? resolution.harness.configPath
+					: resolution.status === "error"
+						? `ERROR: ${resolution.reason}`
+						: "none";
+			const verifyList = resolution.status === "ok" ? resolution.harness.config.verify?.join(", ") || "none" : "none";
 			ctx.ui.notify(
-				`Harness gates: ${enabled ? "ON" : "OFF"} | config: ${harness ? harness.configPath : "none"} | verify: ${verifyList}`,
+				`Harness gates: ${enabled ? "ON" : "OFF"} | config: ${configInfo} | verify: ${verifyList}`,
 				"info",
 			);
 		},

@@ -12,17 +12,30 @@ from typing import Any, Optional
 
 import agentfs
 
-_EFFORT_SUFFIX_RE = re.compile(
-    r"(?:-(?:l|m|h|xh|low|medium|high|xhigh|minimal|max|thinking|preview|latest)|:(?:low|medium|high|xhigh|minimal|max|thinking|preview|latest))$"
+_EFFORT_SUFFIXES = tuple(
+    sorted(
+        {
+            "-l", "-m", "-h", "-xh", "-low", "-medium", "-high", "-xhigh",
+            "-minimal", "-max", "-thinking", "-preview", "-latest",
+            ":low", ":medium", ":high", ":xhigh", ":minimal", ":max",
+            ":thinking", ":preview", ":latest",
+        },
+        key=len,
+        reverse=True,
+    )
 )
 
 
 def _strip_effort_suffixes(model_base: str) -> str:
     while True:
-        stripped = _EFFORT_SUFFIX_RE.sub("", model_base)
-        if stripped == model_base:
+        matched = False
+        for suffix in _EFFORT_SUFFIXES:
+            if model_base.endswith(suffix):
+                model_base = model_base[: -len(suffix)]
+                matched = True
+                break
+        if not matched:
             return model_base
-        model_base = stripped
 _DEFAULT_CATALOG_PATH = pathlib.Path(__file__).resolve().parent.parent.parent / "catalog.json"
 _CATALOG_CACHE: dict[pathlib.Path, tuple[int, dict[str, Any]]] = {}
 

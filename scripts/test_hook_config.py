@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
 REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
@@ -20,6 +21,30 @@ ENV = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
 }
+
+
+def _wait_for_pid(pidfile: pathlib.Path, timeout: float = 10.0) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pidfile.exists():
+            text = pidfile.read_text(encoding="utf-8").strip()
+            if text.isdigit():
+                return int(text)
+        time.sleep(0.05)
+    raise AssertionError(f"timed out after {timeout}s waiting for PID in {pidfile}")
+
+
+def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.05)
+    return False
 
 
 def git(repo: pathlib.Path, *args: str) -> None:
@@ -476,15 +501,19 @@ class TestVerifyGate(unittest.TestCase):
             self.assertEqual(gate({"session_id": "s", "stop_hook_active": True}).returncode, 2)
 
     def test_the_timed_out_command_is_killed_even_if_it_ignores_term(self) -> None:
+        import signal
         with tempfile.TemporaryDirectory() as td:
-            tag = f"35.{os.getpid()}"
-            _, gate = self.slow(td, f'(trap "" TERM; exec sleep {tag}) & wait')
+            pidfile = pathlib.Path(td) / "child.pid"
+            # sh -c records the actual child PID (not the outer bash's $$).
+            _, gate = self.slow(td, f'sh -c \'trap "" TERM; echo $$ > "{pidfile}"; exec sleep 35\' & wait')
             self.assertEqual(gate({}).returncode, 2)
-            import time
-            time.sleep(1)
-            alive = subprocess.run(["pgrep", "-f", f"sleep {tag}"], capture_output=True).returncode == 0
+            pid = _wait_for_pid(pidfile, timeout=5.0)
+            alive = not _wait_dead(pid, timeout=5.0)
             if alive:
-                subprocess.run(["pkill", "-9", "-f", f"sleep {tag}"])
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             self.assertFalse(alive, "a child that ignores TERM survived")
 
     def test_eperm_from_a_dying_group_is_still_a_timeout(self) -> None:
@@ -502,24 +531,22 @@ class TestVerifyGate(unittest.TestCase):
 
     def test_ending_the_hook_ends_the_command(self) -> None:
         import signal
-        import time
         with tempfile.TemporaryDirectory() as td:
-            tag = f"33.{os.getpid()}"
-            repo = make_repo(td, self.harness([f"sleep {tag}; true"], deadline=60), {"a.txt": "x\n"})
+            pidfile = pathlib.Path(td) / "child.pid"
+            repo = make_repo(td, self.harness([f'sh -c \'echo $$ > "{pidfile}"; exec sleep 60\''], deadline=60), {"a.txt": "x\n"})
             proc = subprocess.Popen(["bash", str(HOOKS / "verify-gate.sh")], cwd=repo, stdin=subprocess.PIPE,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV)
             proc.stdin.write(b"{}")
             proc.stdin.close()
-            for _ in range(100):
-                if subprocess.run(["pgrep", "-f", f"^sleep {tag}"], capture_output=True).returncode == 0:
-                    break
-                time.sleep(0.1)
+            pid = _wait_for_pid(pidfile)
             subprocess.run(["pkill", "-TERM", "-P", str(proc.pid)])  # the runner the hook started
             proc.wait(timeout=20)
-            time.sleep(1)
-            alive = subprocess.run(["pgrep", "-f", f"sleep {tag}"], capture_output=True).returncode == 0
+            alive = not _wait_dead(pid, timeout=5.0)
             if alive:
-                subprocess.run(["pkill", "-f", f"sleep {tag}"])
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             self.assertFalse(alive, "ending the hook left the command running")
 
     def test_global_hook_never_runs_verify_by_itself(self) -> None:
@@ -591,28 +618,55 @@ class TestDeadline(unittest.TestCase):
         self.assertEqual(res.returncode, 143)
 
     def test_kills_the_whole_group_after_the_deadline(self) -> None:
+        import signal
         with tempfile.TemporaryDirectory() as td:
+            pidfile = pathlib.Path(td) / "child.pid"
             marker = pathlib.Path(td) / "alive"
-            res = self.run_deadline("1", "bash", "-c", f"(sleep 3; touch {marker}) & sleep 30")
+            res = self.run_deadline(
+                "1",
+                "bash",
+                "-c",
+                f'sh -c \'echo $$ > "{pidfile}"; sleep 3; touch "{marker}"\' & sleep 30',
+            )
             self.assertEqual(res.returncode, 1)
             self.assertIn("did NOT run to the end", res.stderr)
-            import time
-            time.sleep(3.5)
+            pid = _wait_for_pid(pidfile, timeout=5.0)
+            alive = not _wait_dead(pid, timeout=3.0)
+            if alive:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self.assertFalse(alive, "a child outlived its deadline")
+            time.sleep(2.5)
             self.assertFalse(marker.exists(), "a child outlived its deadline")
 
 
 class TestDeadlineSignals(unittest.TestCase):
     def test_killing_deadline_py_stops_its_check_too(self) -> None:
         import signal
-        import time
         with tempfile.TemporaryDirectory() as td:
+            pidfile = pathlib.Path(td) / "child.pid"
             marker = pathlib.Path(td) / "alive"
-            proc = subprocess.Popen(["python3", str(HOOKS / "deadline.py"), "30", "bash", "-c",
-                                     f"trap '' TERM; (sleep 5; touch {marker}) & sleep 30"])
-            time.sleep(1)
+            proc = subprocess.Popen([
+                "python3",
+                str(HOOKS / "deadline.py"),
+                "30",
+                "bash",
+                "-c",
+                f'trap "" TERM; sh -c \'echo $$ > "{pidfile}"; sleep 4; touch "{marker}"\' & sleep 30',
+            ])
+            pid = _wait_for_pid(pidfile)
             proc.send_signal(signal.SIGTERM)
             self.assertEqual(proc.wait(timeout=20), 128 + signal.SIGTERM)
-            time.sleep(5)
+            alive = not _wait_dead(pid, timeout=3.0)
+            if alive:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self.assertFalse(alive, "the check outlived the hook that was killed")
+            time.sleep(1.5)
             self.assertFalse(marker.exists(), "the check outlived the hook that was killed")
 
 
@@ -635,17 +689,30 @@ class TestMissingHarnessFile(unittest.TestCase):
 class TestDeadlineSecondSignal(unittest.TestCase):
     def test_a_second_term_does_not_cut_the_cleanup_short(self) -> None:
         import signal
-        import time
         with tempfile.TemporaryDirectory() as td:
+            pidfile = pathlib.Path(td) / "child.pid"
             marker = pathlib.Path(td) / "alive"
-            proc = subprocess.Popen(["python3", str(HOOKS / "deadline.py"), "30", "bash", "-c",
-                                     f"trap '' TERM; (sleep 4; touch {marker}) & sleep 30"])
-            time.sleep(1)
+            proc = subprocess.Popen([
+                "python3",
+                str(HOOKS / "deadline.py"),
+                "30",
+                "bash",
+                "-c",
+                f'trap "" TERM; sh -c \'echo $$ > "{pidfile}"; sleep 4; touch "{marker}"\' & sleep 30',
+            ])
+            pid = _wait_for_pid(pidfile)
             proc.send_signal(signal.SIGTERM)
             time.sleep(0.3)
             proc.send_signal(signal.SIGTERM)
             proc.wait(timeout=20)
-            time.sleep(4)
+            alive = not _wait_dead(pid, timeout=3.0)
+            if alive:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self.assertFalse(alive)
+            time.sleep(1.5)
             self.assertFalse(marker.exists())
 
 

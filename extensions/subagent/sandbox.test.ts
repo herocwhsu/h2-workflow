@@ -52,4 +52,5 @@ test("isReadOnlyAgent allows retrying sandboxed and strictly read-only built-in 
 	assert.equal(isReadOnlyAgent(["read", "edit"]), false);
 	assert.equal(isReadOnlyAgent(["read", "mcp_write"]), false);
 	assert.equal(isReadOnlyAgent(["read", "r*"]), false);
+	assert.equal(isReadOnlyAgent(["-*"]), false);
 });

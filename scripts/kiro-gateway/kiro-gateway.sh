@@ -237,7 +237,7 @@ _require_fix() {
   if git -C "$repo" apply --check "$patch" 2>/dev/null; then
     git -C "$repo" apply "$patch" || die "$label patch --check passed but apply failed in $repo — aborting."
   else
-    die "$label patch will not apply cleanly to $repo — aborting before build. Resolve manually."
+    die "$label patch will not apply cleanly to $repo — aborting before build. If an older tracked patch is already applied, reset the patched file (e.g. git -C \"$repo\" checkout -- kiro/pricing.py kiro/telemetry.py) and retry."
   fi
   for m in "$marker" "${extra_markers[@]+"${extra_markers[@]}"}"; do
     grep -Eq "$m" "$file" || die "Fix-guard: $label still absent after patch — aborting."
@@ -468,10 +468,13 @@ render_env_file() {
       if [[ -n "${LANGFUSE_SKIP_CLIENTS+x}" ]]; then
         lf_skip="$LANGFUSE_SKIP_CLIENTS"
       elif grep -q '^LANGFUSE_SKIP_CLIENTS=' "$lf_env"; then
-        lf_skip=$(awk -F= '/^LANGFUSE_SKIP_CLIENTS=/{sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); print; exit}' "$lf_env")
+        lf_skip=$(awk -F= '/^LANGFUSE_SKIP_CLIENTS=/{sub(/^[^=]*=/,""); if ((substr($0,1,1)=="\"" && substr($0,length($0),1)=="\"") || (substr($0,1,1)=="'"'"'" && substr($0,length($0),1)=="'"'"'")) $0=substr($0,2,length($0)-2); print; exit}' "$lf_env")
       else
         lf_skip="pi,claude-cli,codex,health-probe"
       fi
+      case "$lf_skip" in
+        *$'\n'*|*$'\r'*) die "LANGFUSE_SKIP_CLIENTS must not contain newlines" ;;
+      esac
       if [[ -n "$lf_host" && -n "$lf_pk" && -n "$lf_sk" ]]; then
         lf_host="${lf_host/localhost/host.docker.internal}"
         lf_host="${lf_host/127.0.0.1/host.docker.internal}"

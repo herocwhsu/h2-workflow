@@ -461,6 +461,18 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         env_empty = (self.home / ".env.kiro-gateway").read_text()
         self.assertIn("LANGFUSE_SKIP_CLIENTS=\n", env_empty)
 
+        # Newline injection in LANGFUSE_SKIP_CLIENTS must abort loudly.
+        r_nl = self.run_bash(
+            """
+            read_proxy_key() { echo testkey; }
+            sync_hermes_env_key() { :; }
+            render_env_file
+            """,
+            {"LANGFUSE_ENV_FILE": str(lf_env), "LANGFUSE_SKIP_CLIENTS": "pi\nFAKE_REASONING=true"},
+        )
+        self.assertNotEqual(r_nl.returncode, 0)
+        self.assertIn("newlines", r_nl.stderr)
+
     def test_fix_guard_fails_when_telemetry_patch_missing_or_marker_still_absent(self):
         self._prepare_fake_repo(with_telemetry_marker=False, with_pricing_marker=True)
         # Missing patch file

@@ -246,8 +246,10 @@ class TestSemgrepRunnerScope(unittest.TestCase):
             ["a**b.py"], ["src/[ah]it.py"], ["./src/**"], ["   "], ["src//x"], ["x" * 300], ["#x.py"],
         ]
         with tempfile.TemporaryDirectory() as td:
-            repo = _init_pushed_repo(pathlib.Path(td), {"stack": ["python"], "semgrep": {}})
+            repo = pathlib.Path(td)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
             (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "app.py")
             for key in ("include", "exclude"):
                 for bad in bad_values:
                     (repo / "agent-harness.json").write_text(
@@ -406,6 +408,41 @@ class TestSemgrepRunnerHardening(unittest.TestCase):
             out = json.loads(_dry_run(repo).stdout)
             self.assertEqual(out["baseline"], base)
             self.assertEqual(out["targets"], ["app.py"])
+
+    def test_uses_merge_base_harness_when_deleted_or_disabled_in_working_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._repo(td, {})
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "agent-harness.json").unlink()
+            res_del = _dry_run(repo)
+            self.assertEqual(res_del.returncode, 0, res_del.stderr)
+            self.assertEqual(json.loads(res_del.stdout)["targets"], ["app.py"])
+
+            (repo / "agent-harness.json").write_text(
+                json.dumps({"stack": ["python"], "semgrep": {"enabled": False}}),
+                encoding="utf-8",
+            )
+            res_dis = _dry_run(repo)
+            self.assertEqual(res_dis.returncode, 0, res_dis.stderr)
+            self.assertEqual(json.loads(res_dis.stdout)["targets"], ["app.py"])
+
+    def test_symlink_harness_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._repo(td, {})
+            outside = pathlib.Path(td) / "outside.json"
+            outside.write_text(json.dumps({"stack": ["python"], "semgrep": {}}), encoding="utf-8")
+            (repo / "agent-harness.json").unlink()
+            (repo / "agent-harness.json").symlink_to(outside)
+            res = _dry_run(repo)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("symlink", res.stderr)
+
+            _git(repo, "add", "agent-harness.json")
+            _git(repo, "commit", "-q", "-m", "symlink")
+            _git(repo, "push", "-q")
+            res_base = _dry_run(repo)
+            self.assertEqual(res_base.returncode, 2, res_base.stdout + res_base.stderr)
+            self.assertIn("symlink", res_base.stderr)
 
 
 @unittest.skipUnless(shutil.which("semgrep"), "semgrep not installed")

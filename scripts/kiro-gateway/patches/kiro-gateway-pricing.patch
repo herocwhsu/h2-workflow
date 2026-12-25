@@ -1,27 +1,40 @@
 diff --git a/kiro/pricing.py b/kiro/pricing.py
-index 13e9363..2f738ec 100644
+index 13e9363..bd8eab2 100644
 --- a/kiro/pricing.py
 +++ b/kiro/pricing.py
-@@ -14,7 +14,17 @@ import pathlib
+@@ -14,7 +14,30 @@ import pathlib
  import re
  from typing import Any, Optional
  
 -_EFFORT_SUFFIX_RE = re.compile(r"(?:-(?:l|m|h|xh|low|medium|high|xhigh)|:(?:low|medium|high|xhigh))$")
-+_EFFORT_SUFFIX_RE = re.compile(
-+    r"(?:-(?:l|m|h|xh|low|medium|high|xhigh|minimal|max|thinking|preview|latest)|:(?:low|medium|high|xhigh|minimal|max|thinking|preview|latest))$"
++_EFFORT_SUFFIXES = tuple(
++    sorted(
++        {
++            "-l", "-m", "-h", "-xh", "-low", "-medium", "-high", "-xhigh",
++            "-minimal", "-max", "-thinking", "-preview", "-latest",
++            ":low", ":medium", ":high", ":xhigh", ":minimal", ":max",
++            ":thinking", ":preview", ":latest",
++        },
++        key=len,
++        reverse=True,
++    )
 +)
 +
 +
 +def _strip_effort_suffixes(model_base: str) -> str:
 +    while True:
-+        stripped = _EFFORT_SUFFIX_RE.sub("", model_base)
-+        if stripped == model_base:
++        matched = False
++        for suffix in _EFFORT_SUFFIXES:
++            if model_base.endswith(suffix):
++                model_base = model_base[: -len(suffix)]
++                matched = True
++                break
++        if not matched:
 +            return model_base
-+        model_base = stripped
  
  DEFAULT_PRICING_RULES: tuple[dict[str, Any], ...] = (
      {"match": "opus-5.5|opus-5-5", "matchType": "substring", "input": 4.0, "output": 20.0, "cacheRead": 0.2, "cacheWrite": 5.0},
-@@ -25,7 +35,7 @@ DEFAULT_PRICING_RULES: tuple[dict[str, Any], ...] = (
+@@ -25,7 +48,7 @@ DEFAULT_PRICING_RULES: tuple[dict[str, Any], ...] = (
      {"match": "haiku", "matchType": "substring", "input": 0.8, "output": 4.0, "cacheRead": 0.08, "cacheWrite": 1.0},
      {"match": "gpt-5|gpt-6", "matchType": "substring", "input": 2.0, "output": 10.0, "cacheRead": 0.2, "cacheWrite": 0.0},
      {"match": "^gemini-4-hydrogen$", "matchType": "baseRegex", "input": 1.5, "output": 7.5, "cacheRead": 0.075, "cacheWrite": 0.0},
@@ -30,7 +43,7 @@ index 13e9363..2f738ec 100644
      {"match": "^gemini-3\\.(?:8|7|6)-flash$", "matchType": "baseRegex", "input": 0.75, "output": 3.75, "cacheRead": 0.075, "cacheWrite": 0.75},
      {"match": "^gemini-3\\.5-flash$", "matchType": "baseRegex", "input": 1.5, "output": 9.0, "cacheRead": 0.15, "cacheWrite": 1.5},
      {"match": "^gemini-3\\.1-pro", "matchType": "baseRegex", "input": 2.0, "output": 12.0, "cacheRead": 0.2, "cacheWrite": 2.0},
-@@ -92,7 +102,7 @@ def estimate_cost_usd(
+@@ -92,7 +115,7 @@ def estimate_cost_usd(
          return 0.0
  
      m = (model or "").lower()
