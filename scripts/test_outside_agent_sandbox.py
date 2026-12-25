@@ -343,8 +343,18 @@ class TestExecArgv(unittest.TestCase):
         self.assertNotIn("Bash,Read", self.flat("kiro-gw:claude", "review", False))
         self.assertIn("Bash,Read", self.flat("kiro-gw:claude", "review", True))
         self.assertIn("--permission-mode default", self.flat("kiro-gw:claude", "review", True))
-        self.assertIn("regex:^.*$", self.flat("agy:gemini", "review", True))
-        self.assertNotIn("regex:^.*$", self.flat("agy:gemini", "review", False))
+        self.assertIn("regex:(?s)^.*$", self.flat("agy:gemini", "review", True))
+        self.assertNotIn("regex:(?s)^.*$", self.flat("agy:gemini", "review", False))
+        self.assertNotIn("regex:^.*$", self.flat("agy:gemini", "review", True))
+
+    def test_agy_review_allow_exec_runs_in_plan_mode_with_note(self):
+        argv = oa_argv.build_argv("agy:gemini", "check diff", "review", False, allow_exec=True)
+        self.assertIn("--mode", argv)
+        self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+        prompt = argv[argv.index("-p") + 1]
+        self.assertIn("plan mode", prompt.lower())
+        self.assertIn("shell", prompt.lower())
+        self.assertIn("check diff", prompt)
 
     def test_acp_refuses_investigate_and_allow_exec(self):
         self.assertIn("cannot run commands", oa_runner.precheck("kiro-acp:gpt", {}, purpose="investigate") or "")

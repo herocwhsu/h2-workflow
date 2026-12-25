@@ -152,8 +152,14 @@ function runScript(argv: string[], timeoutS: number, signal?: AbortSignal): Prom
 	});
 }
 
-function lastLine(s: string): string {
-	return s.trim().split("\n").filter(Boolean).pop() ?? "";
+export function lastLines(s: string, maxLines = 3, maxChars = 400): string {
+	const lines = s
+		.split("\n")
+		.map((l) => l.trim())
+		.filter(Boolean)
+		.slice(-maxLines);
+	const joined = lines.join("\n");
+	return joined.length > maxChars ? `…${joined.slice(-(maxChars - 1))}` : joined;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -170,8 +176,8 @@ export default function (pi: ExtensionAPI) {
 			const header = used ? `${usedHeader(used)}\n` : "";
 			return { ok: true, text: header + t.content + (t.truncated ? "\n[output truncated]" : "") };
 		}
-		// Exit 2 = no outside agent worked: report its stderr line, do not work around it.
-		const why = lastLine(r.stderr) || lastLine(r.stdout) || `exit ${r.code}`;
+		// Exit 2 = no outside agent worked: report its last stderr lines, do not work around it.
+		const why = lastLines(r.stderr) || lastLines(r.stdout) || `exit ${r.code}`;
 		return { ok: false, text: `outside agent failed (exit ${r.code}): ${why}` };
 	};
 

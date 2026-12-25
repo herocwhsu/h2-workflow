@@ -127,10 +127,15 @@ def classify(rc: int, output: str) -> str:
 
 def _classify_output(rc: int, stdout: str, stderr: str) -> tuple[str, str]:
     stdout, stderr = stdout or "", stderr or ""
-    if rc == 0 and not stdout.strip() and stderr.strip():
+    if rc == 0 and stderr.strip():
         # A headless agy exits 0 and names a refused tool, or a used-up quota, on stderr.
         err = ESC_RE.sub("", stderr).strip()
-        return ("rate_limit" if qlimits.parse_limit(err, _now()) else "error"), err
+        if not stdout.strip():
+            return ("rate_limit" if qlimits.parse_limit(err, _now()) else "error"), err
+        if qlimits.parse_limit(err, _now()):
+            return "rate_limit", f"{ESC_RE.sub('', stdout).strip()}\n{err}"
+        if TOOL_DENIAL_RE.search(err):
+            return "error", f"{ESC_RE.sub('', stdout).strip()}\n{err}"
     out = ESC_RE.sub("", stdout + (stderr if rc else "")).strip()
     return classify(rc, out), out
 

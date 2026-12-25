@@ -25,6 +25,11 @@ AGY_REVIEW_NOTE = (
     "or path outside the repository is refused and "
     "ends this review with no answer."
 )
+AGY_EXEC_REVIEW_NOTE = (
+    "You are running in read-only plan mode under a repo write-protection sandbox. "
+    "Use shell commands to inspect files and reproduce issues (scratch files go in /tmp); "
+    "do not invoke file-write or edit tools."
+)
 # agy limits its own file tools to the workspace but not shell arguments, so a path
 # argument may not start with / or ~ or have a `..` part (`cat /etc/hosts` and `cat ../x`
 # ran, 2026-10-20). RE2 has no lookahead, so a part between slashes is spelled out as any
@@ -229,8 +234,9 @@ def build_argv(
     elif purpose == "investigate":
         argv = ["agy", "--dangerously-skip-permissions", *chosen, "-p", prompt]
     elif purpose == "review" and allow_exec:
-        settings = json.dumps({"permissions": {"allow": ["command(regex:^.*$)"]}})
-        argv = ["agy", "--mode", "plan", "--settings", settings, *chosen, "-p", prompt]
+        settings = json.dumps({"permissions": {"allow": ["command(regex:(?s)^.*$)"]}})
+        note = f"{AGY_EXEC_REVIEW_NOTE}\n\n{prompt}"
+        argv = ["agy", "--mode", "plan", "--settings", settings, *chosen, "-p", note]
     elif purpose == "delegate" and allow_edits:
         argv = ["agy", "--dangerously-skip-permissions", "--mode", "accept-edits", *chosen, "-p", prompt]
     else:

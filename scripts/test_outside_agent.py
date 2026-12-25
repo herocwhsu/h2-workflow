@@ -279,6 +279,76 @@ class TestSharedLimits(unittest.TestCase):
         self.assertEqual(oa_classify.classify_result(0, "", "tool required permission"), "error")
         self.assertEqual(oa_classify.classify_result(0, "answer", ""), "ok")
 
+    def test_exit_zero_with_partial_stdout_and_diagnostic_stderr_is_not_ok(self):
+        cls, out = oa_classify._classify_output(
+            0, "Let me inspect the file first.", "Tool write_file auto-denied in plan mode"
+        )
+        self.assertEqual(cls, "error")
+        self.assertIn("auto-denied", out)
+        self.assertIn("Let me inspect", out)
+
+        cls2, out2 = oa_classify._classify_output(
+            0, "Checking diff...", "Individual quota reached. Resets in 2h."
+        )
+        self.assertEqual(cls2, "rate_limit")
+        self.assertIn("quota reached", out2.lower())
+        self.assertIn("Checking diff", out2)
+
+        cls3, out3 = oa_classify._classify_output(0, "Final answer.", "harmless warning")
+        self.assertEqual(cls3, "ok")
+        self.assertEqual(out3, "Final answer.")
+
+    def test_model_family_recognizes_claude_short_aliases(self):
+        for alias in ("opus", "sonnet", "haiku"):
+            self.assertEqual(oa_catalog.model_family(alias), "claude")
+        self.assertEqual(oa_catalog.model_family("claude-opus-5.5"), "claude")
+        self.assertEqual(oa_catalog.model_family("gpt-5.6-terra"), "openai")
+        self.assertEqual(oa_catalog.model_family("gemini-4-neon-medium"), "gemini")
+        self.assertEqual(oa_catalog.model_family("custom-unknown-model"), "unknown")
+
+    def test_log_attempt_falls_back_to_kind_family_when_model_family_unknown(self):
+        import json
+        with unittest.mock.patch.object(oa_telemetry, "runtime_dir", return_value=pathlib.Path(self.td.name)):
+            oa_telemetry._log_attempt(
+                name="direct:claude",
+                purpose="review",
+                caller_family="gemini",
+                result="ok",
+                duration_ms=100,
+                cwd=None,
+                model="custom-alias",
+            )
+            log_path = pathlib.Path(self.td.name) / "state" / "outside-agent-runs.jsonl"
+            row = json.loads(log_path.read_text(encoding="utf-8").strip())
+            self.assertEqual(row["family"], "claude")
+            self.assertEqual(row["model"], "custom-alias")
+
+    def test_precheck_skips_agy_trusted_when_review_allow_exec(self):
+        with (
+            unittest.mock.patch.object(oa_runner, "_agy_trusted", return_value=False) as mock_trusted,
+            unittest.mock.patch.object(oa_runner, "sandbox_available", return_value=True),
+            unittest.mock.patch("shutil.which", return_value="/usr/local/bin/agy"),
+        ):
+            self.assertIsNone(
+                oa_runner.precheck("agy:gemini", {}, purpose="review", allow_exec=True, cwd="/tmp/untrusted")
+            )
+            mock_trusted.assert_not_called()
+
+            # Without allow_exec, trust check is still enforced.
+            why = oa_runner.precheck("agy:gemini", {}, purpose="review", allow_exec=False, cwd="/tmp/untrusted")
+            self.assertIn("trustedWorkspaces", why or "")
+
+            # delegate with allow_exec=True does not get sandbox-exec, so trust check is still enforced.
+            why_del = oa_runner.precheck("agy:gemini", {}, purpose="delegate", allow_exec=True, cwd="/tmp/untrusted")
+            self.assertIn("trustedWorkspaces", why_del or "")
+
+        with (
+            unittest.mock.patch.object(oa_runner, "_agy_trusted", return_value=False),
+            unittest.mock.patch.object(oa_runner, "sandbox_available", return_value=False),
+        ):
+            why_no_sb = oa_runner.precheck("agy:gemini", {}, purpose="review", allow_exec=True, cwd="/tmp/untrusted")
+            self.assertIn("sandbox-exec", why_no_sb or "")
+
     def test_order_skips_agents_whose_quota_is_limited(self):
         conf = ["direct:gpt", "agy:gemini", "direct:claude"]
         now = datetime(2026, 12, 16, 2, 0, 0, tzinfo=timezone.utc)

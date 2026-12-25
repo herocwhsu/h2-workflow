@@ -39,7 +39,13 @@ def precheck(
     cwd: str | None = None,
 ) -> str | None:
     name = resolve_agent(name)
-    if name == "agy:gemini" and purpose in ("review", "delegate") and not allow_edits and not _agy_trusted(cwd):
+    if (
+        name == "agy:gemini"
+        and purpose in ("review", "delegate")
+        and not allow_edits
+        and not (purpose == "review" and allow_exec)
+        and not _agy_trusted(cwd)
+    ):
         # agy applies its session allowlist and plan mode only in workspaces it trusts (probed 2026-12-16).
         return "agy only enforces its read-only allowlist in trustedWorkspaces; add this directory to settings.json or use another runner"
     if purpose == "investigate" and KINDS[name].group == "kiro-acp":

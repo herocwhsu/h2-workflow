@@ -77,9 +77,12 @@ def resolve_timeout(timeout: int | None, purpose: str) -> int:
 MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,63}$")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _MODEL_FAMILIES = (("claude-", "claude"), ("gpt-", "openai"), ("gemini-", "gemini"))
+_CLAUDE_ALIASES = frozenset(("opus", "sonnet", "haiku"))
 
 
 def model_family(model: str) -> str:
+    if model in _CLAUDE_ALIASES:
+        return "claude"
     return next((f for p, f in _MODEL_FAMILIES if model.startswith(p)), "unknown")
 
 

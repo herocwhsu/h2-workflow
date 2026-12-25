@@ -117,11 +117,12 @@ def _log_attempt(
     model: str | None = None,
 ) -> None:
     """Record one attempt (any result) in the runtime state log. Never raises."""
+    fam = model_family(model) if model else "unknown"
     entry: dict[str, Any] = {
         "timestamp": datetime.now(UTC).isoformat(),
         "attempt": True,
         "agent": name,
-        "family": model_family(model) if model else KINDS[name].family,
+        "family": fam if fam != "unknown" else KINDS[name].family,
         "purpose": purpose,
         "caller_family": caller_family,
         "result": result,
