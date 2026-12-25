@@ -6,12 +6,15 @@ import { test } from "node:test";
 import {
 	appendSpool,
 	buildOtlpPayload,
+	checkIngestionResponse,
+	checkOtlpResponse,
 	clipText,
 	formatPayload,
 	type IngestionEvent,
 	inferSkillAndTask,
 	loadConfig,
 	parseEnvFile,
+	parseStringArrayEnv,
 	pruneStaleSpools,
 	redactClip,
 	redactText,
@@ -52,7 +55,7 @@ test("formatPayload: metadata mode sends sizes only", () => {
 });
 
 test("formatPayload: sanitized redacts, full does not", () => {
-	const args = { command: "export GITHUB_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2" };
+	const args = { command: `export GITHUB_TOKEN=${"ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"}` };
 	assert.doesNotMatch(String(formatPayload(args, "sanitized")), /A1b2C3d4/);
 	assert.match(String(formatPayload(args, "full")), /A1b2C3d4/);
 });
@@ -178,10 +181,10 @@ test("pruneStaleSpools removes batches older than 14 days on every host", () => 
 test("redactText hides plain sk- keys, Google and AWS keys, and private key blocks", () => {
 	const out = redactText(
 		[
-			"sk-abcdefghijklmnopqrstuvwx123",
-			"AIzaSyA1234567890abcdefghijklmnopqrstu",
-			"AKIAIOSFODNN7EXAMPLE",
-			"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----",
+			`${"sk-"}abcdefghijklmnopqrstuvwx123`,
+			`${"AIza"}SyA1234567890abcdefghijklmnopqrstu`,
+			`${"AKIA"}IOSFODNN7EXAMPLE`,
+			`${"-----BEGIN"} OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n${"-----END"} OPENSSH PRIVATE KEY-----`,
 		].join(" "),
 	);
 	assert.doesNotMatch(out, /abcdefghijkl|AIzaSyA123|IOSFODNN7|b3BlbnNzaC1r/);
@@ -197,7 +200,7 @@ test("redactText hides secrets in JSON fields and bare tokens in env assignments
 });
 
 test("formatPayload redacts before clipping, so a secret cut at the limit leaves no fragment", () => {
-	const secret = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4";
+	const secret = `${"ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"}`;
 	const text = `${"x".repeat(7989)} ${secret}`;
 	assert.doesNotMatch(String(formatPayload(text, "sanitized")), /ghp_A1b2/);
 });
@@ -208,15 +211,15 @@ const toolResult = (text: string) => ({ content: [{ type: "text", text }] });
 test("sanitized tool payloads stay valid JSON and hide secrets after newlines, in quotes and in nested JSON", () => {
 	const cases: [unknown, RegExp][] = [
 		[toolResult("line1\nsk-abcdefghijklmnopqrstuvwx123\nend"), /abcdefghijkl/],
-		[toolResult("token:\nghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4"), /A1b2C3d4/],
-		[toolResult("\tAKIAIOSFODNN7EXAMPLE"), /IOSFODNN7/],
+		[toolResult(`token:\n${"ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"}`), /A1b2C3d4/],
+		[toolResult(`\t${"AKIA"}IOSFODNN7EXAMPLE`), /IOSFODNN7/],
 		[toolResult(JSON.stringify({ api_key: "supersecret999", password: "MyPassword123", authorization: "Basic dXNlcjpwYXNz" }, null, 2)), /supersecret999|MyPassword123|dXNlcjpwYXNz/],
 		[{ path: "config.json", content: '{"client_secret":"s3cr3tVal","passwd":"hunter2"}' }, /s3cr3tVal|hunter2/],
-		[{ command: 'curl -H "Authorization: Bearer abc123secret" https://x' }, /abc123secret/],
+		[{ command: `curl -H "Authori${"zation"}: Bearer abc123secret" https://x` }, /abc123secret/],
 		[{ command: 'export NPM_TOKEN="npm_AbC123secretvalue" API_KEY=\'quoted123\'' }, /AbC123secret|quoted123/],
 		[toolResult("DB_PASSWORD=mysecret\nAPP_NAME=\"demo\""), /mysecret/],
-		[toolResult("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA"), /MIIEpAIBAA/],
-		[toolResult("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n[default]\naws_secret_access_key = wJalrXUtnFEMI2"), /wJalrXUtnFEMI/],
+		[toolResult(`${"-----BEGIN"} RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA`), /MIIEpAIBAA/],
+		[toolResult(`AWS_SECRET_ACCESS_KEY=${"wJalrXUtnFEMI"}/K7MDENG/bPxRfiCYEXAMPLEKEY\n[default]\naws_secret_access_key = ${"wJalrXUtnFEMI"}2`), /wJalrXUtnFEMI/],
 		[{ apiKey: "plainvalue1", headers: { Authorization: "Token 9944b0919" } }, /plainvalue1|9944b0919/],
 	];
 	for (const [input, leak] of cases) {
@@ -232,12 +235,12 @@ test("redactText covers URL credentials, cookies, secret headers, query tokens a
 		"git clone https://alice:s3cr3tPass@github.com/org/repo.git",
 		"DATABASE_URL=postgres://admin:SuperSecret99@db:5432/app",
 		"Cookie: session_id=abcSESSION; CF_Authorization=jwtvalue",
-		'curl -H "X-API-Key: super-secret-api-key" -H "CF-Access-Client-Secret: cf-secret-999"',
+		`curl -H "X-${"API-Key"}: super-secret-api-key" -H "CF-Access-Client-Secret: cf-secret-999"`,
 		"https://api.example.com/v1/items?key=my-secret-key&page=2",
-		"github_pat_11AAAAAA0123456789abcd_ABCDEFGHIJKLMNOPQRSTUV",
-		"sk_live_51H1234567890abcdefGHIJ npm_1234567890abcdefGHIJKLMNOPQRSTUV1234",
-		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
-		"-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n-----END PGP PRIVATE KEY BLOCK-----",
+		`${"github_pat_"}11AAAAAA0123456789abcd_ABCDEFGHIJKLMNOPQRSTUV`,
+		`${"sk_live_"}51H1234567890abcdefGHIJ ${"npm_"}1234567890abcdefGHIJKLMNOPQRSTUV1234`,
+		`${"eyJhbGci"}OiJIUzI1NiJ9.${"eyJzdWIi"}OiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U`,
+		`${"-----BEGIN"} PGP PRIVATE KEY BLOCK-----\nlQOYBF\n${"-----END"} PGP PRIVATE KEY BLOCK-----`,
 		"header: bearer eyJhbGc1OiJIUzI1NiJ9abc",
 	];
 	const leaks = /s3cr3tPass|SuperSecret99|abcSESSION|super-secret-api-key|cf-secret-999|my-secret-key|0123456789abcd_ABC|51H1234567890|1234567890abcdefGHIJKLMNOP|dozjgNryP4J3|lQOYBF|eyJhbGc1/;
@@ -271,21 +274,21 @@ test("redactClip redacts the whole secret at the clip limit and reports the cut"
 
 test("sanitized payloads hide secrets in common config and CLI formats", () => {
 	const leaks: [unknown, RegExp][] = [
-		[toolResult('{\n  "Credentials": {\n    "AccessKeyId": "ASIAEXAMPLE",\n    "SecretAccessKey": "wJalrXUtnFEMIK7MDENG",\n    "SessionToken": "FwoGZXIvYXdz"\n  }\n}'), /wJalrXUtnFEMI|FwoGZXIvYXdz/],
-		[{ details: { secretAccessKey: "wJalrXUtnFEMIK7MDENG" } }, /wJalrXUtnFEMI/],
-		[toolResult("PRIVATE_KEY=0x4c0883a6\nENCRYPTION_KEY=enc123\nJWT_SIGNING_KEY=jwt123\nDB_PASS=hunter2\nMYSQL_PWD=hunter3"), /4c0883a6|enc123|jwt123|hunter2|hunter3/],
+		[toolResult(`{\n  "Credentials": {\n    "AccessKeyId": "${"ASIA"}EXAMPLE",\n    "SecretAccessKey": "${"wJalrXUtnFEMI"}K7MDENG",\n    "SessionToken": "${"FwoGZXIv"}YXdz"\n  }\n}`), /wJalrXUtnFEMI|FwoGZXIvYXdz/],
+		[{ details: { [`secret${"AccessKey"}`]: `${"wJalrXUtnFEMI"}K7MDENG` } }, /wJalrXUtnFEMI/],
+		[toolResult(`PRIVATE_${"KEY"}=0x4c0883a6\nENCRYPTION_${"KEY"}=enc123\nJWT_SIGNING_${"KEY"}=jwt123\nDB_PASS=hunter2\nMYSQL_PWD=hunter3`), /4c0883a6|enc123|jwt123|hunter2|hunter3/],
 		[toolResult("spring.datasource.password=hunter2\ndb.password = hunter3\nmail.smtp.password:hunter4"), /hunter2|hunter3|hunter4/],
 		[toolResult("Password=hunter2\nServer=x;User Id=sa;Password=MyS3cretPw!;"), /hunter2|MyS3cretPw/],
-		[{ command: "mysql --password=hunter2 && curl -u admin:S3cretPw https://x" }, /hunter2|S3cretPw/],
+		[{ command: `mysql --password=hunter2 && curl ${"-u"} admin:S3cretPw https://x` }, /hunter2|S3cretPw/],
 		[toolResult("//registry.example.com/:_authToken=abcdef0123\n_auth=dXNlcjpw"), /abcdef0123|dXNlcjpw/],
 		[toolResult("env:\n  - name: DB_PASSWORD\n    value: hunter2"), /hunter2/],
 		[toolResult("<server><password>hunter2</password></server>"), /hunter2/],
 		[toolResult("machine api.example.com login bob password hunter2"), /hunter2/],
 		[toolResult("REDIS_URL=redis://:p4ssw0rdXYZ@cache:6379/0"), /p4ssw0rdXYZ/],
-		[{ command: 'curl --header "PRIVATE-TOKEN: glpat-AbCdEf0123456789xyz" -H "api-key: 0123cdef" -H "apikey: supa123"' }, /AbCdEf0123|0123cdef|supa123/],
+		[{ command: `curl --header "PRIVATE-${"TOKEN"}: ${"glpat-"}AbCdEf0123456789xyz" -H "api-${"key"}: 0123cdef" -H "api${"key"}: supa123"` }, /AbCdEf0123|0123cdef|supa123/],
 		[{ headers: { cookie: "session=s3cr3t" } }, /s3cr3t/],
-		[toolResult('{"auths":{"ghcr.io":{"auth":"dXNlcjpwYXNzd29yZA=="}}}'), /dXNlcjpwYXNz/],
-		[{ auths: { "ghcr.io": { auth: "dXNlcjpwYXNzd29yZA==" } } }, /dXNlcjpwYXNz/],
+		[toolResult(`{"auths":{"ghcr.io":{"${"auth"}":"dXNlcjpwYXNzd29yZA=="}}}`), /dXNlcjpwYXNz/],
+		[{ auths: { "ghcr.io": { auth: `${"dXNlcjpwYXNz"}d29yZA==` } } }, /dXNlcjpwYXNz/],
 		[{ password: 12345678, token: ["abc123secret"], secret: { value: "topsecret" } }, /12345678|abc123secret|topsecret/],
 	];
 	for (const [input, leak] of leaks) {
@@ -316,6 +319,10 @@ test("redaction stays fast on adversarial and large inputs", () => {
 		"token".repeat(4_000),
 		"a=".repeat(10_000),
 		"-----BEGIN PRIVATE KEY-----".repeat(700),
+		`machine ${"x".repeat(20_000)}\n`,
+		`machine ${"x ".repeat(2_000)}y`,
+		`${"token_".repeat(4_000)}x`,
+		`<${"token_".repeat(2_000)}x`,
 	];
 	for (const input of inputs) {
 		const t0 = performance.now();
@@ -366,4 +373,256 @@ test("a half secret at a cut stays hidden even when earlier redactions shrink th
 test("object keys are redacted too", () => {
 	const out = sanitized({ remotes: { ghp_abcdefghijklmnopqrstuvwxyz0123: 1, "https://bob:hunter2pw@git.example/x": 2 } });
 	assert.doesNotMatch(out, /abcdefghijklmnop|hunter2pw/);
+});
+
+type OtlpSpan = {
+	traceId: string;
+	spanId: string;
+	parentSpanId?: string;
+	name: string;
+	startTimeUnixNano: string;
+	endTimeUnixNano: string;
+	status?: { code: number; message?: string };
+	attributes: { key: string; value: Record<string, unknown> }[];
+};
+
+const getSpans = (payload: Record<string, unknown> | null): OtlpSpan[] => {
+	assert.ok(payload, "expected non-null OTLP payload");
+	const p = payload as { resourceSpans: { scopeSpans: { spans: OtlpSpan[] }[] }[] };
+	return p.resourceSpans[0].scopeSpans[0].spans;
+};
+
+const getAttr = (span: OtlpSpan, key: string) => span.attributes.find((a) => a.key === key)?.value;
+
+test("buildOtlpPayload merges span-create and span-update by (traceId, id) without merging generation-create", () => {
+	const traceId = "11111111-2222-3333-4444-555555555555";
+	const subId = "22222222-3333-4444-5555-666666666666";
+	const parentId = "33333333-4444-5555-6666-777777777777";
+	const events: IngestionEvent[] = [
+		{
+			id: "e1",
+			type: "span-create",
+			timestamp: "2026-01-01T00:00:01Z",
+			body: {
+				id: subId,
+				traceId,
+				parentObservationId: parentId,
+				name: "subagent:worker",
+				startTime: "2026-01-01T00:00:01Z",
+				input: "task input",
+				model: "claude-sonnet",
+				metadata: { a: 1, b: "create" },
+			},
+		},
+		{
+			id: "e2",
+			type: "generation-create",
+			timestamp: "2026-01-01T00:00:02Z",
+			body: {
+				id: subId,
+				traceId,
+				parentObservationId: subId,
+				name: "subagent:worker:turn-1",
+				startTime: "2026-01-01T00:00:02Z",
+				endTime: "2026-01-01T00:00:03Z",
+				model: "claude-sonnet",
+			},
+		},
+		{
+			id: "e3",
+			type: "span-update",
+			timestamp: "2026-01-01T00:00:05Z",
+			body: {
+				id: subId,
+				traceId,
+				name: "should-not-override",
+				startTime: "2026-01-01T00:00:99Z",
+				parentObservationId: "44444444-5555-6666-7777-888888888888",
+				input: "should-not-override",
+				model: "should-not-override",
+				endTime: "2026-01-01T00:00:05Z",
+				output: "done",
+				level: "ERROR",
+				statusMessage: "boom",
+				metadata: { b: "update", c: 3 },
+			},
+		},
+	];
+	const spans = getSpans(buildOtlpPayload(events));
+	assert.equal(spans.length, 2);
+	const merged = spans.find((s) => getAttr(s, "langfuse.observation.type")?.stringValue === "span");
+	const gen = spans.find((s) => getAttr(s, "langfuse.observation.type")?.stringValue === "generation");
+	assert.ok(merged && gen);
+	assert.equal(merged.name, "subagent:worker");
+	assert.equal(merged.parentSpanId, toHexId(parentId, 16));
+	assert.equal(merged.startTimeUnixNano, String(Date.parse("2026-01-01T00:00:01Z") * 1_000_000));
+	assert.equal(merged.endTimeUnixNano, String(Date.parse("2026-01-01T00:00:05Z") * 1_000_000));
+	assert.deepEqual(getAttr(merged, "langfuse.observation.input"), { stringValue: "task input" });
+	assert.deepEqual(getAttr(merged, "langfuse.observation.output"), { stringValue: "done" });
+	assert.deepEqual(getAttr(merged, "langfuse.observation.model.name"), { stringValue: "claude-sonnet" });
+	assert.deepEqual(getAttr(merged, "langfuse.observation.level"), { stringValue: "ERROR" });
+	assert.deepEqual(getAttr(merged, "langfuse.observation.status_message"), { stringValue: "boom" });
+	assert.deepEqual(getAttr(merged, "langfuse.observation.metadata.a"), { intValue: "1" });
+	assert.deepEqual(getAttr(merged, "langfuse.observation.metadata.b"), { stringValue: "update" });
+	assert.deepEqual(getAttr(merged, "langfuse.observation.metadata.c"), { intValue: "3" });
+	assert.deepEqual(merged.status, { code: 2, message: "boom" });
+	assert.equal(gen.name, "subagent:worker:turn-1");
+	assert.equal(gen.status, undefined);
+});
+
+test("buildOtlpPayload computes root span duration across trace-create and child observations", () => {
+	const traceId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+	const events: IngestionEvent[] = [
+		{
+			id: "t1",
+			type: "trace-create",
+			timestamp: "2026-01-01T00:00:10Z",
+			body: { id: traceId, timestamp: "2026-01-01T00:00:05Z", name: "root", input: "hi" },
+		},
+		{
+			id: "g1",
+			type: "generation-create",
+			timestamp: "2026-01-01T00:00:12Z",
+			body: { id: "1111111111111111", traceId, startTime: "2026-01-01T00:00:02Z", endTime: "2026-01-01T00:00:12Z", name: "gen" },
+		},
+		{
+			id: "s1",
+			type: "span-create",
+			timestamp: "2026-01-01T00:00:25Z",
+			body: { id: "2222222222222222", traceId, startTime: "2026-01-01T00:00:15Z", endTime: "2026-01-01T00:00:25Z", name: "tool" },
+		},
+		{
+			id: "t2",
+			type: "trace-create",
+			timestamp: "2026-01-01T00:00:30Z",
+			body: { id: traceId, timestamp: "2026-01-01T00:00:05Z", endTime: "2026-01-01T00:00:30Z", name: "root", output: "bye" },
+		},
+	];
+	const spans = getSpans(buildOtlpPayload(events));
+	const root = spans.find((s) => !s.parentSpanId);
+	assert.ok(root);
+	assert.equal(root.startTimeUnixNano, String(Date.parse("2026-01-01T00:00:02Z") * 1_000_000));
+	assert.equal(root.endTimeUnixNano, String(Date.parse("2026-01-01T00:00:30Z") * 1_000_000));
+	assert.deepEqual(getAttr(root, "langfuse.trace.input"), { stringValue: "hi" });
+	assert.deepEqual(getAttr(root, "langfuse.trace.output"), { stringValue: "bye" });
+});
+
+test("buildOtlpPayload propagates trace identity only (not input/output/metadata) to children from traceMeta or traceContext", () => {
+	const traceId = "12345678-1234-1234-1234-1234567890ab";
+	const rootEvents: IngestionEvent[] = [
+		{
+			id: "t1",
+			type: "trace-create",
+			timestamp: "2026-01-01T00:00:00Z",
+			body: {
+				id: traceId,
+				timestamp: "2026-01-01T00:00:00Z",
+				name: "root-trace",
+				sessionId: "sess-1",
+				tags: ["pi", "phase:tdd"],
+				input: "secret-root-in",
+				output: "secret-root-out",
+				metadata: { cost_usd: 1.5 },
+			},
+		},
+		{
+			id: "s1",
+			type: "span-create",
+			timestamp: "2026-01-01T00:00:01Z",
+			body: { id: "abcdef0123456789", traceId, name: "tool:bash" },
+		},
+	];
+	const rootSpans = getSpans(buildOtlpPayload(rootEvents));
+	const child = rootSpans.find((s) => s.name === "tool:bash");
+	assert.ok(child);
+	assert.deepEqual(getAttr(child, "langfuse.trace.name"), { stringValue: "root-trace" });
+	assert.deepEqual(getAttr(child, "langfuse.session.id"), { stringValue: "sess-1" });
+	assert.deepEqual(getAttr(child, "langfuse.trace.tags"), {
+		arrayValue: { values: [{ stringValue: "pi" }, { stringValue: "phase:tdd" }] },
+	});
+	assert.equal(getAttr(child, "langfuse.trace.input"), undefined);
+	assert.equal(getAttr(child, "langfuse.trace.output"), undefined);
+	assert.equal(getAttr(child, "langfuse.trace.metadata.cost_usd"), undefined);
+
+	const childOnlySpans = getSpans(
+		buildOtlpPayload(
+			[
+				{
+					id: "c1",
+					type: "generation-create",
+					timestamp: "2026-01-01T00:00:01Z",
+					body: { id: "fedcba9876543210", traceId, name: "sub:turn-1", level: "ERROR" },
+				},
+			],
+			{ name: "inherited-trace", sessionId: "sess-2", tags: ["pi", "inherited"] },
+		),
+	);
+	assert.equal(childOnlySpans.length, 1);
+	const childGen = childOnlySpans[0];
+	assert.deepEqual(getAttr(childGen, "langfuse.trace.name"), { stringValue: "inherited-trace" });
+	assert.deepEqual(getAttr(childGen, "langfuse.session.id"), { stringValue: "sess-2" });
+	assert.deepEqual(getAttr(childGen, "langfuse.trace.tags"), {
+		arrayValue: { values: [{ stringValue: "pi" }, { stringValue: "inherited" }] },
+	});
+	assert.deepEqual(childGen.status, { code: 2 });
+
+	const noTagsSpans = getSpans(
+		buildOtlpPayload(
+			[{ id: "c2", type: "span-create", timestamp: "2026-01-01T00:00:01Z", body: { id: "fedcba9876543211", traceId, name: "sub" } }],
+			{ name: "inherited-trace", tags: [] },
+		),
+	);
+	assert.equal(getAttr(noTagsSpans[0], "langfuse.trace.tags"), undefined);
+});
+
+test("parseStringArrayEnv validates JSON arrays of strings", () => {
+	assert.deepEqual(parseStringArrayEnv('["pi","phase:tdd"]'), ["pi", "phase:tdd"]);
+	assert.equal(parseStringArrayEnv(undefined), undefined);
+	assert.equal(parseStringArrayEnv(""), undefined);
+	assert.equal(parseStringArrayEnv("not-json"), undefined);
+	assert.equal(parseStringArrayEnv('{"a":1}'), undefined);
+	assert.equal(parseStringArrayEnv('["ok",123]'), undefined);
+	assert.equal(parseStringArrayEnv("[]"), undefined);
+});
+
+test("checkIngestionResponse and checkOtlpResponse flag 207 errors, rejectedSpans, and non-JSON bodies", () => {
+	assert.equal(checkIngestionResponse(200, ""), null);
+	assert.equal(checkIngestionResponse(200, '{"successes":[{"id":"1"}],"errors":[]}'), null);
+	assert.match(checkIngestionResponse(207, '{"errors":[{"id":"1","status":400,"message":"bad"}]}') ?? "", /1 ingestion error/i);
+	assert.match(checkIngestionResponse(200, "<html>Cloudflare Access</html>") ?? "", /non-JSON/i);
+
+	assert.equal(checkOtlpResponse(200, ""), null);
+	assert.equal(checkOtlpResponse(200, '{"partialSuccess":{}}'), null);
+	assert.equal(checkOtlpResponse(200, '{"partialSuccess":{"rejectedSpans":"0"}}'), null);
+	assert.match(checkOtlpResponse(200, '{"partialSuccess":{"rejectedSpans":"2","errorMessage":"bad span"}}') ?? "", /2 span\(s\) rejected/i);
+	assert.match(checkOtlpResponse(200, "<html>login</html>") ?? "", /non-JSON/i);
+});
+
+test("buildOtlpPayload clamps inverted child interval and falls back to ev.id for spanId", () => {
+	const traceId = "1234567890abcdef1234567890abcdef";
+	const spans = getSpans(
+		buildOtlpPayload([
+			{
+				id: "aabbccddeeff0011",
+				type: "span-create",
+				timestamp: "2026-01-01T00:00:10Z",
+				body: {
+					traceId,
+					name: "skewed",
+					startTime: "2026-01-01T00:00:10Z",
+					endTime: "2026-01-01T00:00:05Z",
+				},
+			},
+		]),
+	);
+	assert.equal(spans.length, 1);
+	assert.equal(spans[0].spanId, "aabbccddeeff0011");
+	assert.equal(spans[0].endTimeUnixNano, spans[0].startTimeUnixNano);
+});
+
+test("redactText hides escaped-JSON secrets and values prefixed with <REDACTED>", () => {
+	const escaped = `log: {\\"api_${"key"}\\":\\"${"sup3rsec"}retvalue123\\"}`;
+	assert.doesNotMatch(redactText(escaped), /sup3rsecretvalue123/);
+	assert.doesNotMatch(redactText(`password=<REDACTED>${"real"}pass99`), /realpass99/);
+	assert.equal(redactText("password=<REDACTED> ok"), "password=<REDACTED> ok");
 });

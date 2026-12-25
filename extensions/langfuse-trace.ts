@@ -32,11 +32,15 @@ import {
 	appendSpool,
 	buildOtlpPayload,
 	type CaptureMode,
+	checkIngestionResponse,
+	checkOtlpResponse,
 	extractAssistantText,
 	formatPayload,
 	type IngestionEvent,
 	inferSkillAndTask,
 	loadConfig,
+	type OtlpTraceContext,
+	parseStringArrayEnv,
 	pruneStaleSpools,
 	redactClip,
 	redactText,
@@ -48,11 +52,13 @@ import { type GateResultEvent, WORKFLOW_EVENTS, type WorkContextEvent } from "./
 
 interface ActiveRun {
 	traceId: string;
+	incomingParentSpanId?: string;
 	parentObservationId?: string;
 	isChildSubagent: boolean;
 	subagentSpanId?: string;
-	prevEnvTraceId?: string;
-	prevEnvParentSpanId?: string;
+	cwd: string;
+	sessionId: string;
+	traceContext: OtlpTraceContext;
 	startedAt: string;
 	turnStartedAt?: string;
 	skillName: string;
@@ -77,6 +83,33 @@ const FLUSH_TIMEOUT_MS = 5000;
 const SPOOL_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 export default function (pi: ExtensionAPI) {
+	const rawInheritedEnv = {
+		PI_LANGFUSE_TRACE_ID: process.env.PI_LANGFUSE_TRACE_ID,
+		PI_LANGFUSE_PARENT_SPAN_ID: process.env.PI_LANGFUSE_PARENT_SPAN_ID,
+		PI_LANGFUSE_TRACE_NAME: process.env.PI_LANGFUSE_TRACE_NAME,
+		PI_LANGFUSE_SESSION_ID: process.env.PI_LANGFUSE_SESSION_ID,
+		PI_LANGFUSE_TRACE_TAGS: process.env.PI_LANGFUSE_TRACE_TAGS,
+	};
+	const INHERITED_TRACE_ID = rawInheritedEnv.PI_LANGFUSE_TRACE_ID?.trim() || undefined;
+	const INHERITED_PARENT_SPAN_ID = rawInheritedEnv.PI_LANGFUSE_PARENT_SPAN_ID?.trim() || undefined;
+	const INHERITED_TRACE_NAME = rawInheritedEnv.PI_LANGFUSE_TRACE_NAME?.trim() || undefined;
+	const INHERITED_SESSION_ID = rawInheritedEnv.PI_LANGFUSE_SESSION_ID?.trim() || undefined;
+	const INHERITED_TRACE_TAGS = parseStringArrayEnv(rawInheritedEnv.PI_LANGFUSE_TRACE_TAGS);
+	const inheritedTraceContext: OtlpTraceContext | undefined =
+		INHERITED_TRACE_NAME || INHERITED_SESSION_ID || INHERITED_TRACE_TAGS
+			? {
+					...(INHERITED_TRACE_NAME ? { name: INHERITED_TRACE_NAME } : {}),
+					...(INHERITED_SESSION_ID ? { sessionId: INHERITED_SESSION_ID } : {}),
+					...(INHERITED_TRACE_TAGS ? { tags: INHERITED_TRACE_TAGS } : {}),
+				}
+			: undefined;
+	const restoreInheritedEnv = () => {
+		for (const [key, val] of Object.entries(rawInheritedEnv)) {
+			if (val === undefined) delete process.env[key];
+			else process.env[key] = val;
+		}
+	};
+
 	let config = loadConfig(getAgentDir());
 	let enabled = process.env.LANGFUSE_DISABLE !== "1";
 	let captureOverride: CaptureMode | null = null;
@@ -85,6 +118,7 @@ export default function (pi: ExtensionAPI) {
 	let workCtx: WorkContextEvent | null = null;
 	let pendingPrompt = "";
 	let lastTraceId: string | null = null;
+	let lastTraceContext: OtlpTraceContext | undefined = inheritedTraceContext;
 	let sentCount = 0;
 	let scoredCount = 0;
 	let failedCount = 0;
@@ -133,7 +167,10 @@ export default function (pi: ExtensionAPI) {
 		});
 	};
 
-	const sendBatch = async (batch: IngestionEvent[]): Promise<boolean> => {
+	const sendBatch = async (
+		batch: IngestionEvent[],
+		traceContext?: OtlpTraceContext,
+	): Promise<IngestionEvent[]> => {
 		const baseHeaders: Record<string, string> = {
 			"Content-Type": "application/json",
 			Authorization: authHeader(),
@@ -151,34 +188,61 @@ export default function (pi: ExtensionAPI) {
 						...(e.body.traceId ? { traceId: toHexId(e.body.traceId, 32) } : {}),
 					},
 				}));
-			const otlpPayload = buildOtlpPayload(batch);
+			const spanSourceEvents = batch.filter((e) => e.type !== "score-create");
+			const otlpPayload = buildOtlpPayload(spanSourceEvents, traceContext);
+			const failed: IngestionEvent[] = [];
+			const errors: string[] = [];
 
 			if (otlpPayload) {
-				const res = await fetch(`${config.host}/api/public/otel/v1/traces`, {
-					method: "POST",
-					headers: { ...baseHeaders, "x-langfuse-ingestion-version": "4" },
-					body: JSON.stringify(otlpPayload),
-					signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
-				});
-				if (!res.ok) {
-					lastError = `OTLP HTTP ${res.status} ${res.statusText}`;
-					return false;
+				try {
+					const res = await fetch(`${config.host}/api/public/otel/v1/traces`, {
+						method: "POST",
+						headers: { ...baseHeaders, "x-langfuse-ingestion-version": "4" },
+						body: JSON.stringify(otlpPayload),
+						signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
+					});
+					if (!res.ok) {
+						errors.push(`OTLP HTTP ${res.status} ${res.statusText}`);
+						failed.push(...spanSourceEvents);
+					} else {
+						const bodyErr = checkOtlpResponse(res.status, await res.text());
+						if (bodyErr) {
+							errors.push(bodyErr);
+							failed.push(...spanSourceEvents);
+						}
+					}
+				} catch (err) {
+					errors.push(err instanceof Error ? err.message : String(err));
+					failed.push(...spanSourceEvents);
 				}
 			}
 
 			if (scoreEvents.length > 0) {
-				const res = await fetch(`${config.host}/api/public/ingestion`, {
-					method: "POST",
-					headers: baseHeaders,
-					body: JSON.stringify({ batch: scoreEvents }),
-					signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
-				});
-				if (!res.ok) {
-					lastError = `Score HTTP ${res.status} ${res.statusText}`;
-					return false;
+				try {
+					const res = await fetch(`${config.host}/api/public/ingestion`, {
+						method: "POST",
+						headers: baseHeaders,
+						body: JSON.stringify({ batch: scoreEvents }),
+						signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
+					});
+					if (!res.ok) {
+						errors.push(`Score HTTP ${res.status} ${res.statusText}`);
+						failed.push(...scoreEvents);
+					} else {
+						const bodyErr = checkIngestionResponse(res.status, await res.text());
+						if (bodyErr) {
+							errors.push(bodyErr);
+							failed.push(...scoreEvents);
+						}
+					}
+				} catch (err) {
+					errors.push(err instanceof Error ? err.message : String(err));
+					failed.push(...scoreEvents);
 				}
 			}
-			return true;
+
+			if (errors.length > 0) lastError = errors.join("; ");
+			return failed;
 		}
 
 		const res = await fetch(`${config.host}/api/public/ingestion`, {
@@ -189,9 +253,14 @@ export default function (pi: ExtensionAPI) {
 		});
 		if (!res.ok) {
 			lastError = `HTTP ${res.status} ${res.statusText}`;
-			return false;
+			return batch;
 		}
-		return true;
+		const bodyErr = checkIngestionResponse(res.status, await res.text());
+		if (bodyErr) {
+			lastError = bodyErr;
+			return batch;
+		}
+		return [];
 	};
 
 	const drainSpool = async (): Promise<void> => {
@@ -230,14 +299,23 @@ export default function (pi: ExtensionAPI) {
 				continue;
 			}
 			try {
-				const ok = await sendBatch(item);
-				if (ok) {
-					sentCount += item.length;
+				// Do not stamp replayed spooled spans from other runs with the current session's traceContext.
+				const failed = await sendBatch(item);
+				sentCount += item.length - failed.length;
+				if (failed.length === 0) {
 					lastError = null;
 					try {
 						fs.unlinkSync(fullPath);
 					} catch {}
 				} else {
+					if (failed.length < item.length) {
+						try {
+							const tmp = `${fullPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+							fs.writeFileSync(tmp, JSON.stringify(failed), { mode: 0o600 });
+							fs.chmodSync(tmp, 0o600);
+							fs.renameSync(tmp, fullPath);
+						} catch {}
+					}
 					break;
 				}
 			} catch (err) {
@@ -255,14 +333,14 @@ export default function (pi: ExtensionAPI) {
 		queue = [];
 
 		try {
-			const ok = await sendBatch(batch);
-			if (ok) {
-				sentCount += batch.length;
+			const failed = await sendBatch(batch, activeRun?.traceContext ?? lastTraceContext);
+			sentCount += batch.length - failed.length;
+			if (failed.length === 0) {
 				lastError = null;
 				return true;
 			}
-			failedCount += batch.length;
-			appendSpool(getAgentDir(), config.host, batch);
+			failedCount += failed.length;
+			appendSpool(getAgentDir(), config.host, failed);
 			return false;
 		} catch (err) {
 			failedCount += batch.length;
@@ -313,13 +391,12 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
-		if (!isReady()) return;
+		if (!isReady() || activeRun) return;
 
 		const now = new Date().toISOString();
-		const parentTraceId = process.env.PI_LANGFUSE_TRACE_ID?.trim();
-		const parentSpanId = process.env.PI_LANGFUSE_PARENT_SPAN_ID?.trim();
-		const isChildSubagent = Boolean(parentTraceId);
-		const traceId = parentTraceId || randomUUID();
+		const isChildSubagent = Boolean(INHERITED_TRACE_ID);
+		const traceId = INHERITED_TRACE_ID || randomUUID();
+		const incomingParentSpanId = isChildSubagent ? INHERITED_PARENT_SPAN_ID : undefined;
 		const subagentSpanId = isChildSubagent ? randomUUID() : undefined;
 
 		const promptText = pendingPrompt;
@@ -327,14 +404,21 @@ export default function (pi: ExtensionAPI) {
 		const { skillName, taskType } = inferSkillAndTask(promptText, ctx.cwd);
 		const modelStr = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
 		const project = path.basename(ctx.cwd) || "workspace";
+		const sessionId = ctx.sessionManager.getSessionId();
+		const tags = buildTags(project, skillName);
+		const traceContext: OtlpTraceContext = isChildSubagent
+			? (inheritedTraceContext ?? {})
+			: { name: skillName, sessionId, tags };
 
 		activeRun = {
 			traceId,
-			parentObservationId: subagentSpanId ?? parentSpanId,
+			incomingParentSpanId,
+			parentObservationId: subagentSpanId ?? incomingParentSpanId,
 			isChildSubagent,
 			subagentSpanId,
-			prevEnvTraceId: process.env.PI_LANGFUSE_TRACE_ID,
-			prevEnvParentSpanId: process.env.PI_LANGFUSE_PARENT_SPAN_ID,
+			cwd: ctx.cwd,
+			sessionId,
+			traceContext,
 			startedAt: now,
 			skillName,
 			taskType,
@@ -355,11 +439,15 @@ export default function (pi: ExtensionAPI) {
 		};
 
 		lastTraceId = traceId;
+		lastTraceContext = traceContext;
 
 		// Propagate trace context to any child `subagent` Pi processes spawned during this run
 		process.env.PI_LANGFUSE_TRACE_ID = traceId;
-		if (subagentSpanId) {
-			process.env.PI_LANGFUSE_PARENT_SPAN_ID = subagentSpanId;
+		process.env.PI_LANGFUSE_PARENT_SPAN_ID = subagentSpanId ? toHexId(subagentSpanId, 16) : toHexId(traceId, 16);
+		if (!isChildSubagent) {
+			process.env.PI_LANGFUSE_TRACE_NAME = skillName;
+			process.env.PI_LANGFUSE_SESSION_ID = sessionId;
+			process.env.PI_LANGFUSE_TRACE_TAGS = JSON.stringify(tags);
 		}
 
 		const work = resolveWork();
@@ -369,7 +457,7 @@ export default function (pi: ExtensionAPI) {
 				{
 					id: subagentSpanId,
 					traceId,
-					...(parentSpanId ? { parentObservationId: parentSpanId } : {}),
+					...(incomingParentSpanId ? { parentObservationId: incomingParentSpanId } : {}),
 					name: skillName,
 					startTime: now,
 					input: formatPayload(promptText, currentCapture()),
@@ -387,15 +475,15 @@ export default function (pi: ExtensionAPI) {
 				},
 				now,
 			);
-		} else {
+		} else if (config.apiMode !== "otel") {
 			enqueue(
 				"trace-create",
 				{
 					id: traceId,
 					timestamp: now,
 					name: skillName,
-					sessionId: ctx.sessionManager.getSessionId(),
-					tags: buildTags(project, skillName),
+					sessionId,
+					tags,
 					input: formatPayload(promptText, currentCapture()),
 					metadata: {
 						skill_name: skillName,
@@ -444,6 +532,10 @@ export default function (pi: ExtensionAPI) {
 		activeRun.totalCacheWrite += cacheWrite;
 		activeRun.totalCost += costTotal;
 
+		const hasUsage = inputTok > 0 || outputTok > 0 || cacheRead > 0 || cacheWrite > 0;
+		const turnStartedAt = activeRun.turnStartedAt ?? now;
+		activeRun.turnStartedAt = undefined;
+
 		enqueue(
 			"generation-create",
 			{
@@ -452,25 +544,29 @@ export default function (pi: ExtensionAPI) {
 				...(activeRun.parentObservationId ? { parentObservationId: activeRun.parentObservationId } : {}),
 				name: `${activeRun.skillName}:turn-${activeRun.turns}`,
 				model: modelStr,
-				startTime: activeRun.turnStartedAt ?? now,
+				startTime: turnStartedAt,
 				endTime: now,
 				output: formatPayload(assistantText, currentCapture()),
 				level: msg.stopReason === "error" ? "ERROR" : "DEFAULT",
 				...(msg.errorMessage ? { statusMessage: redactClip(msg.errorMessage, 500) } : {}),
-				usage: {
-					input: inputTok,
-					output: outputTok,
-					total: totalTok,
-					unit: "TOKENS",
-					...(costTotal > 0 ? { totalCost: costTotal } : {}),
-				},
-				usageDetails: {
-					input: inputTok,
-					output: outputTok,
-					cache_read_input_tokens: cacheRead,
-					cache_creation_input_tokens: cacheWrite,
-					total: totalTok,
-				},
+				...(hasUsage
+					? {
+							usage: {
+								input: inputTok,
+								output: outputTok,
+								total: totalTok,
+								unit: "TOKENS",
+								...(costTotal > 0 ? { totalCost: costTotal } : {}),
+							},
+							usageDetails: {
+								input: inputTok,
+								output: outputTok,
+								cache_read_input_tokens: cacheRead,
+								cache_creation_input_tokens: cacheWrite,
+								total: totalTok,
+							},
+						}
+					: {}),
 				metadata: {
 					skill_name: activeRun.skillName,
 					task_type: activeRun.taskType,
@@ -478,6 +574,7 @@ export default function (pi: ExtensionAPI) {
 					stopReason: msg.stopReason,
 					cache_read: cacheRead,
 					cache_creation: cacheWrite,
+					...(!hasUsage && assistantText.length > 0 ? { usage_missing: true } : {}),
 				},
 			},
 			now,
@@ -524,19 +621,17 @@ export default function (pi: ExtensionAPI) {
 		);
 	});
 
-	pi.on("agent_settled", async (event, ctx) => {
+	const finalizeActiveRun = (aborted: boolean, cwdOverride?: string, sessionIdOverride?: string) => {
 		const run = activeRun;
 		if (!run) return;
 		activeRun = null;
 
-		// Restore env so sibling/subsequent runs don't inherit a finished trace ID
-		if (run.prevEnvTraceId === undefined) delete process.env.PI_LANGFUSE_TRACE_ID;
-		else process.env.PI_LANGFUSE_TRACE_ID = run.prevEnvTraceId;
-		if (run.prevEnvParentSpanId === undefined) delete process.env.PI_LANGFUSE_PARENT_SPAN_ID;
-		else process.env.PI_LANGFUSE_PARENT_SPAN_ID = run.prevEnvParentSpanId;
+		restoreInheritedEnv();
 
 		const now = new Date().toISOString();
-		const project = path.basename(ctx.cwd) || "workspace";
+		const cwd = cwdOverride ?? run.cwd;
+		const sessionId = sessionIdOverride ?? run.sessionId;
+		const project = path.basename(cwd) || "workspace";
 
 		const work = resolveWork();
 		if (run.isChildSubagent && run.subagentSpanId) {
@@ -545,14 +640,18 @@ export default function (pi: ExtensionAPI) {
 				{
 					id: run.subagentSpanId,
 					traceId: run.traceId,
+					name: run.skillName,
+					startTime: run.startedAt,
 					endTime: now,
+					input: formatPayload(run.promptText, currentCapture()),
+					...(run.incomingParentSpanId ? { parentObservationId: run.incomingParentSpanId } : {}),
 					output: formatPayload(run.lastAssistantText, currentCapture()),
-					level: run.hasError || event.aborted ? "ERROR" : "DEFAULT",
+					level: run.hasError || aborted ? "ERROR" : "DEFAULT",
 					metadata: {
 						skill_name: run.skillName,
 						model: run.lastModel,
 						turns: run.turns,
-						aborted: event.aborted,
+						aborted,
 						error: run.hasError,
 						cache_read: run.totalCacheRead,
 						cache_creation: run.totalCacheWrite,
@@ -570,9 +669,11 @@ export default function (pi: ExtensionAPI) {
 				{
 					id: run.traceId,
 					timestamp: run.startedAt,
+					endTime: now,
 					name: run.skillName,
-					sessionId: ctx.sessionManager.getSessionId(),
+					sessionId,
 					tags: buildTags(project, run.skillName),
+					input: formatPayload(run.promptText, currentCapture()),
 					output: formatPayload(run.lastAssistantText, currentCapture()),
 					metadata: {
 						skill_name: run.skillName,
@@ -580,9 +681,9 @@ export default function (pi: ExtensionAPI) {
 						model: run.lastModel,
 						provider: run.lastProvider,
 						project,
-						cwd: ctx.cwd,
+						cwd,
 						turns: run.turns,
-						aborted: event.aborted,
+						aborted,
 						error: run.hasError,
 						input_tokens: run.totalInput,
 						output_tokens: run.totalOutput,
@@ -614,7 +715,11 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 			const promptTokens = run.totalInput + run.totalCacheRead + run.totalCacheWrite;
-			if (promptTokens > 0) {
+			const kiroWithoutCacheData =
+				run.totalCacheRead === 0 &&
+				run.totalCacheWrite === 0 &&
+				(run.lastProvider === "kiro-claude" || run.lastProvider === "kiro-claude-acp");
+			if (promptTokens > 0 && !kiroWithoutCacheData) {
 				const hitRate = Number(Math.min(1, Math.max(0, run.totalCacheRead / promptTokens)).toFixed(4));
 				enqueue(
 					"score-create",
@@ -629,11 +734,16 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 		}
+	};
 
+	pi.on("agent_settled", async (event, ctx) => {
+		finalizeActiveRun(event.aborted, ctx.cwd, ctx.sessionManager.getSessionId());
 		await flush();
 	});
 
 	pi.on("session_shutdown", async () => {
+		if (activeRun) finalizeActiveRun(true);
+		restoreInheritedEnv();
 		await flush();
 	});
 

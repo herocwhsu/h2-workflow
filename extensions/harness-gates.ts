@@ -186,10 +186,13 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		editedThisRun = false;
+		editedShellFiles = new Set<string>();
+		retriesThisRun = 0;
 		updateStatus(ctx);
 	});
 
-	pi.on("agent_start", () => {
+	pi.on("agent_settled", () => {
 		editedThisRun = false;
 		editedShellFiles = new Set<string>();
 		retriesThisRun = 0;
@@ -229,6 +232,13 @@ export default function (pi: ExtensionAPI) {
 					exitCode: syntax.exitCode,
 					command: `bash -n ${path.basename(shFile)}`,
 					detail: syntax.output,
+				} satisfies GateResultEvent);
+			} else {
+				pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
+					gate: "shell_syntax",
+					passed: true,
+					exitCode: 0,
+					command: `bash -n ${path.basename(shFile)}`,
 				} satisfies GateResultEvent);
 			}
 			if (!syntax.ok && retriesThisRun < MAX_GATE_RETRIES) {
