@@ -40,15 +40,47 @@ def _file_signature(path: pathlib.Path) -> list[int]:
     return sig
 
 
+def get_file_entry(path: pathlib.Path, state: dict[str, Any]) -> tuple[list[int] | None, dict[str, str]]:
+    entry = state.get(str(path))
+    if isinstance(entry, list):
+        return entry, {}
+    if isinstance(entry, dict):
+        sig = entry.get("sig") if isinstance(entry.get("sig"), list) else None
+        raw_sent = entry.get("sent")
+        sent = {str(k): str(v) for k, v in raw_sent.items()} if isinstance(raw_sent, dict) else {}
+        return sig, sent
+    return None, {}
+
+
+def get_sent_hashes(path: pathlib.Path, state: dict[str, Any]) -> dict[str, str]:
+    _, sent = get_file_entry(path, state)
+    return dict(sent)
+
+
 def needs_sync(path: pathlib.Path, state: dict[str, Any]) -> bool:
     if not path.is_file():
         return False
-    return state.get(str(path)) != _file_signature(path)
+    sig, _ = get_file_entry(path, state)
+    return sig != _file_signature(path)
 
 
-def mark_synced(path: pathlib.Path, state: dict[str, Any]) -> None:
+def mark_synced(
+    path: pathlib.Path,
+    state: dict[str, Any],
+    sent_hashes: dict[str, str] | None = None,
+) -> None:
     if path.is_file():
-        state[str(path)] = _file_signature(path)
+        _, prev_sent = get_file_entry(path, state)
+        sent = dict(prev_sent if sent_hashes is None else sent_hashes)
+        state[str(path)] = {"sig": _file_signature(path), "sent": sent}
+
+
+def mark_partial(path: pathlib.Path, state: dict[str, Any], sent_hashes: dict[str, str]) -> None:
+    prev_sig, _ = get_file_entry(path, state)
+    # Clear sig if it already matches the file on disk (e.g. partial failure during --force) so retry runs.
+    cur_sig = _file_signature(path) if path.is_file() else None
+    keep_sig = list(prev_sig) if prev_sig is not None and prev_sig != cur_sig else []
+    state[str(path)] = {"sig": keep_sig, "sent": dict(sent_hashes)}
 
 
 BACKOFF_BASE_SECS = 3600

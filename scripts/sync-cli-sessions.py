@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -33,6 +34,7 @@ from cli_sync.common import (  # noqa: E402,F401
     HTTP_TIMEOUT_S,
     MAX_CHARS,
     NAMESPACE,
+    SECRET_FIELD,
     SECRET_PATTERNS,
     _build_trace_scores,
     _iso_from_dt,
@@ -43,7 +45,12 @@ from cli_sync.common import (  # noqa: E402,F401
     det_uuid,
     estimate_cost_usd,
     format_payload,
+    format_status_message,
+    is_excluded_cwd,
+    redact_clip,
     redact_text,
+    redact_value,
+    redact_window,
 )
 from cli_sync.otlp import (  # noqa: E402,F401
     _NO_REDIRECT_OPENER,
@@ -70,13 +77,22 @@ from cli_sync.state import (  # noqa: E402,F401
     BACKOFF_MAX_SECS,
     _file_signature,
     backoff_delay_secs,
+    get_file_entry,
+    get_sent_hashes,
     is_backoff_active,
+    mark_partial,
     mark_synced,
     needs_sync,
     next_backoff_entry,
     save_state,
     state_path_for_host,
 )
+
+
+def event_content_hash(ev: dict[str, Any]) -> str:
+    payload = {"type": ev.get("type"), "body": ev.get("body")}
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
 
 
 def _parse_prune_days_env(default: str = "30") -> str:
@@ -136,6 +152,7 @@ def main() -> int:
     parser.add_argument("--force", action="store_true", help="Ignore incremental sync state")
     parser.add_argument("--dry-run", action="store_true", help="Parse and count events without sending")
     parser.add_argument("--capture", choices=("metadata", "sanitized", "full"))
+    parser.add_argument("--include-tmp", action="store_true", help="Include sessions whose cwd is under /tmp or OS temp dirs")
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument(
         "--prune-days",
@@ -260,6 +277,26 @@ def _run_sync(args: argparse.Namespace, cfg: dict[str, str], state_path: pathlib
             if not args.quiet:
                 print(f"skip {path.name}: {exc} (will retry)", file=sys.stderr)
             continue
+
+        include_tmp = bool(getattr(args, "include_tmp", False))
+        excluded_trace_ids: set[str] = set()
+        for ev in events:
+            if ev.get("type") == "trace-create":
+                b = ev.get("body") or {}
+                cwd = (b.get("metadata") or {}).get("cwd") if isinstance(b.get("metadata"), dict) else None
+                if is_excluded_cwd(cwd, include_tmp=include_tmp):
+                    tid = str(b.get("id") or "")
+                    if tid:
+                        excluded_trace_ids.add(tid)
+        if excluded_trace_ids:
+            events = [
+                ev for ev in events
+                if not (
+                    (ev.get("type") == "trace-create" and str((ev.get("body") or {}).get("id") or "") in excluded_trace_ids)
+                    or str((ev.get("body") or {}).get("traceId") or "") in excluded_trace_ids
+                )
+            ]
+
         total_files += 1
         total_events += len(events)
         if args.dry_run:
@@ -267,15 +304,68 @@ def _run_sync(args: argparse.Namespace, cfg: dict[str, str], state_path: pathlib
                 traces_n = sum(1 for e in events if e["type"] == "trace-create")
                 print(f"[dry-run] {agent}: {path.name} -> {traces_n} traces, {len(events)} events")
             continue
-        sent, failed = post_events(events, cfg)
+
+        if not events:
+            mark_synced(path, state)
+            if str(path) in state:
+                synced[str(path)] = state[str(path)]
+            continue
+
+        all_trace_meta: dict[str, dict[str, Any]] = {}
+        for ev in events:
+            if ev.get("type") == "trace-create":
+                b = ev.get("body") or {}
+                tid = str(b.get("id") or "")
+                if tid:
+                    all_trace_meta[tid] = {**all_trace_meta.get(tid, {}), **b}
+
+        ev_hashes = {str(e["id"]): event_content_hash(e) for e in events if e.get("id")}
+        existing_sent = {} if args.force else get_sent_hashes(path, state)
+        is_otel = cfg.get("api_mode") == "otel"
+        pending: list[dict[str, Any]] = []
+        for ev in events:
+            eid = str(ev.get("id") or "")
+            if not eid:
+                pending.append(ev)
+                continue
+            if is_otel and ev.get("type") != "score-create":
+                if eid in existing_sent:
+                    continue
+            else:
+                if existing_sent.get(eid) == ev_hashes.get(eid):
+                    continue
+            pending.append(ev)
+
+        if not pending:
+            mark_synced(path, state, sent_hashes=existing_sent)
+            if str(path) in state:
+                synced[str(path)] = state[str(path)]
+            continue
+
+        sent_hashes = dict(existing_sent)
+
+        def _on_batch_sent(batch_ids: list[str], _hashes: dict[str, str] = ev_hashes, _sent: dict[str, str] = sent_hashes) -> None:
+            for bid in batch_ids:
+                if bid in _hashes:
+                    _sent[bid] = _hashes[bid]
+
+        sent, failed = post_events(
+            pending,
+            cfg,
+            trace_meta_override=all_trace_meta,
+            on_batch_sent=_on_batch_sent,
+        )
         total_sent += sent
         total_failed += failed
         upload_failed += failed
         if failed == 0:
-            mark_synced(path, state)
+            mark_synced(path, state, sent_hashes=sent_hashes)
             if str(path) in state:
                 synced[str(path)] = state[str(path)]
         else:
+            if sent_hashes != existing_sent:
+                mark_partial(path, state, sent_hashes=sent_hashes)
+                synced[str(path)] = state[str(path)]
             # Stop hammering a failing endpoint; backoff will postpone retries.
             break
 

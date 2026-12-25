@@ -12,6 +12,7 @@ from ..common import (
     det_uuid,
     estimate_cost_usd,
     format_payload,
+    format_status_message,
 )
 from .blocks import _extract_text_from_blocks
 
@@ -267,25 +268,30 @@ def parse_claude_session(main_jsonl: pathlib.Path, capture: str = "sanitized") -
                 if t_end > end_ts:
                     end_ts = t_end
                 span_id = det_uuid(f"claude:tool:{session_id}:{tool_id}")
+                span_body = {
+                    "id": span_id,
+                    "traceId": trace_id,
+                    "name": f"tool:{tu['name']}",
+                    "startTime": tu["start_ts"],
+                    "endTime": t_end,
+                    "level": "ERROR" if is_err else "DEFAULT",
+                    "input": format_payload(tu.get("input"), capture),
+                    "output": format_payload(tr.get("output") if tr else None, capture),
+                    "metadata": {
+                        "toolName": tu["name"],
+                        "toolCallId": tool_id,
+                        "isError": is_err,
+                    },
+                }
+                if is_err:
+                    sm = format_status_message(tr.get("output") if tr else None, capture)
+                    if sm:
+                        span_body["statusMessage"] = sm
                 turn_events.append({
                     "id": det_uuid(f"ev:claude:tool:{session_id}:{tool_id}"),
                     "type": "span-create",
                     "timestamp": t_end,
-                    "body": {
-                        "id": span_id,
-                        "traceId": trace_id,
-                        "name": f"tool:{tu['name']}",
-                        "startTime": tu["start_ts"],
-                        "endTime": t_end,
-                        "level": "ERROR" if is_err else "DEFAULT",
-                        "input": format_payload(tu.get("input"), capture),
-                        "output": format_payload(tr.get("output") if tr else None, capture),
-                        "metadata": {
-                            "toolName": tu["name"],
-                            "toolCallId": tool_id,
-                            "isError": is_err,
-                        },
-                    },
+                    "body": span_body,
                 })
 
         tags = ["cli-sync", "harness:claude-cli", f"agent:{agent_tag}", f"project:{project}", f"provider:{provider_prefix}"]
@@ -303,6 +309,7 @@ def parse_claude_session(main_jsonl: pathlib.Path, capture: str = "sanitized") -
             "body": {
                 "id": trace_id,
                 "timestamp": turn["start_ts"],
+                "endTime": end_ts,
                 "name": f"{agent_tag}:{project}",
                 "sessionId": session_id,
                 "tags": tags,
@@ -355,6 +362,7 @@ def parse_claude_session(main_jsonl: pathlib.Path, capture: str = "sanitized") -
                 total_in=total_in,
                 total_cache_r=total_cache_r,
                 total_cache_w=total_cache_w,
+                emit_cache_hit=not (provider_prefix in ("kiro-claude", "kiro-claude-acp") and total_cache_r == 0 and total_cache_w == 0),
             )
         )
 
@@ -422,21 +430,26 @@ def parse_claude_session(main_jsonl: pathlib.Path, capture: str = "sanitized") -
                     tr = sub_tool_results.get(tool_id)
                     is_err = bool(tr and tr["is_error"])
                     t_end = (tr and tr.get("timestamp")) or g["end_ts"]
+                    sub_span_body = {
+                        "id": det_uuid(f"claude:subtool:{session_id}:{agent_id}:{tool_id}"),
+                        "traceId": parent_trace_id,
+                        "parentObservationId": sub_span_id,
+                        "name": f"tool:{tu['name']}",
+                        "startTime": tu["start_ts"],
+                        "endTime": t_end,
+                        "level": "ERROR" if is_err else "DEFAULT",
+                        "input": format_payload(tu.get("input"), capture),
+                        "output": format_payload(tr.get("output") if tr else None, capture),
+                    }
+                    if is_err:
+                        sm = format_status_message(tr.get("output") if tr else None, capture)
+                        if sm:
+                            sub_span_body["statusMessage"] = sm
                     sub_events.append({
                         "id": det_uuid(f"ev:claude:subtool:{session_id}:{agent_id}:{tool_id}"),
                         "type": "span-create",
                         "timestamp": t_end,
-                        "body": {
-                            "id": det_uuid(f"claude:subtool:{session_id}:{agent_id}:{tool_id}"),
-                            "traceId": parent_trace_id,
-                            "parentObservationId": sub_span_id,
-                            "name": f"tool:{tu['name']}",
-                            "startTime": tu["start_ts"],
-                            "endTime": t_end,
-                            "level": "ERROR" if is_err else "DEFAULT",
-                            "input": format_payload(tu.get("input"), capture),
-                            "output": format_payload(tr.get("output") if tr else None, capture),
-                        },
+                        "body": sub_span_body,
                     })
 
             events.append({

@@ -436,7 +436,7 @@ render_env_file() {
         lf_host="${lf_host/localhost/host.docker.internal}"
         lf_host="${lf_host/127.0.0.1/host.docker.internal}"
         printf 'LANGFUSE_HOST=%s\nLANGFUSE_PUBLIC_KEY=%s\nLANGFUSE_SECRET_KEY=%s\nLANGFUSE_SKIP_CLIENTS=%s\n' \
-          "$lf_host" "$lf_pk" "$lf_sk" "${LANGFUSE_SKIP_CLIENTS:-pi,claude-cli,codex}" >> "$envf"
+          "$lf_host" "$lf_pk" "$lf_sk" "${LANGFUSE_SKIP_CLIENTS:-pi,claude-cli,codex,health-probe}" >> "$envf"
         if [[ -n "$lf_cf_id" && -n "$lf_cf_secret" ]]; then
           printf 'CF_ACCESS_CLIENT_ID=%s\nCF_ACCESS_CLIENT_SECRET=%s\n' "$lf_cf_id" "$lf_cf_secret" >> "$envf"
         fi
@@ -487,6 +487,7 @@ health_probe() {
       -H "content-type: application/json" \
       -H "x-api-key: ${key}" \
       -H "anthropic-version: 2023-06-01" \
+      -H "x-kiro-client: health-probe" \
       -d "$body" 2>/dev/null || true)
     case "$code" in
       200)

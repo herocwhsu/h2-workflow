@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import json
 import pathlib
+from datetime import timedelta
 from typing import Any
 
 from ..common import (
     _build_trace_scores,
+    _iso_from_dt,
     _iso_now,
+    _parse_iso,
     det_uuid,
     format_payload,
+    format_status_message,
 )
 
 
@@ -76,7 +80,14 @@ def parse_kiro_session(path: pathlib.Path, capture: str = "sanitized") -> list[d
             cur["end_ts"] = ts
         elif ptype == "usage_summary" and cur is not None:
             cur["end_ts"] = ts
-            cur["elapsed_ms"] = int(payload.get("elapsedTime") or cur["elapsed_ms"] or 0)
+            raw_elapsed = payload.get("elapsedTime")
+            if raw_elapsed is not None:
+                try:
+                    parsed_elapsed = int(float(raw_elapsed))
+                    if parsed_elapsed >= 0:
+                        cur["elapsed_ms"] = parsed_elapsed
+                except (TypeError, ValueError, OverflowError):
+                    pass
             cur["status"] = str(payload.get("status") or cur["status"])
             for s in payload.get("promptTurnSummaries") or []:
                 if isinstance(s, dict) and s.get("unit") == "credit":
@@ -106,6 +117,16 @@ def parse_kiro_session(path: pathlib.Path, capture: str = "sanitized") -> list[d
             "provider:kiro-cli",
             "bridge:kiro-cli",
         ]
+        end_ts = t["end_ts"]
+        if t["elapsed_ms"] > 0:
+            start_dt = _parse_iso(t["start_ts"])
+            if start_dt is not None:
+                try:
+                    end_ts = _iso_from_dt(start_dt + timedelta(milliseconds=float(t["elapsed_ms"])))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        status_str = str(t["status"] or "")
+        is_err = status_str.strip().lower() not in ("", "success", "ok", "completed")
         events.append({
             "id": det_uuid(f"ev:kiro:trace:{key}"),
             "type": "trace-create",
@@ -113,6 +134,7 @@ def parse_kiro_session(path: pathlib.Path, capture: str = "sanitized") -> list[d
             "body": {
                 "id": trace_id,
                 "timestamp": t["start_ts"],
+                "endTime": end_ts,
                 "name": f"{agent_tag}:{project}",
                 "sessionId": session_id,
                 "tags": tags,
@@ -133,32 +155,38 @@ def parse_kiro_session(path: pathlib.Path, capture: str = "sanitized") -> list[d
                 },
             },
         })
+        gen_body: dict[str, Any] = {
+            "id": det_uuid(f"kiro:gen:{key}"),
+            "traceId": trace_id,
+            "name": f"{agent_tag}:turn-{t['idx']}",
+            "model": f"kiro-cli/{model}",
+            "startTime": t["start_ts"],
+            "endTime": end_ts,
+            "input": format_payload(t["input"], capture),
+            "output": format_payload(out_text, capture) if out_text else None,
+            "metadata": {
+                "credits": round(t["credits"], 6),
+                "elapsed_ms": t["elapsed_ms"],
+                "status": t["status"],
+            },
+        }
+        if is_err:
+            gen_body["level"] = "ERROR"
+            status_msg = format_status_message(f"kiro status: {status_str}", capture)
+            if status_msg:
+                gen_body["statusMessage"] = status_msg
         events.append({
             "id": det_uuid(f"ev:kiro:gen:{key}"),
             "type": "generation-create",
-            "timestamp": t["end_ts"],
-            "body": {
-                "id": det_uuid(f"kiro:gen:{key}"),
-                "traceId": trace_id,
-                "name": f"{agent_tag}:turn-{t['idx']}",
-                "model": f"kiro-cli/{model}",
-                "startTime": t["start_ts"],
-                "endTime": t["end_ts"],
-                "input": format_payload(t["input"], capture),
-                "output": format_payload(out_text, capture) if out_text else None,
-                "metadata": {
-                    "credits": round(t["credits"], 6),
-                    "elapsed_ms": t["elapsed_ms"],
-                    "status": t["status"],
-                },
-            },
+            "timestamp": end_ts,
+            "body": gen_body,
         })
         events.extend(
             _build_trace_scores(
                 "kiro",
                 key,
                 trace_id,
-                t["end_ts"],
+                end_ts,
                 turns=max(1, len(t["outputs"])),
                 tool_total=0,
                 total_in=0,

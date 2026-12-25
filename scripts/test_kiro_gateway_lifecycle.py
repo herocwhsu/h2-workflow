@@ -266,6 +266,37 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         self.assertIn("get kiro-gateway proxy-key", text.split("alias codex-kiro=")[1])
         self.assertFalse(key_file.exists())
 
+    def test_health_probe_sends_health_probe_client_header_and_default_skip_clients(self):
+        curl_log = self.root / "curl.calls"
+        r = self.run_bash(
+            f"""
+            read_proxy_key() {{ echo testkey; }}
+            curl() {{ echo "$*" >> "{curl_log}"; echo "200"; }}
+            health_probe
+            """
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        curl_args = curl_log.read_text()
+        self.assertIn("x-kiro-client: health-probe", curl_args)
+
+        lf_env = self.home / ".pi" / "agent" / "langfuse.env"
+        lf_env.write_text(
+            "LANGFUSE_HOST=http://localhost:3000\n"
+            "LANGFUSE_PUBLIC_KEY=pk-lf-test\n"
+            "LANGFUSE_SECRET_KEY=sk-lf-test\n"
+        )
+        r2 = self.run_bash(
+            """
+            read_proxy_key() { echo testkey; }
+            sync_hermes_env_key() { :; }
+            render_env_file
+            """,
+            {"LANGFUSE_ENV_FILE": str(lf_env)},
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        env_text = (self.home / ".env.kiro-gateway").read_text()
+        self.assertIn("LANGFUSE_SKIP_CLIENTS=pi,claude-cli,codex,health-probe", env_text)
+
 
 if __name__ == "__main__":
     unittest.main()

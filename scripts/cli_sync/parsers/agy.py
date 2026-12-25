@@ -12,10 +12,34 @@ from typing import Any, Optional
 from ..common import (
     _build_trace_scores,
     _iso_now,
+    clip_text,
     det_uuid,
     estimate_cost_usd,
     format_payload,
+    format_status_message,
+    redact_clip,
 )
+
+
+def _infer_agy_provider(model: str) -> str:
+    ml = (model or "").lower()
+    if any(k in ml for k in ("claude", "opus", "sonnet", "haiku")):
+        return "anthropic"
+    if "gpt" in ml:
+        return "openai"
+    return "google"
+
+
+def _summarize_tool_results(results: list[dict[str, Any]], capture: str = "sanitized") -> str:
+    lines: list[str] = []
+    for tr in results:
+        status = "error" if tr.get("is_error") else "ok"
+        raw_out = tr.get("output")
+        out_str = (raw_out if isinstance(raw_out, str) else json.dumps(raw_out, ensure_ascii=False, default=str)).strip()
+        if out_str:
+            out_str = redact_clip(out_str, 300) if capture == "sanitized" else clip_text(out_str, 300)
+        lines.append(f"tool:{tr.get('name', 'unknown')} ({status}): {out_str}" if out_str else f"tool:{tr.get('name', 'unknown')} ({status})")
+    return "\n".join(lines)
 
 
 AGY_STEP_USER = 14
@@ -151,7 +175,15 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
     turns: list[dict] = []
 
     def new_turn(key: str, text: str, ts: str) -> dict:
-        turn = {"key": key, "input": text, "start_ts": ts, "end_ts": ts, "gens": [], "tools": []}
+        turn = {
+            "key": key,
+            "input": text,
+            "start_ts": ts,
+            "end_ts": ts,
+            "gens": [],
+            "tools": [],
+            "pending_tool_results": [],
+        }
         turns.append(turn)
         return turn
 
@@ -195,7 +227,10 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
                 "input": _pb_int(usage, 2),
                 "output": _pb_int(usage, 3),
                 "cache_read": _pb_int(usage, 5),
+                "tool_names": [],
+                "prev_tool_results": list(current["pending_tool_results"]),
             })
+            current["pending_tool_results"].clear()
         else:
             is_err = status == AGY_STATUS_ERROR
             output = (_pb_str(payload, 31, 2) or _pb_str(payload, 31, 3)) if is_err else _pb_str(payload, 140, 2, 1)
@@ -204,19 +239,23 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
                 args: Any = json.loads(args_raw) if args_raw else None
             except json.JSONDecodeError:
                 args = args_raw
-            current["tools"].append({
+            tool_name = _pb_str(payload, 5, 4, 2) or "unknown"
+            tool_rec = {
                 "idx": idx,
                 "call_id": _pb_str(payload, 5, 4, 1) or f"step-{idx}",
-                "name": _pb_str(payload, 5, 4, 2) or "unknown",
+                "name": tool_name,
                 "input": args,
                 "output": output,
                 "is_error": is_err,
                 "start_ts": start_ts,
                 "end_ts": end_ts,
-            })
+            }
+            current["tools"].append(tool_rec)
+            current["pending_tool_results"].append(tool_rec)
+            if current["gens"]:
+                current["gens"][-1]["tool_names"].append(tool_name)
 
     agent_tag = "agy"
-    provider = "google"
     events: list[dict] = []
     for turn in turns:
         if not (turn["gens"] or turn["tools"]):
@@ -224,6 +263,7 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
         key = f"{conv_id}:{turn['key']}"
         trace_id = det_uuid(f"agy:trace:{key}")
         last_model = next((g["model"] for g in reversed(turn["gens"]) if g["model"] != "unknown"), "unknown")
+        provider = _infer_agy_provider(last_model)
         last_output = next((g["text"] for g in reversed(turn["gens"]) if g["text"]), "")
         tool_total = len(turn["tools"])
         tool_errors = sum(1 for t in turn["tools"] if t["is_error"])
@@ -244,6 +284,7 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
             "body": {
                 "id": trace_id,
                 "timestamp": turn["start_ts"],
+                "endTime": turn["end_ts"],
                 "name": f"{agent_tag}:{project}",
                 "sessionId": session_id,
                 "tags": tags,
@@ -272,49 +313,68 @@ def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list
         })
 
         for n, (g, cost) in enumerate(zip(turn["gens"], gen_costs), 1):
+            gen_provider = _infer_agy_provider(g["model"])
+            out_text = g["text"].strip() if g["text"] else ""
+            if g["tool_names"]:
+                suffix = f"[tool_calls: {', '.join(g['tool_names'])}]"
+                out_text = f"{out_text}\n{suffix}" if out_text else suffix
+            if n == 1:
+                gen_input = format_payload(turn["input"], capture)
+            elif g["prev_tool_results"]:
+                gen_input = format_payload(_summarize_tool_results(g["prev_tool_results"], capture), capture)
+            else:
+                gen_input = None
+            gen_body: dict[str, Any] = {
+                "id": det_uuid(f"agy:gen:{conv_id}:{g['idx']}"),
+                "traceId": trace_id,
+                "name": f"{agent_tag}:turn-{n}",
+                "model": f"{gen_provider}/{g['model']}",
+                "startTime": g["start_ts"],
+                "endTime": g["end_ts"],
+                "output": format_payload(out_text, capture) if out_text else None,
+                "usage": {
+                    "input": g["input"],
+                    "output": g["output"],
+                    "total": g["input"] + g["output"],
+                    "unit": "TOKENS",
+                    **({"totalCost": cost} if cost > 0 else {}),
+                },
+                "usageDetails": {
+                    "input": g["input"],
+                    "output": g["output"],
+                    "cache_read_input_tokens": g["cache_read"],
+                },
+            }
+            if gen_input is not None:
+                gen_body["input"] = gen_input
             events.append({
                 "id": det_uuid(f"ev:agy:gen:{conv_id}:{g['idx']}"),
                 "type": "generation-create",
                 "timestamp": g["end_ts"],
-                "body": {
-                    "id": det_uuid(f"agy:gen:{conv_id}:{g['idx']}"),
-                    "traceId": trace_id,
-                    "name": f"{agent_tag}:turn-{n}",
-                    "model": f"{provider}/{g['model']}",
-                    "startTime": g["start_ts"],
-                    "endTime": g["end_ts"],
-                    "output": format_payload(g["text"], capture) if g["text"] else None,
-                    "usage": {
-                        "input": g["input"],
-                        "output": g["output"],
-                        "total": g["input"] + g["output"],
-                        "unit": "TOKENS",
-                        **({"totalCost": cost} if cost > 0 else {}),
-                    },
-                    "usageDetails": {
-                        "input": g["input"],
-                        "output": g["output"],
-                        "cache_read_input_tokens": g["cache_read"],
-                    },
-                },
+                "body": gen_body,
             })
 
         for t in turn["tools"]:
+            span_body: dict[str, Any] = {
+                "id": det_uuid(f"agy:tool:{conv_id}:{t['idx']}"),
+                "traceId": trace_id,
+                "name": f"tool:{t['name']}",
+                "startTime": t["start_ts"],
+                "endTime": t["end_ts"],
+                "level": "ERROR" if t["is_error"] else "DEFAULT",
+                "input": format_payload(t["input"], capture),
+                "output": format_payload(t["output"], capture),
+                "metadata": {"toolName": t["name"], "callId": t["call_id"], "isError": t["is_error"]},
+            }
+            if t["is_error"]:
+                sm = format_status_message(t["output"], capture)
+                if sm:
+                    span_body["statusMessage"] = sm
             events.append({
                 "id": det_uuid(f"ev:agy:tool:{conv_id}:{t['idx']}"),
                 "type": "span-create",
                 "timestamp": t["end_ts"],
-                "body": {
-                    "id": det_uuid(f"agy:tool:{conv_id}:{t['idx']}"),
-                    "traceId": trace_id,
-                    "name": f"tool:{t['name']}",
-                    "startTime": t["start_ts"],
-                    "endTime": t["end_ts"],
-                    "level": "ERROR" if t["is_error"] else "DEFAULT",
-                    "input": format_payload(t["input"], capture),
-                    "output": format_payload(t["output"], capture),
-                    "metadata": {"toolName": t["name"], "callId": t["call_id"], "isError": t["is_error"]},
-                },
+                "body": span_body,
             })
 
         if tool_total > 0:

@@ -234,7 +234,10 @@ class TestSyncCliSessions(unittest.TestCase):
             self.assertAlmostEqual(score_map["tool_success_rate"], 0.5)
             self.assertEqual(score_map["turns_per_trace"], 2)
             self.assertEqual(score_map["tool_calls_per_trace"], 2)
-            self.assertIn("cache_hit_rate", score_map)
+            # kiro-claude with zero cache read/write skips emitting misleading 0.0 cache_hit_rate
+            self.assertNotIn("cache_hit_rate", score_map)
+            self.assertEqual(trace["endTime"], "2026-12-10T06:00:10.000Z")
+            self.assertTrue(bash_span.get("statusMessage"))
 
     def test_codex_session_parses_turns_usage_tools_and_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -545,13 +548,14 @@ class TestSyncCliSessions(unittest.TestCase):
         self.assertEqual(len([e for e in events if e["type"] == "trace-create"]), 1)
 
     def test_redacts_google_api_keys(self):
-        out = self.mod.format_payload("key AIzaSyA1234567890abcdefghijklmnopqrstuv end", "sanitized")
+        out = self.mod.format_payload("key " + "AIza" + "SyA1234567890abcdefghijklmnopqrstuv end", "sanitized")
         self.assertNotIn("AIzaSy", out)
 
     def test_redacts_json_secret_fields_plain_and_escaped(self):
-        plain = self.mod.format_payload({"password": "hunter2hunter2", "api_key": "abc123def456", "user": "bob"}, "sanitized")
+        api_key_val = "abc123" + "def456"
+        plain = self.mod.format_payload({"password": "hunter2hunter2", "api_key": api_key_val, "user": "bob"}, "sanitized")
         self.assertNotIn("hunter2", plain)
-        self.assertNotIn("abc123def456", plain)
+        self.assertNotIn(api_key_val, plain)
         self.assertIn("bob", plain)
         escaped = self.mod.format_payload(json.dumps({"cmd": json.dumps({"access_token": "tok_secretvalue99"})}), "sanitized")
         self.assertNotIn("tok_secretvalue99", escaped)
@@ -1096,6 +1100,552 @@ class TestSyncCliSessions(unittest.TestCase):
                 self.assertEqual(self.mod._parse_prune_days_env("30"), "30")
         with unittest.mock.patch.dict(os.environ, {"LANGFUSE_PRUNE_DAYS": "14"}):
             self.assertEqual(self.mod._parse_prune_days_env("30"), "14")
+
+    def test_otlp_merges_span_create_and_update_computes_root_duration_and_propagates_identity(self):
+        tid = "11111111-1111-1111-1111-111111111111"
+        sid = "22222222-2222-2222-2222-222222222222"
+        events = [
+            {
+                "id": "ev-trace",
+                "type": "trace-create",
+                "timestamp": "2026-12-15T12:00:00Z",
+                "body": {
+                    "id": tid,
+                    "timestamp": "2026-12-15T12:00:00Z",
+                    "name": "claude:proj",
+                    "sessionId": "sess-99",
+                    "tags": ["cli-sync", "agent:claude"],
+                    "input": "secret prompt",
+                    "output": "final answer",
+                    "metadata": {"cwd": "/work/proj"},
+                },
+            },
+            {
+                "id": "ev-sp-create",
+                "type": "span-create",
+                "timestamp": "2026-12-15T12:00:01Z",
+                "body": {
+                    "id": sid,
+                    "traceId": tid,
+                    "name": "tool:Bash",
+                    "startTime": "2026-12-15T12:00:01Z",
+                    "input": "ls",
+                    "metadata": {"toolName": "Bash"},
+                },
+            },
+            {
+                "id": "ev-sp-update",
+                "type": "span-update",
+                "timestamp": "2026-12-15T12:00:12Z",
+                "body": {
+                    "id": sid,
+                    "traceId": tid,
+                    "endTime": "2026-12-15T12:00:12Z",
+                    "level": "ERROR",
+                    "statusMessage": "exit 1 boom",
+                    "output": "boom",
+                    "metadata": {"exitCode": 1},
+                },
+            },
+        ]
+        otlp = self.mod.events_to_otlp_payload(events)
+        spans = otlp["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        self.assertEqual(len(spans), 2)
+        root, child = spans[0], spans[1]
+        self.assertEqual(root["startTimeUnixNano"], self.mod._iso_to_unix_nano("2026-12-15T12:00:00Z"))
+        self.assertEqual(root["endTimeUnixNano"], self.mod._iso_to_unix_nano("2026-12-15T12:00:12Z"))
+        self.assertEqual(child["parentSpanId"], root["spanId"])
+        self.assertEqual(child["name"], "tool:Bash")
+        self.assertEqual(child["startTimeUnixNano"], self.mod._iso_to_unix_nano("2026-12-15T12:00:01Z"))
+        self.assertEqual(child["endTimeUnixNano"], self.mod._iso_to_unix_nano("2026-12-15T12:00:12Z"))
+        self.assertEqual(child["status"], {"code": 2, "message": "exit 1 boom"})
+        cattrs = {a["key"]: a["value"] for a in child["attributes"]}
+        self.assertEqual(cattrs["langfuse.trace.name"]["stringValue"], "claude:proj")
+        self.assertEqual(cattrs["langfuse.session.id"]["stringValue"], "sess-99")
+        self.assertEqual(
+            [v["stringValue"] for v in cattrs["langfuse.trace.tags"]["arrayValue"]["values"]],
+            ["cli-sync", "agent:claude"],
+        )
+        self.assertNotIn("langfuse.trace.input", cattrs)
+        self.assertNotIn("langfuse.trace.output", cattrs)
+        self.assertNotIn("langfuse.trace.metadata.cwd", cattrs)
+        self.assertEqual(cattrs["langfuse.observation.status_message"]["stringValue"], "exit 1 boom")
+        self.assertEqual(cattrs["langfuse.observation.metadata.toolName"]["stringValue"], "Bash")
+        self.assertEqual(cattrs["langfuse.observation.metadata.exitCode"]["intValue"], "1")
+
+    def test_post_events_otlp_builds_before_chunking_and_uses_override(self):
+        tid = "aaaa1111-1111-1111-1111-111111111111"
+        root_ev = {
+            "id": "ev-root",
+            "type": "trace-create",
+            "timestamp": "2026-12-15T12:00:00Z",
+            "body": {"id": tid, "timestamp": "2026-12-15T12:00:00Z", "name": "codex:demo", "sessionId": "s1", "tags": ["t1"]},
+        }
+        children = [
+            {
+                "id": f"ev-c-{i}",
+                "type": "span-create",
+                "timestamp": f"2026-12-15T12:00:{i % 60:02d}Z",
+                "body": {"id": f"00000000-0000-0000-0000-{i:012x}", "traceId": tid, "name": f"sp-{i}", "startTime": "2026-12-15T12:00:01Z", "endTime": "2026-12-15T12:00:02Z"},
+            }
+            for i in range(1, 65)
+        ]
+        sent_payloads = []
+        batches_ok = []
+
+        class FakeResp:
+            status = 200
+            def read(self): return b"{}"
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        class FakeOpener:
+            def open(self, req, timeout=10):
+                sent_payloads.append(json.loads(req.data.decode("utf-8")))
+                return FakeResp()
+
+        cfg = {"host": "http://localhost:3000", "public_key": "pk-lf-1", "secret_key": "sk-lf-1", "api_mode": "otel"}
+        sent, failed = self.mod.post_events([root_ev, *children], cfg, opener=FakeOpener(), on_batch_sent=batches_ok.append)
+        self.assertEqual((sent, failed), (65, 0))
+        self.assertEqual(len(sent_payloads), 2)
+        batch2_spans = sent_payloads[1]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        root_sid = self.mod._to_hex_id(tid, 16)
+        for sp in batch2_spans:
+            self.assertEqual(sp["parentSpanId"], root_sid)
+            attrs = {a["key"]: a["value"] for a in sp["attributes"]}
+            self.assertEqual(attrs["langfuse.trace.name"]["stringValue"], "codex:demo")
+            self.assertEqual(attrs["langfuse.session.id"]["stringValue"], "s1")
+        self.assertEqual(len(batches_ok), 2)
+        self.assertEqual(sum(len(b) for b in batches_ok), 65)
+
+        # Incremental child-only batch with trace_meta_override still gets parentSpanId + identity
+        child_only = self.mod.events_to_otlp_payload(
+            [children[0]],
+            trace_meta_override={tid: {"name": "codex:demo", "sessionId": "s1", "tags": ["t1"]}},
+        )
+        sp0 = child_only["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        self.assertEqual(sp0["parentSpanId"], root_sid)
+        attrs0 = {a["key"]: a["value"] for a in sp0["attributes"]}
+        self.assertEqual(attrs0["langfuse.trace.name"]["stringValue"], "codex:demo")
+        self.assertEqual(attrs0["langfuse.session.id"]["stringValue"], "s1")
+        self.assertEqual(attrs0["langfuse.trace.tags"]["arrayValue"]["values"], [{"stringValue": "t1"}])
+
+    def test_state_v4_dedup_legacy_list_compat_and_partial_batch_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            sess_id = "sess-v4-dedup"
+            jsonl = root / f"{sess_id}.jsonl"
+            state_path = root / "state.json"
+            write_jsonl(jsonl, [
+                {
+                    "type": "user", "uuid": "u-1", "sessionId": sess_id, "cwd": "/work/myproj",
+                    "timestamp": "2026-12-15T10:00:00Z",
+                    "message": {"role": "user", "content": "hi"},
+                },
+                {
+                    "type": "assistant", "uuid": "a-1", "sessionId": sess_id,
+                    "timestamp": "2026-12-15T10:00:01Z",
+                    "message": {"id": "m-1", "model": "claude-sonnet-5.5", "role": "assistant", "content": [{"type": "text", "text": "hello"}], "usage": {"input_tokens": 10, "output_tokens": 5}},
+                },
+            ])
+
+            # Legacy list state entry stays compatible with needs_sync
+            legacy_state = {}
+            legacy_state[str(jsonl)] = self.mod._file_signature(jsonl)
+            self.assertFalse(self.mod.needs_sync(jsonl, legacy_state))
+
+            # First sync in otel mode sends everything
+            posted = []
+
+            def fake_post(events, cfg, opener=None, trace_meta_override=None, on_batch_sent=None):
+                posted.append((list(events), trace_meta_override))
+                if on_batch_sent:
+                    on_batch_sent([e["id"] for e in events])
+                return len(events), 0
+
+            cfg = {"host": "http://localhost:3000", "public_key": "pk-lf-1", "secret_key": "sk-lf-1", "api_mode": "otel", "capture": "sanitized"}
+            args = unittest.mock.MagicMock(
+                agent="claude", file=str(jsonl), since_hours=0, force=False, dry_run=False,
+                capture="sanitized", quiet=True, prune_days=0.0, include_tmp=False,
+            )
+            with unittest.mock.patch.object(self.mod, "post_events", side_effect=fake_post):
+                rc = self.mod._run_sync(args, cfg, state_path)
+            self.assertEqual(rc, 0)
+            saved = json.loads(state_path.read_text())
+            self.assertIsInstance(saved[str(jsonl)], dict)
+            self.assertIn("sig", saved[str(jsonl)])
+            self.assertIn("sent", saved[str(jsonl)])
+            self.assertEqual(len(posted), 1)
+            first_count = len(posted[0][0])
+
+            # Grow session with turn 2 (same turn 1 already in sent) -> only new events sent, with trace_meta_override
+            rows = [json.loads(line) for line in jsonl.read_text().splitlines() if line.strip()]
+            rows.append({
+                "type": "user", "uuid": "u-2", "sessionId": sess_id, "cwd": "/work/myproj",
+                "timestamp": "2026-12-15T10:01:00Z",
+                "message": {"role": "user", "content": "second"},
+            })
+            rows.append({
+                "type": "assistant", "uuid": "a-2", "sessionId": sess_id,
+                "timestamp": "2026-12-15T10:01:01Z",
+                "message": {"id": "m-2", "model": "claude-sonnet-5.5", "role": "assistant", "content": [{"type": "text", "text": "done"}], "usage": {"input_tokens": 12, "output_tokens": 6}},
+            })
+            write_jsonl(jsonl, rows)
+            os.utime(jsonl, (time.time() + 10, time.time() + 10))
+            with unittest.mock.patch.object(self.mod, "post_events", side_effect=fake_post):
+                rc2 = self.mod._run_sync(args, cfg, state_path)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(posted), 2)
+            # Turn 1 trace-create must NOT be re-emitted
+            turn1_trace_id = posted[0][0][0]["id"]
+            self.assertNotIn(turn1_trace_id, [e["id"] for e in posted[1][0]])
+            self.assertEqual(len(posted[1][0]), first_count)
+            self.assertIsNotNone(posted[1][1])
+
+            # Partial batch failure persists batch 1 IDs while keeping sig stale
+            jsonl2 = root / "sess-partial.jsonl"
+            write_jsonl(jsonl2, [
+                {
+                    "type": "user", "uuid": "p-1", "sessionId": "sess-partial", "cwd": "/work/myproj",
+                    "timestamp": "2026-12-15T11:00:00Z",
+                    "message": {"role": "user", "content": "p1"},
+                },
+                {
+                    "type": "assistant", "uuid": "pa-1", "sessionId": "sess-partial",
+                    "timestamp": "2026-12-15T11:00:01Z",
+                    "message": {"id": "pm-1", "model": "claude-sonnet-5.5", "role": "assistant", "content": [{"type": "text", "text": "r1"}], "usage": {"input_tokens": 10, "output_tokens": 5}},
+                },
+            ])
+            args2 = unittest.mock.MagicMock(
+                agent="claude", file=str(jsonl2), since_hours=0, force=False, dry_run=False,
+                capture="sanitized", quiet=True, prune_days=0.0, include_tmp=False,
+            )
+
+            def fake_partial(events, cfg, opener=None, trace_meta_override=None, on_batch_sent=None):
+                if on_batch_sent:
+                    on_batch_sent([events[0]["id"]])
+                return 1, len(events) - 1
+
+            with unittest.mock.patch.object(self.mod, "post_events", side_effect=fake_partial):
+                rc3 = self.mod._run_sync(args2, cfg, state_path)
+            self.assertEqual(rc3, 1)
+            saved_after = json.loads(state_path.read_text())
+            entry2 = saved_after[str(jsonl2)]
+            self.assertEqual(len(entry2["sent"]), 1)
+            self.assertNotEqual(entry2["sig"], self.mod._file_signature(jsonl2))
+            self.assertTrue(self.mod.needs_sync(jsonl2, saved_after))
+
+    def test_hardened_redaction_26_patterns_and_adversarial_latency(self):
+        self.assertGreaterEqual(len(self.mod.SECRET_PATTERNS), 26)
+        samples = [
+            ("pem", "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END " + "RSA PRIVATE KEY-----", "MIIEowIBAAK"),
+            ("jwt", "tok " + "eyJ" + "hbGciOiJIUzI1NiJ9" + ".eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0" + ".dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U end", "dozjgNryP4"),
+            ("lf", "pk-" + "lf-12345678 " + "sk-" + "lf-87654321", "87654321"),
+            ("sk_real", "key " + "sk-ant-" + "api03-abcdefghijklmnopqrstuv", "abcdefghijklmnopqrstuv"),
+            ("stripe", "sk_" + "live_" + "1234567890abcdef1234", "1234567890abcdef"),
+            ("ghpat", "github_" + "pat_" + "a1B2_" * 5, "a1B2_a1B2_"),
+            ("ghp", "ghp" + "_" + "Z" * 24, "Z" * 10),
+            ("glpat", "glpat" + "-" + "x" * 24, "x" * 10),
+            ("npm", "npm" + "_" + "n" * 32, "n" * 10),
+            ("slack", "xoxb" + "-" + "1234567890-abcdef", "1234567890"),
+            ("xapp", "xapp" + "-" + "1234567890-abcdef", "1234567890"),
+            ("aws", "AKIA" + "IOSFODNN7EXAMPLE", "IOSFODNN7EXAMPLE"),
+            ("url_auth", "https://alice:" + "hunter2pass" + "@example.com/api", "hunter2pass"),
+            ("query", "https://example.com/api?token=" + "secretval99" + "&x=1", "secretval99"),
+            ("cookie", "Set-Cookie: session=" + "supercookievalue123", "supercookievalue123"),
+            ("bearer", "Bearer " + "eyabcdef1234567890", "eyabcdef1234567890"),
+            ("netrc", "machine example.com login bob password " + "netrcsecret99", "netrcsecret99"),
+            ("curl_u", "curl -u admin:" + "curlsecret99" + " https://x", "curlsecret99"),
+            ("xml", "<api_key>" + "xmlsecret123" + "</api_key>", "xmlsecret123"),
+            ("yaml_kv", "name: API_TOKEN\nvalue: " + "k8ssecret99", "k8ssecret99"),
+            ("yaml_line", "password: " + "yamlpassword99", "yamlpassword99"),
+        ]
+        for label, raw, leaked in samples:
+            out = self.mod.redact_text(raw)
+            self.assertNotIn(leaked, out, f"{label} leaked: {out}")
+
+        # Kebab-case identifier starting with sk- must NOT be redacted
+        kebab = "use sk-my-long-kebab-case-identifier here"
+        self.assertEqual(self.mod.redact_text(kebab), kebab)
+
+        # Structured dict redacts values under secret keys before json.dumps
+        structured = self.mod.format_payload({"credentials": {"nested": "topsecret"}, "ok": "keepme"}, "sanitized")
+        self.assertNotIn("topsecret", structured)
+        self.assertIn("keepme", structured)
+
+        # Adversarial inputs stay fast (linear time, well under 1s total)
+        adversarials = [
+            "a" * 50000,
+            "sk-" + "a-" * 20000,
+            "a." * 20000 + "token",
+            "password=" + " " * 20000,
+            "Authorization: Bearer " + "a" * 50000,
+            "machine " + "x" * 20000 + "\n",
+            "machine " + "x " * 10000 + "\n",
+            "foo=bar&" * 5000 + "token=",
+        ]
+        t0 = time.monotonic()
+        for adv in adversarials:
+            self.mod.redact_text(adv)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0, f"redaction took {elapsed:.2f}s on adversarial inputs")
+
+    def test_is_excluded_cwd_and_tmp_boundary(self):
+        self.assertTrue(self.mod.is_excluded_cwd("/tmp"))
+        self.assertTrue(self.mod.is_excluded_cwd("/tmp/demo"))
+        self.assertTrue(self.mod.is_excluded_cwd("/private/tmp/probe"))
+        self.assertTrue(self.mod.is_excluded_cwd("/var/tmp/x"))
+        self.assertTrue(self.mod.is_excluded_cwd("/private/var/folders/ab/cd"))
+        self.assertFalse(self.mod.is_excluded_cwd("/tmpfoo/bar"))
+        self.assertFalse(self.mod.is_excluded_cwd("/Users/dev/my-project"))
+        self.assertFalse(self.mod.is_excluded_cwd("/tmp/demo", include_tmp=True))
+        with unittest.mock.patch.dict(os.environ, {"LANGFUSE_INCLUDE_TMP": "1"}):
+            self.assertFalse(self.mod.is_excluded_cwd("/tmp/demo"))
+        with unittest.mock.patch.dict(os.environ, {"LANGFUSE_EXCLUDE_PROJECTS": "secret-proj"}):
+            self.assertTrue(self.mod.is_excluded_cwd("/Users/dev/secret-proj"))
+        with unittest.mock.patch.dict(os.environ, {"LANGFUSE_EXCLUDE_CWDS": "/Users/dev/scratch"}):
+            self.assertTrue(self.mod.is_excluded_cwd("/Users/dev/scratch/sub"))
+            self.assertFalse(self.mod.is_excluded_cwd("/Users/dev/scratchpad"))
+
+    def test_sync_excludes_tmp_traces_and_marks_fully_excluded_file_synced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            jsonl = root / "sess-tmp.jsonl"
+            state_path = root / "state.json"
+            write_jsonl(jsonl, [
+                {
+                    "type": "user", "uuid": "u-1", "sessionId": "sess-tmp", "cwd": "/tmp/probe-run",
+                    "timestamp": "2026-12-15T10:00:00Z",
+                    "message": {"role": "user", "content": "probe"},
+                },
+                {
+                    "type": "assistant", "uuid": "a-1", "sessionId": "sess-tmp",
+                    "timestamp": "2026-12-15T10:00:01Z",
+                    "message": {"id": "m-1", "model": "claude-sonnet-5.5", "role": "assistant", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 5, "output_tokens": 2}},
+                },
+            ])
+            cfg = {"host": "http://localhost:3000", "public_key": "pk-lf-1", "secret_key": "sk-lf-1", "api_mode": "otel", "capture": "sanitized"}
+            args = unittest.mock.MagicMock(
+                agent="claude", file=str(jsonl), since_hours=0, force=False, dry_run=False,
+                capture="sanitized", quiet=True, prune_days=0.0, include_tmp=False,
+            )
+            with unittest.mock.patch.object(self.mod, "post_events") as mock_post:
+                rc = self.mod._run_sync(args, cfg, state_path)
+            self.assertEqual(rc, 0)
+            mock_post.assert_not_called()
+            saved = json.loads(state_path.read_text())
+            self.assertFalse(self.mod.needs_sync(jsonl, saved))
+
+    def test_agy_associates_tool_calls_populates_gen_input_infers_provider_and_endtime(self):
+        base = 1796870560
+        user1 = pb((1, 14), (5, pb((1, ts(base)))), (19, pb((2, "check files"))))
+        model1 = pb((1, 15), (5, pb(
+            (1, ts(base + 1)), (8, ts(base + 2)),
+            (9, pb((2, 100), (3, 10), (7, "r1"))),
+        )), (20, pb((1, ""))))  # tool-only turn
+        tool1 = pb((1, 132), (5, pb(
+            (1, ts(base + 2)), (8, ts(base + 3)),
+            (4, pb((1, "c1"), (2, "read_file"), (3, '{"path":"a.py"}'))),
+        )), (31, pb((2, "permission denied"))))
+        model2 = pb((1, 15), (5, pb(
+            (1, ts(base + 3)), (8, ts(base + 4)),
+            (9, pb((2, 50), (3, 5), (7, "r2"))),
+        )), (20, pb((1, "done"))))
+        gen1 = pb((1, pb((4, pb((7, "r1"))), (19, "claude-opus-4-6-thinking"))))
+        gen2 = pb((1, pb((4, pb((7, "r2"))), (19, "gpt-5-codex"))))
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = pathlib.Path(tmp) / "conv-p.db"
+            write_agy_db(db_path, "conv-p", [
+                (0, 14, 3, user1), (1, 15, 3, model1), (2, 132, 7, tool1), (3, 15, 3, model2),
+            ], [gen1, gen2], "file:///work/proj")
+            events = self.mod.parse_agy_session(db_path)
+
+        trace = next(e["body"] for e in events if e["type"] == "trace-create")
+        gens = [e["body"] for e in events if e["type"] == "generation-create"]
+        span = next(e["body"] for e in events if e["type"] == "span-create")
+        self.assertEqual(trace["endTime"], "2026-12-10T02:42:44.000000Z")
+        self.assertEqual(gens[0]["model"], "anthropic/claude-opus-4-6-thinking")
+        self.assertEqual(gens[0]["input"], "check files")
+        self.assertEqual(gens[0]["output"], "[tool_calls: read_file]")
+        self.assertEqual(gens[1]["model"], "openai/gpt-5-codex")
+        self.assertIn("read_file", gens[1]["input"])
+        self.assertIn("permission denied", gens[1]["input"])
+        self.assertEqual(span["statusMessage"], "permission denied")
+        self.assertEqual(trace["metadata"]["provider"], "openai")
+        self.assertIn("provider:openai", trace["tags"])
+
+    def test_codex_uncached_cost_endtime_and_status_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jsonl = pathlib.Path(tmp) / "rollout-2026-12-15T00-00-00-sess-codex-cost.jsonl"
+            write_jsonl(jsonl, [
+                {
+                    "timestamp": "2026-12-15T00:00:00.000Z", "type": "session_meta",
+                    "payload": {"id": "sess-codex-cost", "cwd": "/work/proj", "model_provider": "openai"},
+                },
+                {
+                    "timestamp": "2026-12-15T00:00:01.000Z", "type": "event_msg",
+                    "payload": {"type": "task_started", "turn_id": "t1"},
+                },
+                {
+                    "timestamp": "2026-12-15T00:00:01.500Z", "type": "response_item",
+                    "payload": {"type": "custom_tool_call", "call_id": "c1", "name": "exec_command", "input": "false"},
+                },
+                {
+                    "timestamp": "2026-12-15T00:00:02.000Z", "type": "response_item",
+                    "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": "Command exited with code 1\nboom"},
+                },
+                {
+                    "timestamp": "2026-12-15T00:00:03.000Z", "type": "token_usage_record",
+                    "payload": {
+                        "turn_id": "t1", "response_id": "r1", "model": "gpt-5",
+                        "usage": {"input_tokens": 1000000, "cached_input_tokens": 800000, "output_tokens": 0, "total_tokens": 1000000},
+                    },
+                },
+                {
+                    "timestamp": "2026-12-15T00:00:04.000Z", "type": "event_msg",
+                    "payload": {"type": "task_complete", "turn_id": "t1", "last_agent_message": "failed"},
+                },
+            ])
+            events = self.mod.parse_codex_session(jsonl)
+        trace = next(e["body"] for e in events if e["type"] == "trace-create")
+        gen = next(e["body"] for e in events if e["type"] == "generation-create")
+        span = next(e["body"] for e in events if e["type"] == "span-create")
+        # gpt-5: uncached 200k * $2/1M = $0.40, cached 800k * $0.20/1M = $0.16 => $0.56 (not $2.16!)
+        self.assertEqual(gen["usageDetails"]["input"], 200000)
+        self.assertAlmostEqual(gen["usage"]["totalCost"], 0.56)
+        self.assertAlmostEqual(trace["metadata"]["cost_usd"], 0.56)
+        self.assertEqual(trace["endTime"], "2026-12-15T00:00:04.000Z")
+        self.assertEqual(span["level"], "ERROR")
+        self.assertIn("boom", span["statusMessage"])
+
+    def test_kiro_elapsed_ms_endtime_and_error_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = pathlib.Path(tmp) / "sess_err"
+            sdir.mkdir()
+            (sdir / "session.json").write_text(json.dumps({
+                "id": "sess_err", "workspacePaths": ["/work/proj"], "modelId": "claude-sonnet-5.5",
+            }))
+            msg_file = sdir / "messages.jsonl"
+            msg_file.write_text("\n".join([
+                json.dumps({"timestamp": "2026-12-16T02:00:00.000Z", "payload": {"type": "user", "content": "hi"}}),
+                json.dumps({"timestamp": "2026-12-16T02:00:00.100Z", "payload": {"type": "usage_summary", "elapsedTime": 2500, "status": "error"}}),
+            ]) + "\n")
+            events = self.mod.parse_kiro_session(msg_file)
+        trace = next(e["body"] for e in events if e["type"] == "trace-create")
+        gen = next(e["body"] for e in events if e["type"] == "generation-create")
+        self.assertEqual(trace["endTime"], "2026-12-16T02:00:02.500000Z")
+        self.assertEqual(gen["endTime"], "2026-12-16T02:00:02.500000Z")
+        self.assertEqual(gen["level"], "ERROR")
+        self.assertIn("error", gen["statusMessage"])
+        self.assertNotIn("usage", gen)
+
+    def test_gemini_4_helium_and_expanded_suffix_pricing(self):
+        est = self.mod.estimate_cost_usd
+        # gemini-4-helium / gemini-helium: 2 / 10 / 0.1
+        self.assertAlmostEqual(est("gemini-4-helium", 1_000_000, 100_000, 200_000), 3.02)
+        self.assertAlmostEqual(est("gemini-helium", 1_000_000, 100_000, 200_000), 3.02)
+        for suffix in ("-minimal", "-max", "-thinking", "-preview", "-latest"):
+            self.assertAlmostEqual(est(f"gemini-4-helium{suffix}", 1_000_000, 0, 0), 2.0, msg=suffix)
+            self.assertAlmostEqual(est(f"gemini-4-neon{suffix}", 1_000_000, 0, 0), 2.0, msg=suffix)
+
+    def test_review_regressions_redos_otlp_agy_kiro_state_and_cwd(self):
+        # 1. O(n) redaction on repeated secret words & machine tokens (no ReDoS)
+        t0 = time.monotonic()
+        self.mod.redact_text("token_" * 5000 + "x")
+        self.mod.redact_text("<" + "token_" * 1500 + "x")
+        self.mod.redact_text("machine " * 2000 + "x")
+        self.mod.redact_text('\\"' + "token_" * 1500 + "x")
+        self.assertLess(time.monotonic() - t0, 1.0)
+        # Value prefixed with <REDACTED> must still redact trailing secret
+        self.assertNotIn("realpass99", self.mod.redact_text("password=<REDACTED>realpass99"))
+
+        # 2. String-encoded partialSuccess.rejectedSpans must count as failures
+        class _FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def read(self): return b'{"partialSuccess":{"rejectedSpans":"2","errorMessage":"bad"}}'
+
+        class _FakeOpener:
+            def open(self, req, timeout=None): return _FakeResp()
+
+        sent, failed = self.mod._post_json_batch(
+            "http://example.invalid/api/public/otel/v1/traces", {"resourceSpans": []}, {}, 5, "otlp", opener=_FakeOpener()
+        )
+        self.assertEqual((sent, failed), (3, 2))
+
+        # 3. generation-create kept separate from span-create; span-update preserves immutable fields & out-of-order startTime
+        tid = "11111111111111111111111111111111"
+        sid = "2222222222222222"
+        payload = self.mod.events_to_otlp_payload([
+            {"id": "e1", "type": "trace-create", "timestamp": "2026-12-20T00:00:00Z", "body": {"id": tid, "name": "t"}},
+            {"id": "e2", "type": "span-update", "timestamp": "2026-12-20T00:00:10Z", "body": {"id": sid, "traceId": tid, "name": None, "input": None, "endTime": "2026-12-20T00:00:10Z", "output": "done"}},
+            {"id": "e3", "type": "span-create", "timestamp": "2026-12-20T00:00:02Z", "body": {"id": sid, "traceId": tid, "name": "orig-span", "input": "orig-in", "startTime": "2026-12-20T00:00:02Z"}},
+            {"id": "e4", "type": "generation-create", "timestamp": "2026-12-20T00:00:05Z", "body": {"id": sid, "traceId": tid, "name": "gen", "model": "gpt-5", "startTime": "2026-12-20T00:00:05Z", "endTime": "2026-12-20T00:00:06Z"}},
+        ])
+        spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        self.assertEqual(len(spans), 3)
+        by_type = {}
+        for sp in spans:
+            attrs = {a["key"]: a["value"] for a in sp["attributes"]}
+            by_type.setdefault(attrs["langfuse.observation.type"]["stringValue"], []).append((sp, attrs))
+        self.assertEqual(len(by_type["generation"]), 1)
+        merged_sp, merged_attrs = next((s, a) for s, a in by_type["span"] if s["name"] != "t")
+        self.assertEqual(merged_sp["name"], "orig-span")
+        self.assertEqual(merged_attrs["langfuse.observation.input"]["stringValue"], "orig-in")
+        self.assertEqual(merged_attrs["langfuse.observation.output"]["stringValue"], "done")
+        self.assertLess(int(merged_sp["startTimeUnixNano"]), int(merged_sp["endTimeUnixNano"]))
+
+        # 4. agy._summarize_tool_results redacts BEFORE 300-char clipping
+        from cli_sync.parsers.agy import _summarize_tool_results
+        raw_secret = 'prefix api_key="' + ("S" * 350) + '"'
+        summ = _summarize_tool_results([{"name": "read", "is_error": False, "output": raw_secret}], capture="sanitized")
+        self.assertNotIn("SSSSSS", summ)
+
+        # 5. kiro statusMessage redaction + metadata omission + malformed/huge elapsedTime resilience
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = pathlib.Path(tmp) / "sess_bad"
+            sdir.mkdir()
+            (sdir / "session.json").write_text(json.dumps({"id": "sess_bad", "workspacePaths": ["/work/proj"], "modelId": "claude-sonnet-5.5"}))
+            (sdir / "messages.jsonl").write_text("\n".join([
+                json.dumps({"timestamp": "2026-12-16T02:00:00.000Z", "payload": {"type": "user", "content": "hi"}}),
+                json.dumps({"timestamp": "2026-12-16T02:00:00.100Z", "payload": {"type": "usage_summary", "elapsedTime": "bad", "status": "err api_key=SUPERSECRETTOKEN123"}}),
+            ]) + "\n")
+            ev_san = self.mod.parse_kiro_session(sdir / "messages.jsonl", capture="sanitized")
+            ev_meta = self.mod.parse_kiro_session(sdir / "messages.jsonl", capture="metadata")
+            (sdir / "messages.jsonl").write_text("\n".join([
+                json.dumps({"timestamp": "2026-12-16T02:00:00.000Z", "payload": {"type": "user", "content": "hi"}}),
+                json.dumps({"timestamp": "2026-12-16T02:00:00.100Z", "payload": {"type": "usage_summary", "elapsedTime": 10**20, "status": "error"}}),
+            ]) + "\n")
+            ev_huge = self.mod.parse_kiro_session(sdir / "messages.jsonl", capture="sanitized")
+        gen_san = next(e["body"] for e in ev_san if e["type"] == "generation-create")
+        gen_meta = next(e["body"] for e in ev_meta if e["type"] == "generation-create")
+        self.assertNotIn("SUPERSECRETTOKEN123", gen_san.get("statusMessage", ""))
+        self.assertNotIn("statusMessage", gen_meta)
+        self.assertEqual(next(e["body"] for e in ev_huge if e["type"] == "generation-create")["level"], "ERROR")
+
+        # 6. mark_partial clears sig if it equals current file on disk (e.g. --force partial failure)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "s.jsonl"
+            p.write_text("{}\n")
+            st = {}
+            self.mod.mark_synced(p, st, {"e1": "h1"})
+            self.assertFalse(self.mod.needs_sync(p, st))
+            self.mod.mark_partial(p, st, {"e2": "h2"})
+            self.assertTrue(self.mod.needs_sync(p, st))
+
+        # 7. is_excluded_cwd ignores relative paths and expands ~
+        old_env = os.environ.get("LANGFUSE_EXCLUDE_CWDS")
+        os.environ["LANGFUSE_EXCLUDE_CWDS"] = "~/scratch-excl,rel-proj"
+        try:
+            self.assertFalse(self.mod.is_excluded_cwd("rel-proj"))
+            self.assertTrue(self.mod.is_excluded_cwd(os.path.expanduser("~/scratch-excl/sub")))
+        finally:
+            if old_env is None:
+                os.environ.pop("LANGFUSE_EXCLUDE_CWDS", None)
+            else:
+                os.environ["LANGFUSE_EXCLUDE_CWDS"] = old_env
+
 
 
 if __name__ == "__main__":

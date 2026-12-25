@@ -17,6 +17,7 @@ from ..common import (
     det_uuid,
     estimate_cost_usd,
     format_payload,
+    format_status_message,
 )
 from .blocks import _extract_text_from_blocks
 
@@ -187,7 +188,9 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
         total_cr = sum(u["cache_read"] for u in t["usage_records"])
         total_cw = sum(u["cache_write"] for u in t["usage_records"])
         total_cost = sum(
-            estimate_cost_usd(u["model"], u["input"], u["output"], u["cache_read"], u["cache_write"])
+            estimate_cost_usd(
+                u["model"], max(0, u["input"] - u["cache_read"]), u["output"], u["cache_read"], u["cache_write"]
+            )
             for u in t["usage_records"]
         )
 
@@ -196,7 +199,8 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
         sub_events: list[dict] = []
 
         for idx, u in enumerate(t["usage_records"], 1):
-            cost = estimate_cost_usd(u["model"], u["input"], u["output"], u["cache_read"], u["cache_write"])
+            uncached_in = max(0, u["input"] - u["cache_read"])
+            cost = estimate_cost_usd(u["model"], uncached_in, u["output"], u["cache_read"], u["cache_write"])
             end_dt = _parse_iso(u["timestamp"])
             gen_start = t["start_ts"]
             comp_start = None
@@ -221,7 +225,7 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
                     **({"totalCost": cost} if cost > 0 else {}),
                 },
                 "usageDetails": {
-                    "input": u["input"],
+                    "input": uncached_in,
                     "output": u["output"],
                     "cache_read_input_tokens": u["cache_read"],
                     "cache_creation_input_tokens": u["cache_write"],
@@ -244,21 +248,26 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
             if not is_err:
                 tool_ok += 1
             t_end = (out_info and out_info["end_ts"]) or t["end_ts"]
+            span_body: dict[str, Any] = {
+                "id": det_uuid(f"codex:tool:{session_id}:{call_id}"),
+                "traceId": trace_id,
+                "name": f"tool:{tc['name']}",
+                "startTime": tc["start_ts"],
+                "endTime": t_end,
+                "level": "ERROR" if is_err else "DEFAULT",
+                "input": format_payload(tc.get("input"), capture),
+                "output": format_payload(out_val, capture),
+                "metadata": {"toolName": tc["name"], "callId": call_id, "isError": is_err},
+            }
+            if is_err:
+                sm = format_status_message(out_val, capture)
+                if sm:
+                    span_body["statusMessage"] = sm
             sub_events.append({
                 "id": det_uuid(f"ev:codex:tool:{session_id}:{call_id}"),
                 "type": "span-create",
                 "timestamp": t_end,
-                "body": {
-                    "id": det_uuid(f"codex:tool:{session_id}:{call_id}"),
-                    "traceId": trace_id,
-                    "name": f"tool:{tc['name']}",
-                    "startTime": tc["start_ts"],
-                    "endTime": t_end,
-                    "level": "ERROR" if is_err else "DEFAULT",
-                    "input": format_payload(tc.get("input"), capture),
-                    "output": format_payload(out_val, capture),
-                    "metadata": {"toolName": tc["name"], "callId": call_id, "isError": is_err},
-                },
+                "body": span_body,
             })
 
         tags = ["cli-sync", "harness:codex", f"agent:{agent_tag}", f"project:{project}", f"provider:{model_provider}"]
@@ -269,6 +278,7 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
             "body": {
                 "id": trace_id,
                 "timestamp": t["start_ts"],
+                "endTime": t["end_ts"],
                 "name": f"{agent_tag}:{project}",
                 "sessionId": session_id,
                 "tags": tags,

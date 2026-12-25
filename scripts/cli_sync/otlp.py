@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import agentfs
 
@@ -90,46 +90,27 @@ def _otlp_attr(key: str, value: Any) -> dict[str, Any] | None:
     return {"key": key, "value": {"stringValue": s}}
 
 
-def events_to_otlp_payload(events: list[dict[str, Any]], service_name: str = "h2-workflow-cli") -> dict[str, Any] | None:
+def _build_otlp_spans(
+    events: list[dict[str, Any]],
+    trace_meta_override: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[list[str]]]:
     trace_meta: dict[str, dict[str, Any]] = {}
+    trace_ev_ts: dict[str, list[str]] = {}
+    trace_ev_ids: dict[str, list[str]] = {}
+
     for ev in events:
         if ev.get("type") == "trace-create":
             b = ev.get("body") or {}
             tid = str(b.get("id") or "")
             if tid:
                 trace_meta[tid] = {**trace_meta.get(tid, {}), **b}
+                if ev.get("timestamp"):
+                    trace_ev_ts.setdefault(tid, []).append(str(ev["timestamp"]))
+                if ev.get("id"):
+                    trace_ev_ids.setdefault(tid, []).append(str(ev["id"]))
 
-    spans: list[dict[str, Any]] = []
-    for raw_tid, b in trace_meta.items():
-        trace_id = _to_hex_id(raw_tid, 32)
-        root_span_id = _to_hex_id(raw_tid, 16)
-        attrs: list[dict[str, Any]] = []
-        for k, v in (
-            ("langfuse.observation.type", "span"),
-            ("langfuse.trace.name", b.get("name")),
-            ("langfuse.session.id", b.get("sessionId")),
-            ("langfuse.trace.tags", b.get("tags") if b.get("tags") else None),
-            ("langfuse.trace.input", b.get("input")),
-            ("langfuse.trace.output", b.get("output")),
-        ):
-            a = _otlp_attr(k, v)
-            if a:
-                attrs.append(a)
-        for mk, mv in (b.get("metadata") or {}).items():
-            a = _otlp_attr(f"langfuse.trace.metadata.{mk}", mv)
-            if a:
-                attrs.append(a)
-        ts_ns = _iso_to_unix_nano(b.get("timestamp"))
-        spans.append({
-            "traceId": trace_id,
-            "spanId": root_span_id,
-            "name": str(b.get("name") or "cli:trace"),
-            "kind": 1,
-            "startTimeUnixNano": ts_ns,
-            "endTimeUnixNano": ts_ns,
-            "attributes": attrs,
-        })
-
+    merged_spans: dict[tuple[str, str], dict[str, Any]] = {}
+    gen_items: list[dict[str, Any]] = []
     for ev in events:
         etype = ev.get("type")
         if etype not in ("generation-create", "span-create", "span-update"):
@@ -138,22 +119,123 @@ def events_to_otlp_payload(events: list[dict[str, Any]], service_name: str = "h2
         raw_tid = str(b.get("traceId") or "")
         if not raw_tid:
             continue
+        raw_sid = str(b.get("id") or ev.get("id") or "")
+        if not raw_sid:
+            continue
+        ev_ts = ev.get("timestamp")
+        ev_id = str(ev["id"]) if ev.get("id") else None
+        if etype == "generation-create":
+            gen_items.append({
+                "raw_tid": raw_tid,
+                "raw_sid": raw_sid,
+                "etype": etype,
+                "is_gen": True,
+                "body": dict(b),
+                "start_raw": b.get("startTime") or ev_ts,
+                "end_raw": b.get("endTime") or b.get("startTime") or ev_ts,
+                "ev_ids": [ev_id] if ev_id else [],
+            })
+            continue
+        key = (raw_tid, raw_sid)
+        prev = merged_spans.get(key)
+        if prev is None:
+            merged_spans[key] = {
+                "raw_tid": raw_tid,
+                "raw_sid": raw_sid,
+                "etype": "span-create",
+                "is_gen": False,
+                "body": dict(b),
+                "start_raw": b.get("startTime") or ev_ts,
+                "end_raw": b.get("endTime") or b.get("startTime") or ev_ts,
+                "ev_ids": [ev_id] if ev_id else [],
+                "seen_create": etype == "span-create",
+            }
+        else:
+            prev_body = prev["body"]
+            if etype == "span-update":
+                new_body = {**b, **prev_body}
+                for field in ("name", "startTime", "parentObservationId", "input", "model"):
+                    if prev_body.get(field) is not None:
+                        new_body[field] = prev_body[field]
+                for field in ("endTime", "output", "level", "statusMessage"):
+                    if b.get(field) is not None:
+                        new_body[field] = b[field]
+                if isinstance(prev_body.get("metadata"), dict) and isinstance(b.get("metadata"), dict):
+                    new_body["metadata"] = {**prev_body["metadata"], **b["metadata"]}
+                prev["body"] = new_body
+                if b.get("endTime") is not None:
+                    prev["end_raw"] = b["endTime"]
+                elif ev_ts and prev_body.get("endTime") is None:
+                    prev["end_raw"] = ev_ts
+            else:
+                # Out-of-order span-create arriving after span-update: keep update end/output/level/status,
+                # adopt create's immutable fields and start timestamp.
+                new_body = {**prev_body, **b}
+                for field in ("endTime", "output", "level", "statusMessage"):
+                    if prev_body.get(field) is not None:
+                        new_body[field] = prev_body[field]
+                if isinstance(prev_body.get("metadata"), dict) and isinstance(b.get("metadata"), dict):
+                    new_body["metadata"] = {**b["metadata"], **prev_body["metadata"]}
+                prev["body"] = new_body
+                if b.get("startTime") is not None or not prev.get("seen_create"):
+                    prev["start_raw"] = b.get("startTime") or ev_ts
+                prev["seen_create"] = True
+            if ev_id:
+                prev["ev_ids"].append(ev_id)
+
+    all_child_items = [*gen_items, *merged_spans.values()]
+
+    child_spans: list[tuple[str, dict[str, Any], list[str], int, int]] = []
+    trace_starts: dict[str, list[int]] = {}
+    trace_ends: dict[str, list[int]] = {}
+
+    for raw_tid, b in trace_meta.items():
+        starts: list[int] = []
+        ends: list[int] = []
+        if b.get("timestamp"):
+            starts.append(int(_iso_to_unix_nano(b["timestamp"])))
+        for outer_ts in trace_ev_ts.get(raw_tid, ()):
+            starts.append(int(_iso_to_unix_nano(outer_ts)))
+        if not starts:
+            starts.append(int(_iso_to_unix_nano(None)))
+        ends.extend(starts)
+        if b.get("endTime"):
+            ends.append(int(_iso_to_unix_nano(b["endTime"])))
+        trace_starts[raw_tid] = starts
+        trace_ends[raw_tid] = ends
+
+    for item in all_child_items:
+        raw_tid = item["raw_tid"]
+        raw_sid = item["raw_sid"]
+        b = item["body"]
         trace_id = _to_hex_id(raw_tid, 32)
-        span_id = _to_hex_id(b.get("id") or ev.get("id"), 16)
+        span_id = _to_hex_id(raw_sid, 16)
         parent_raw = b.get("parentObservationId")
-        parent_span_id = _to_hex_id(parent_raw, 16) if parent_raw else (_to_hex_id(raw_tid, 16) if raw_tid in trace_meta else None)
-        is_gen = etype == "generation-create"
-        attrs = []
+        parent_span_id = _to_hex_id(parent_raw, 16) if parent_raw else _to_hex_id(raw_tid, 16)
+        is_gen = item["is_gen"]
+        tmeta = trace_meta.get(raw_tid) or (trace_meta_override or {}).get(raw_tid)
+
+        attrs: list[dict[str, Any]] = []
         for k, v in (
             ("langfuse.observation.type", "generation" if is_gen else "span"),
             ("langfuse.observation.model.name", b.get("model")),
             ("langfuse.observation.level", b.get("level")),
+            ("langfuse.observation.status_message", b.get("statusMessage")),
             ("langfuse.observation.input", b.get("input")),
             ("langfuse.observation.output", b.get("output")),
         ):
             a = _otlp_attr(k, v)
             if a:
                 attrs.append(a)
+        if isinstance(tmeta, dict):
+            for k, v in (
+                ("langfuse.trace.name", tmeta.get("name")),
+                ("langfuse.session.id", tmeta.get("sessionId")),
+                ("langfuse.trace.tags", tmeta.get("tags") if tmeta.get("tags") else None),
+            ):
+                a = _otlp_attr(k, v)
+                if a:
+                    attrs.append(a)
         usage_details = b.get("usageDetails")
         usage = b.get("usage")
         if isinstance(usage_details, dict) and usage_details:
@@ -174,29 +256,93 @@ def events_to_otlp_payload(events: list[dict[str, Any]], service_name: str = "h2
             a = _otlp_attr(f"langfuse.observation.metadata.{mk}", mv)
             if a:
                 attrs.append(a)
-        start_ns = _iso_to_unix_nano(b.get("startTime") or ev.get("timestamp"))
-        end_ns = _iso_to_unix_nano(b.get("endTime") or b.get("startTime") or ev.get("timestamp"))
+        start_ns = int(_iso_to_unix_nano(item["start_raw"]))
+        end_ns = int(_iso_to_unix_nano(item["end_raw"] or item["start_raw"]))
+        if end_ns < start_ns:
+            end_ns = start_ns
+        if raw_tid in trace_starts:
+            trace_starts[raw_tid].append(start_ns)
+            trace_ends[raw_tid].append(end_ns)
         span_obj: dict[str, Any] = {
             "traceId": trace_id,
             "spanId": span_id,
-            "name": str(b.get("name") or etype),
+            "name": str(b.get("name") or item["etype"]),
             "kind": 1,
-            "startTimeUnixNano": start_ns,
-            "endTimeUnixNano": end_ns,
+            "startTimeUnixNano": str(start_ns),
+            "endTimeUnixNano": str(end_ns),
             "attributes": attrs,
         }
         if parent_span_id and parent_span_id != span_id:
             span_obj["parentSpanId"] = parent_span_id
-        spans.append(span_obj)
+        if str(b.get("level") or "").upper() == "ERROR":
+            status_obj: dict[str, Any] = {"code": 2}
+            if b.get("statusMessage"):
+                status_obj["message"] = str(b["statusMessage"])
+            span_obj["status"] = status_obj
+        child_spans.append((raw_tid, span_obj, item["ev_ids"], start_ns, end_ns))
 
-    if not spans:
-        return None
+    spans: list[dict[str, Any]] = []
+    span_ev_ids: list[list[str]] = []
+
+    for raw_tid, b in trace_meta.items():
+        trace_id = _to_hex_id(raw_tid, 32)
+        root_span_id = _to_hex_id(raw_tid, 16)
+        attrs = []
+        for k, v in (
+            ("langfuse.observation.type", "span"),
+            ("langfuse.trace.name", b.get("name")),
+            ("langfuse.session.id", b.get("sessionId")),
+            ("langfuse.trace.tags", b.get("tags") if b.get("tags") else None),
+            ("langfuse.trace.input", b.get("input")),
+            ("langfuse.trace.output", b.get("output")),
+        ):
+            a = _otlp_attr(k, v)
+            if a:
+                attrs.append(a)
+        for mk, mv in (b.get("metadata") or {}).items():
+            a = _otlp_attr(f"langfuse.trace.metadata.{mk}", mv)
+            if a:
+                attrs.append(a)
+        min_start = min(trace_starts[raw_tid])
+        max_end = max(trace_ends[raw_tid])
+        if max_end < min_start:
+            max_end = min_start
+        spans.append({
+            "traceId": trace_id,
+            "spanId": root_span_id,
+            "name": str(b.get("name") or "cli:trace"),
+            "kind": 1,
+            "startTimeUnixNano": str(min_start),
+            "endTimeUnixNano": str(max_end),
+            "attributes": attrs,
+        })
+        span_ev_ids.append(trace_ev_ids.get(raw_tid, []))
+
+    for _raw_tid, span_obj, ev_ids, _s, _e in child_spans:
+        spans.append(span_obj)
+        span_ev_ids.append(ev_ids)
+
+    return spans, span_ev_ids
+
+
+def _wrap_otlp_spans(spans: list[dict[str, Any]], service_name: str = "h2-workflow-cli") -> dict[str, Any]:
     return {
         "resourceSpans": [{
             "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service_name}}]},
             "scopeSpans": [{"scope": {"name": "h2-workflow/sync-cli-sessions"}, "spans": spans}],
         }]
     }
+
+
+def events_to_otlp_payload(
+    events: list[dict[str, Any]],
+    service_name: str = "h2-workflow-cli",
+    trace_meta_override: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    spans, _ = _build_otlp_spans(events, trace_meta_override=trace_meta_override)
+    if not spans:
+        return None
+    return _wrap_otlp_spans(spans, service_name=service_name)
 
 
 def build_http_headers(cfg: dict[str, str]) -> dict[str, str]:
@@ -258,8 +404,12 @@ def _post_json_batch(
             elif kind == "otlp":
                 partial = data.get("partialSuccess")
                 if isinstance(partial, dict):
-                    rejected = partial.get("rejectedSpans")
-                    if isinstance(rejected, int) and rejected > 0:
+                    raw_rejected = partial.get("rejectedSpans")
+                    try:
+                        rejected = int(raw_rejected) if raw_rejected is not None and not isinstance(raw_rejected, bool) else 0
+                    except (TypeError, ValueError):
+                        rejected = 0
+                    if rejected > 0:
                         n_err = min(rejected, batch_len)
                         return batch_len - n_err, n_err
             return batch_len, 0
@@ -267,7 +417,13 @@ def _post_json_batch(
         return 0, batch_len
 
 
-def post_events(events: list[dict], cfg: dict[str, str], opener: Any = None) -> tuple[int, int]:
+def post_events(
+    events: list[dict],
+    cfg: dict[str, str],
+    opener: Any = None,
+    trace_meta_override: dict[str, dict[str, Any]] | None = None,
+    on_batch_sent: Callable[[list[str]], None] | None = None,
+) -> tuple[int, int]:
     if not events:
         return 0, 0
     headers = build_http_headers(cfg)
@@ -284,15 +440,20 @@ def post_events(events: list[dict], cfg: dict[str, str], opener: Any = None) -> 
                 scores.append({**e, "body": b})
 
         otel_headers = {**headers, "x-langfuse-ingestion-version": "4"}
-        for batch in chunked(non_scores, BATCH_SIZE):
-            payload = events_to_otlp_payload(batch)
-            if not payload:
-                continue
+        spans, span_ev_ids = _build_otlp_spans(non_scores, trace_meta_override=trace_meta_override)
+        for i in range(0, len(spans), BATCH_SIZE):
+            span_batch = spans[i : i + BATCH_SIZE]
+            ev_id_groups = span_ev_ids[i : i + BATCH_SIZE]
+            payload = _wrap_otlp_spans(span_batch)
             s, f = _post_json_batch(
-                f"{cfg['host']}/api/public/otel/v1/traces", payload, otel_headers, len(batch), "otlp", opener=opener
+                f"{cfg['host']}/api/public/otel/v1/traces", payload, otel_headers, len(span_batch), "otlp", opener=opener
             )
             sent += s
             failed += f
+            if f == 0 and on_batch_sent is not None:
+                flat_ids = [eid for group in ev_id_groups for eid in group if eid]
+                if flat_ids:
+                    on_batch_sent(flat_ids)
 
         for batch in chunked(scores, BATCH_SIZE):
             s, f = _post_json_batch(
@@ -300,6 +461,10 @@ def post_events(events: list[dict], cfg: dict[str, str], opener: Any = None) -> 
             )
             sent += s
             failed += f
+            if f == 0 and on_batch_sent is not None:
+                ids = [str(e["id"]) for e in batch if e.get("id")]
+                if ids:
+                    on_batch_sent(ids)
         return sent, failed
 
     for batch in chunked(events, BATCH_SIZE):
@@ -308,6 +473,10 @@ def post_events(events: list[dict], cfg: dict[str, str], opener: Any = None) -> 
         )
         sent += s
         failed += f
+        if f == 0 and on_batch_sent is not None:
+            ids = [str(e["id"]) for e in batch if e.get("id")]
+            if ids:
+                on_batch_sent(ids)
     return sent, failed
 
 

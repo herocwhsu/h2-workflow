@@ -12,7 +12,9 @@ from typing import Any, Optional
 
 import agentfs
 
-_EFFORT_SUFFIX_RE = re.compile(r"(?:-(?:l|m|h|xh|low|medium|high|xhigh)|:(?:low|medium|high|xhigh))$")
+_EFFORT_SUFFIX_RE = re.compile(
+    r"(?:-(?:l|m|h|xh|low|medium|high|xhigh|minimal|max|thinking|preview|latest)|:(?:low|medium|high|xhigh|minimal|max|thinking|preview|latest))+$"
+)
 _DEFAULT_CATALOG_PATH = pathlib.Path(__file__).resolve().parent.parent.parent / "catalog.json"
 _CATALOG_CACHE: dict[pathlib.Path, tuple[int, dict[str, Any]]] = {}
 
