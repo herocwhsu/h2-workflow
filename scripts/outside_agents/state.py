@@ -29,6 +29,7 @@ def _active(entry: dict | None, now: datetime) -> datetime | None:
 def order_candidates(
     conf: list[str], records: dict, now: datetime, purpose: str, caller: str,
     blocked: dict[str, str] | None = None,
+    quota: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[list[str], list[tuple[str, str]]]:
     """`blocked`: agent -> ISO `until` of a usage limit on it or its quota group (limits.json)."""
     blocked = blocked or {}
@@ -43,13 +44,17 @@ def order_candidates(
             skipped.append((name, f"rate_limit until {datetime.fromisoformat(until).astimezone():%Y-%m-%d %H:%M}"))
         else:
             live.append(name)
-    # Stable sorts: LRU first (conf order tie-break), transport tier (native kiro-cli /
-    # kiro-acp ahead of :7788 kiro-gateway so interactive coding stays off :7788 contention),
-    # auth-demoted after fresh, then caller's family last for review/investigate.
+    # Stable sorts in reverse precedence: LRU, transport, quota, auth, caller family.
+    quota = quota or {}
     live.sort(key=lambda n: str(last_used.get(n) or ""))
     live.sort(key=lambda n: 0 if KINDS[n].group in ("kiro-cli", "kiro-acp") else 1)
+    def quota_key(name: str) -> tuple[int, int]:
+        band, bucket = quota.get(name, (0, 5))
+        return band, bucket if band == 0 else 0
+
+    live.sort(key=quota_key)
     live.sort(key=lambda n: _active(auth.get(n), now) is not None)
-    if purpose in ("review", "investigate"):
+    if purpose in ("review", "investigate", "delegate"):
         live.sort(key=lambda n: KINDS[n].family == caller)
     return live, skipped
 

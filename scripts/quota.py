@@ -143,6 +143,11 @@ def read_json(path):
         return {}
 
 
+def cached_groups():
+    groups = read_json(agentfs.agent_dir() / 'state' / 'quota-snapshot.json').get('groups')
+    return groups if isinstance(groups, dict) else {}
+
+
 def run_agy():
     try:
         return subprocess.run(['agy', 'usage'], capture_output=True, text=True, timeout=20, check=True).stdout

@@ -60,6 +60,19 @@ class QuotaTests(unittest.TestCase):
             self.assertEqual(burn, 13)
             self.assertEqual(since, 13)
 
+    def test_cached_groups_only_reads_valid_cache(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'PI_CODING_AGENT_DIR': tmp}), patch('subprocess.run', side_effect=AssertionError('must not run subprocess')):
+            path = Path(tmp) / 'state' / 'quota-snapshot.json'
+            self.assertEqual(quota.cached_groups(), {})
+            path.parent.mkdir()
+            for bad in ('{', '{"groups": []}', 'null'):
+                path.write_text(bad)
+                self.assertEqual(quota.cached_groups(), {})
+            groups = {'kiro': {'band': 1, 'bucket': 7}}
+            path.write_text(json.dumps({'groups': groups}))
+            self.assertEqual(quota.cached_groups(), groups)
+
     def test_cli_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); env = dict(os.environ, HOME=tmp, PI_CODING_AGENT_DIR=str(root/'agent'), PATH='/usr/bin:/bin')

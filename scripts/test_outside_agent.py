@@ -97,6 +97,64 @@ class TestOutsideAgentTimeout(unittest.TestCase):
             order5, _ = oa_state.order_candidates(conf, {"last_used": bad}, now, "review", "gemini")
             self.assertEqual(order5, ["kiro-gw:claude", "kiro-gw:gpt", "agy:gemini"])
 
+    def test_quota_order_and_precedence(self):
+        now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+        conf = ['kiro-cli:claude', 'direct:gpt', 'agy:gemini', 'direct:claude']
+        records = {'last_used': {'kiro-cli:claude': '1', 'direct:gpt': '3', 'agy:gemini': '2', 'direct:claude': '4'}}
+        quotas = {'kiro-cli:claude': (1, 0), 'direct:gpt': (0, 2), 'agy:gemini': (2, 0), 'direct:claude': (0, 2)}
+        order, _ = oa_state.order_candidates(conf, records, now, 'review', 'unknown', quota=quotas)
+        self.assertEqual(order, ['direct:gpt', 'direct:claude', 'kiro-cli:claude', 'agy:gemini'])
+        quotas['direct:claude'] = (0, 1)
+        order, _ = oa_state.order_candidates(conf, records, now, 'review', 'unknown', quota=quotas)
+        self.assertEqual(order[:2], ['direct:claude', 'direct:gpt'])
+        quotas['direct:gpt'] = (1, 9)
+        order, _ = oa_state.order_candidates(conf, records, now, 'review', 'unknown', quota=quotas)
+        self.assertLess(order.index('kiro-cli:claude'), order.index('direct:gpt'))
+        records['auth'] = {'direct:claude': {'until': '2027-01-01T00:00:00+00:00'}}
+        order, _ = oa_state.order_candidates(conf, records, now, 'review', 'unknown', quota=quotas)
+        self.assertEqual(order[-1], 'direct:claude')
+
+    def test_caller_family_wins_over_quota_for_review_and_delegate(self):
+        now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+        quotas = {'direct:claude': (0, 0), 'direct:gpt': (2, 9)}
+        for purpose in ('review', 'investigate', 'delegate'):
+            with self.subTest(purpose=purpose):
+                order, _ = oa_state.order_candidates(['direct:claude', 'direct:gpt'], {}, now, purpose, 'claude', quota=quotas)
+                self.assertEqual(order, ['direct:gpt', 'direct:claude'])
+
+    def test_cmd_run_uses_cached_group_quota(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict('os.environ', {'PI_CODING_AGENT_DIR': tmp}):
+            path = pathlib.Path(tmp) / 'state' / 'quota-snapshot.json'
+            path.parent.mkdir()
+            path.write_text(json.dumps({'groups': {'claude-sub': {'band': 1, 'bucket': 8}, 'chatgpt-sub': {'band': 0, 'bucket': 1}}}))
+            with (unittest.mock.patch.object(oa_state, 'read_conf', return_value=['direct:claude', 'direct:gpt']),
+                  unittest.mock.patch.object(oa_state, 'load_state', return_value={'auth': {}, 'last_used': {}}),
+                  unittest.mock.patch.object(oa_state, 'save_state'),
+                  unittest.mock.patch.object(oa_runner, 'precheck', return_value=None),
+                  unittest.mock.patch.object(oa_runner, 'run_one', return_value=('ok', 'done')) as run,
+                  unittest.mock.patch.object(oa_telemetry, '_log_attempt'),
+                  unittest.mock.patch.object(oa_telemetry, '_log_outside_run')):
+                self.assertEqual(oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', 'task']), 0)
+                self.assertEqual(run.call_args.args[0], 'direct:gpt')
+
+    def test_missing_or_corrupt_cache_keeps_neutral_order(self):
+        import tempfile
+        import quota
+        now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+        conf = ['direct:claude', 'direct:gpt']
+        records = {'last_used': {'direct:claude': '2', 'direct:gpt': '1'}}
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict('os.environ', {'PI_CODING_AGENT_DIR': tmp}):
+            path = pathlib.Path(tmp) / 'state' / 'quota-snapshot.json'
+            path.parent.mkdir()
+            for contents in (None, b'{', b'\xff'):
+                if contents is not None:
+                    path.write_bytes(contents)
+                groups = quota.cached_groups()
+                order, _ = oa_state.order_candidates(conf, records, now, 'review', 'gemini', quota=groups)
+                self.assertEqual(order, ['direct:gpt', 'direct:claude'])
+
     def test_acp_agents_build_read_only_argv_and_refuse_edits(self):
         oa_catalog.load_models()
         c_argv = oa_argv.build_argv("kiro-acp:claude", "review diff", "review", allow_edits=False)

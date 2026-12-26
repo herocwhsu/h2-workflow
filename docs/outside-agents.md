@@ -26,7 +26,10 @@ Enforcement differs by runner (probed on macOS, 2026-12-16):
 - Not restricted: reads (a reviewer can read `~/.ssh`), the network, and writes outside the repo (`~/.zshrc`, LaunchAgents; `~/.gitconfig`, `~/.config/git`, `.husky/` and `.pi/` are protected because they run code or change agents later). Hard links to tracked files and a project `.pi/agents` planted in a directory above the repo are not covered. Work handed to a daemon (`launchctl submit`, `docker run -v`) is done by an unsandboxed process and can still change the repo.
 - `direct:claude` and `direct:gpt` could not be probed (not logged in on the test host); they use the same argv shape as the gateway runners.
 
-Ordering for one call: agents whose quota is limited in `limits.json` are dropped (see [Subagent models and usage limits](subagents.md#subagent-models-and-usage-limits); `outside-agent.sh reset <agent|quota-group>` clears one). The rest are sorted by, in priority order: caller's own model family last (`review` and `investigate` only), agents with a recent auth failure last, transport tier (`kiro-cli`/`kiro-acp` before `kiro-gw`), then least recently used. Candidates are tried in that order until one succeeds.
+Ordering for one call: agents whose quota is limited in `limits.json` are dropped (see [Subagent models and usage limits](subagents.md#subagent-models-and-usage-limits); `outside-agent.sh reset <agent|quota-group>` clears one). The rest are sorted by, in priority order: caller's own model family last (including `delegate`), recent auth failure last, quota band and bucket, transport tier (`kiro-cli`/`kiro-acp` before `kiro-gw`), then least recently used. Candidates are tried in that order until one succeeds.
+
+Quota usage at 60% demotes a group; at 85% it becomes a last resort within the higher-priority ordering. Below 60%, lower usage buckets come first.
+The snapshot is refreshed at Pi startup/reload; outside-agent ordering only reads the cache and never refreshes it.
 
 ```bash
 outside-agent.sh run --purpose review --from gemini "..."                         # automatic

@@ -15,6 +15,7 @@ from typing import NoReturn
 
 import agentfs
 import limits as qlimits
+import quota
 from outside_agent_sandbox import _repo_chain, sandbox_available, sandbox_wrap
 
 from . import runner as agent_runner
@@ -108,7 +109,14 @@ def cmd_run(a: argparse.Namespace) -> int:
             return 2
     loaded = state.load_state()
     now = _now()
-    order, skipped = order_candidates(conf, loaded, now, a.purpose, a.from_, blocked=state._blocked(conf))
+    catalog = qlimits.load_catalog()
+    groups = quota.cached_groups()
+    quotas = {}
+    for name in conf:
+        entry = groups.get(qlimits.quota_group(f'agent:{name}', catalog))
+        if isinstance(entry, dict) and type(entry.get('band')) is int and entry['band'] in (0, 1, 2) and type(entry.get('bucket')) is int and 0 <= entry['bucket'] <= 9:
+            quotas[name] = (entry['band'], entry['bucket'])
+    order, skipped = order_candidates(conf, loaded, now, a.purpose, a.from_, blocked=state._blocked(conf), quota=quotas)
     notes = [f"{n}({why})" for n, why in skipped]
     if not order:
         reset = state._earliest_reset(conf) or "n/a"
@@ -121,7 +129,6 @@ def cmd_run(a: argparse.Namespace) -> int:
     prompt = apply_rubric(a.prompt) if getattr(a, "rubric", False) else a.prompt
     env = dict(os.environ)
     limited: set[str] = set()
-    catalog = qlimits.load_catalog()
     for name in order:
         if f"group:{qlimits.quota_group(f'agent:{name}', catalog)}" in limited:
             notes.append(f"{name}(rate_limit, shared quota)")
