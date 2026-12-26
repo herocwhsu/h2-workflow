@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import agentfs
+import host_local
 import limits as qlimits
 import quota
 from outside_agent_sandbox import _repo_chain, sandbox_available, sandbox_wrap
@@ -107,6 +108,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         except ModelsError as e:
             _say(str(e))
             return 2
+    conf, capability_skipped = state.filter_allowed(conf)
     loaded = state.load_state()
     now = _now()
     catalog = qlimits.load_catalog()
@@ -117,7 +119,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         if isinstance(entry, dict) and type(entry.get('band')) is int and entry['band'] in (0, 1, 2) and type(entry.get('bucket')) is int and 0 <= entry['bucket'] <= 9:
             quotas[name] = (entry['band'], entry['bucket'])
     order, skipped = order_candidates(conf, loaded, now, a.purpose, a.from_, blocked=state._blocked(conf), quota=quotas)
-    notes = [f"{n}({why})" for n, why in skipped]
+    notes = [f"{n}({why})" for n, why in capability_skipped + skipped]
     if not order:
         reset = state._earliest_reset(conf) or "n/a"
         _say(f"no candidate available; skipped={','.join(notes)}; earliest reset {reset}")
@@ -262,6 +264,19 @@ def _probe(name: str, cwd: str) -> tuple[str, str]:
 def cmd_init(a: argparse.Namespace) -> int:
     from concurrent.futures import ThreadPoolExecutor
 
+    if getattr(a, "migrate", False):
+        if host_local.outside_agents() is not None:
+            _say("host-local.json outsideAgents already exists; unchanged", sys.stdout)
+            return 0
+        try:
+            listed = state.read_legacy_conf()
+            host_local.save(lambda d: d.update({"schemaVersion": 2, "outsideAgents": listed}))
+        except (ConfError, OSError, ValueError) as e:
+            _say(f"WARNING: {e}", sys.stdout)
+            return 0
+        _say("migrated outside-agents.conf to host-local.json", sys.stdout)
+        return 0
+
     # A repo's agent Stop hooks (e.g. a harness gate) would run after every probe answer.
     cwd = _probe_cwd()
     try:
@@ -272,7 +287,7 @@ def cmd_init(a: argparse.Namespace) -> int:
         results = {}
     live = [n for n in DEFAULT_ORDER if results.get(n) == "ok"]
     failed = [(n, results.get(n, "not probed")) for n in DEFAULT_ORDER if n not in live]
-    if state.conf_path().exists() and not a.force:
+    if host_local.outside_agents() is not None and not a.force:
         try:
             listed = state.read_conf()
         except ConfError as e:
@@ -289,12 +304,24 @@ def cmd_init(a: argparse.Namespace) -> int:
         else:
             _say("conf matches detection", sys.stdout)
         return 0
+    detected = {}
+    for name in ("pi", "claude", "codex", "agy", "kiro-cli"):
+        binary = shutil.which(name)
+        version = None
+        if binary:
+            try:
+                result = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+                if result.returncode == 0:
+                    version = result.stdout.strip() or None
+            except (OSError, subprocess.SubprocessError):
+                pass
+        detected[name] = {"path": binary, "version": version}
     try:
-        state.write_conf(live, failed, _now().strftime("%Y-%m-%d"))
-    except OSError as e:
-        _say(f"WARNING: could not write {state.conf_path()}: {e}", sys.stdout)
+        host_local.save(lambda d: d.update({"schemaVersion": 2, "outsideAgents": live, "detected": {"checkedAt": _now().isoformat(), "harnesses": detected}}))
+    except (OSError, ValueError) as e:
+        _say(f"WARNING: could not write {host_local.path()}: {e}", sys.stdout)
         return 0
-    _say(f"wrote {state.conf_path()}: {' '.join(live) or '(none)'}", sys.stdout)
+    _say(f"wrote {host_local.path()}: {' '.join(live) or '(none)'}", sys.stdout)
     return 0
 
 
@@ -335,10 +362,11 @@ def _kiro_models_status(table: dict[str, dict[str, str]]) -> list[str]:
 
 def _status_json() -> int:
     try:
-        listed = state.read_conf()
-        out: dict = {"agents": listed}
+        listed, skipped = state.filter_allowed(state.read_conf())
+        out: dict = {"agents": listed, "skipped": dict(skipped)}
     except ConfError as e:
         listed, out = [], {"agents": [], "error": str(e)}
+    out["source"] = state.source()
     fam = {"openai": "gpt"}
     out["families"] = sorted({fam.get(KINDS[n].family, KINDS[n].family) for n in listed})
     out["runners"] = sorted({KINDS[n].runner for n in listed})
@@ -353,10 +381,15 @@ def cmd_status(a: argparse.Namespace) -> int:
     now = _now()
     listed: list[str] | None = None
     try:
-        listed = state.read_conf()
+        listed, skipped = state.filter_allowed(state.read_conf())
         print("conf: " + " ".join(listed))
+        for name, reason in skipped:
+            print(f"{name}: skipped ({reason})")
     except ConfError as e:
         print(f"conf: {e}")
+    print(f"source: {state.source()}")
+    if state.source() == "outside-agents.conf (legacy)":
+        print("run: outside-agent.sh init --migrate")
     st = state.load_state()
     for n, until in state._blocked(listed or []).items():
         print(f"{n}: rate_limit until {datetime.fromisoformat(until).astimezone():%Y-%m-%d %H:%M}")
@@ -518,6 +551,7 @@ def main(argv: list[str]) -> int:
     r.add_argument("prompt")
     i = sub.add_parser("init")
     i.add_argument("--force", action="store_true")
+    i.add_argument("--migrate", action="store_true")
     st = sub.add_parser("status")
     st.add_argument("--json", action="store_true", help="print enabled agents, families and runners as JSON (no probes)")
     s = sub.add_parser("reset")

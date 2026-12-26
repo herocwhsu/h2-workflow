@@ -14,7 +14,11 @@ Credentials live under the neutral `common.agents` namespace (macOS Keychain, li
 Runtime state lives under `~/.pi/agent` (`config.sh`, `outside-agents.conf`, `credentials.json`, `venv/`). Sync handles the rest of the setup:
 - `legacy-runtime` copies `config.sh`, `outside-agents.conf`, `credentials.json` (merged key by key) and `kiro-gateway.state` from a retired `~/.agent-skills-setup` once. It never overwrites or deletes, and it does not run again after a clean pass, so an `agent-cred delete` is not undone by a later sync.
 - `runtime-venv` builds `~/.pi/agent/venv` from `requirements-runtime.txt` (the SDKs polish-input needs). It needs network, so it is skipped by Pi's startup auto-sync (`--no-install-packages`) and runs under `setup-host.sh`, `/workflow-sync apply` and `update-all.sh`. Set `H2_WORKFLOW_SKIP_RUNTIME_VENV=1` on offline hosts.
-- Outside agents are probed by `bash scripts/outside-agent.sh init`; `setup-host.sh` prints a hint when no `outside-agents.conf` exists.
+- Outside agents are probed by `bash scripts/outside-agent.sh init` and saved to `host-local.json`; `setup-host.sh` may still print a legacy conf hint.
+
+## Host-local v2
+
+`host-local.json` preserves `profiles` and unknown keys. Optional `harnesses` flags declare allowed harnesses; `outsideAgents` lists enabled canonical outside-agent IDs; `kiroGateway.mode` is `none` or `local`; `quota` holds quota settings; and `detected` records init's informational harness paths and versions, without enabling anything. Missing harness flags default to allowed. Migrate the legacy conf without probing with `outside-agent.sh init --migrate`; it remains in place and is used whenever `outsideAgents` is absent.
 
 ## Notes
 

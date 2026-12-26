@@ -130,6 +130,8 @@ Tests:
 
 ### 5. `host-local.json` v2
 
+Phase 5a — done: v2 reader and outside-agent selection, detection and migration.
+
 - Declares allowed harnesses, providers, outside agents and `kiroGateway.mode`, plus a `detected` cache that never enables anything on its own.
 - Migrate `outside-agents.conf`, which stays readable for one release.
 - Gate `kiro-provider.ts` and `update-all.sh` on `kiroGateway.mode`.

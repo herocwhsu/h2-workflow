@@ -319,6 +319,7 @@ class TestStatusKiroModels(unittest.TestCase):
         with unittest.mock.patch.object(oa_state, "read_conf", return_value=conf), \
              unittest.mock.patch.object(oa_state, "load_state", return_value={"groups": {}, "auth": {}, "last_used": {}}), \
              unittest.mock.patch.object(oa_commands, "_kiro_models_status", return_value=["models: ok"]) as kiro, \
+             unittest.mock.patch("host_local.kiro_mode", return_value="local"), \
              contextlib.redirect_stdout(buf):
             oa_commands.cmd_status(None)
         return buf.getvalue(), kiro
@@ -581,7 +582,8 @@ class TestSharedLimits(unittest.TestCase):
         self.assertNotIn("groups", json.loads(oa_state.state_path().read_text()))
 
     def test_an_unparseable_limit_blocks_only_that_agent_briefly(self):
-        rc, calls = self.run_with({"kiro-gw:claude": ("rate_limit", "Request limit reached"), "agy:gemini": ("ok", "fine")}, caller="gemini")
+        with unittest.mock.patch("host_local.kiro_mode", return_value="local"):
+            rc, calls = self.run_with({"kiro-gw:claude": ("rate_limit", "Request limit reached"), "agy:gemini": ("ok", "fine")}, caller="gemini")
         self.assertEqual(calls, ["kiro-gw:claude", "agy:gemini"])
         lim = self.limits()
         self.assertNotIn("group:kiro", lim)

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import agentfs
+import host_local
 import limits as qlimits
 
 from .catalog import DEFAULT_ORDER, KINDS, resolve_agent
@@ -86,7 +87,43 @@ def state_path() -> Path:
     return runtime_dir() / "state" / "outside-agents.json"
 
 
+def source() -> str:
+    return "host-local.json" if host_local.outside_agents() is not None else "outside-agents.conf (legacy)"
+
+
 def read_conf() -> list[str]:
+    configured = host_local.outside_agents()
+    if configured is not None:
+        names = []
+        for item in configured:
+            if not isinstance(item, str) or resolve_agent(item) not in KINDS:
+                raise ConfError(f"unknown outside agent {item!r} in host-local.json")
+            name = resolve_agent(item)
+            if name not in names:
+                names.append(name)
+        return names
+    return read_legacy_conf()
+
+
+def filter_allowed(names: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
+    live, skipped = [], []
+    for name in names:
+        runner = KINDS[name].runner
+        harness = {"direct:claude": "claude", "direct:gpt": "codex"}.get(name, runner)
+        if runner == "kiro-gw":
+            reason = "kiroGateway.mode is not local" if host_local.kiro_mode() != "local" else None
+        else:
+            if runner == "kiro-acp":
+                harness = "kiro-cli"
+            reason = f"harness {harness} disallowed" if not host_local.allowed_harness(harness) else None
+        if reason:
+            skipped.append((name, reason))
+        else:
+            live.append(name)
+    return live, skipped
+
+
+def read_legacy_conf() -> list[str]:
     p = conf_path()
     if not p.exists() and not os.environ.get("OUTSIDE_AGENT_DIR"):
         legacy = Path(os.path.expanduser("~/.agent-skills-setup/outside-agents.conf"))

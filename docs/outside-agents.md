@@ -43,7 +43,11 @@ outside-agent.sh run --purpose delegate --from gemini --tier better --allow-edit
 outside-agent.sh status | init [--force] | reset [agent|group]
 ```
 
-`outside-agents.conf` is never rewritten by install or update. On a host upgraded from the old names, run `outside-agent.sh init --force` to pick up the `kiro-cli` runner.
+## Host-local configuration
+
+`~/.pi/agent/host-local.json` v2 holds `harnesses` (per-harness allow flags), `outsideAgents` (canonical enabled IDs), `kiroGateway.mode` (`none` or `local`), `quota`, and `detected` (init's informational path/version cache). Missing harness flags allow that harness. Gateway candidates require local mode; if mode is absent, an existing `kiro-gateway.state` implies local. Detection never enables a harness.
+
+When `outsideAgents` is absent, the legacy `outside-agents.conf` remains in use. Run `outside-agent.sh init --migrate` to copy its enabled entries without probing or deleting the file. `init` probes and writes the new list only when absent; `init --force` replaces it. Check `status` for the source and skipped agents.
 
 ```mermaid
 flowchart LR
