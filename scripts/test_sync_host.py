@@ -817,15 +817,17 @@ class TestSyncHost(unittest.TestCase):
             from outside_agents import catalog as oa
         finally:
             sys.path.remove(str(REPO_DIR / "scripts"))
-        prev = os.environ.pop("OUTSIDE_AGENT_MODELS", None)
-        try:
-            self.assertEqual(oa.model_for("claude-kiro", "review"), "claude-opus-5.5")
-            self.assertEqual(oa.model_for("claude-kiro", "delegate"), "claude-sonnet-5.5")
-            self.assertEqual(oa.model_for("codex-kiro", "review"), "gpt-5.6-terra")
-            self.assertEqual(oa.model_for("codex-kiro", "delegate"), "gpt-6-luna")
-        finally:
-            if prev is not None:
-                os.environ["OUTSIDE_AGENT_MODELS"] = prev
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "catalog.json"
+            path.write_text(json.dumps({"outsideAgents": {
+                "kiro-gw:claude": {"better": "claude-test-better", "normal": "claude-test-normal"},
+                "kiro-gw:gpt": {"better": "gpt-test-better", "normal": "gpt-test-normal"},
+            }}))
+            with unittest.mock.patch.dict(os.environ, {"OUTSIDE_AGENT_MODELS": str(path)}):
+                self.assertEqual(oa.model_for("claude-kiro", "review"), "claude-test-better")
+                self.assertEqual(oa.model_for("claude-kiro", "delegate"), "claude-test-normal")
+                self.assertEqual(oa.model_for("codex-kiro", "review"), "gpt-test-better")
+                self.assertEqual(oa.model_for("codex-kiro", "delegate"), "gpt-test-normal")
 
         # Verify kiro-gateway.sh passes bash 3.2 syntax check and reads catalog.json
         kg = REPO_DIR / "scripts" / "kiro-gateway" / "kiro-gateway.sh"

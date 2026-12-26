@@ -77,6 +77,17 @@ class TestSyncCliSessions(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()
 
+    def test_kiro_and_agy_family_mappings(self):
+        from cli_sync.parsers.agy import _infer_agy_provider
+        from cli_sync.parsers.kiro import parse_kiro_session
+        for model, agy, kiro in [("o3", "openai", "gpt"), ("opus", "anthropic", "claude"), ("gemini-example", "google", "other"), ("unknown", "google", "other")]:
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as tmp:
+                path = pathlib.Path(tmp) / "messages.jsonl"
+                path.with_name("session.json").write_text(json.dumps({"modelId": model}))
+                write_jsonl(path, [{"payload": {"type": "user", "content": "hello"}}])
+                self.assertEqual(_infer_agy_provider(model), agy)
+                self.assertEqual(parse_kiro_session(path)[0]["body"]["metadata"]["agent"], f"kiro-cli:{kiro}")
+
     def test_claude_session_merges_message_blocks_links_tools_subagents_and_redacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

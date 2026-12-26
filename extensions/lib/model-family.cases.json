@@ -1,0 +1,15 @@
+[
+  ["gpt-5.3-codex", "gpt"],
+  ["o3", "gpt"],
+  ["codex-mini", "gpt"],
+  ["openai-codex/gpt-6.1-sol", "gpt"],
+  ["opus", "claude"],
+  ["claude-opus-5.5", "claude"],
+  ["anthropic/claude-sonnet-5-5", "claude"],
+  ["gemini-4-neon-medium", "gemini"],
+  ["antigravity/gemini-4-hydrogen", "gemini"],
+  ["antigravity/claude-opus-5-5", "claude"],
+  ["antigravity/o3", "gpt"],
+  ["openrouter/anthropic/custom", "claude"],
+  ["foo", "other"]
+]

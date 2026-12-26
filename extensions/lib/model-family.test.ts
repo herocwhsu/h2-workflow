@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { formatModelLabel, modelFamily, pickModels, pickRetry } from "./model-family.ts";
+
+test("modelFamily follows shared family vectors", () => {
+	const cases: [string, string][] = JSON.parse(readFileSync(new URL("./model-family.cases.json", import.meta.url), "utf8"));
+	for (const [model, family] of cases) assert.equal(modelFamily(model), family, model);
+});
 
 test("modelFamily classifies by provider and id", () => {
 	assert.equal(modelFamily("kiro-claude/claude-opus-5.5"), "claude");

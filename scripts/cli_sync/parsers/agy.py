@@ -9,6 +9,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from outside_agents.catalog import model_family
+
 from ..common import (
     _build_trace_scores,
     _iso_now,
@@ -22,12 +24,7 @@ from ..common import (
 
 
 def _infer_agy_provider(model: str) -> str:
-    ml = (model or "").lower()
-    if any(k in ml for k in ("claude", "opus", "sonnet", "haiku")):
-        return "anthropic"
-    if "gpt" in ml:
-        return "openai"
-    return "google"
+    return {"claude": "anthropic", "openai": "openai"}.get(model_family(model), "google")
 
 
 def _summarize_tool_results(results: list[dict[str, Any]], capture: str = "sanitized") -> str:

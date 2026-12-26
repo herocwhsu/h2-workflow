@@ -36,6 +36,27 @@ def tearDownModule():
 
 
 class TestOutsideAgentTimeout(unittest.TestCase):
+    def setUp(self):
+        import json
+        import tempfile
+        self.models_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.models_dir.cleanup)
+        path = pathlib.Path(self.models_dir.name) / "models.json"
+        path.write_text(json.dumps({name: {"better": f"{kind.family}-fixture-better", "normal": f"{kind.family}-fixture-normal"} for name, kind in oa_catalog.KINDS.items()}))
+        patch = unittest.mock.patch.dict("os.environ", {"OUTSIDE_AGENT_MODELS": str(path)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_real_catalog_has_models_for_known_agents(self):
+        with unittest.mock.patch.dict("os.environ"):
+            import os
+            os.environ.pop("OUTSIDE_AGENT_MODELS", None)
+            table = oa_catalog.load_models()
+            for agent in oa_catalog.KINDS.keys() & table.keys():
+                for purpose in oa_catalog.TIER_BY_PURPOSE:
+                    with self.subTest(agent=agent, purpose=purpose):
+                        self.assertIsNotNone(oa_catalog.model_for(agent, purpose))
+
     def test_default_timeout_is_at_least_1200_for_all_purposes(self):
         for purpose in ("delegate", "review", "investigate"):
             self.assertGreaterEqual(oa_catalog.default_timeout(purpose), 1200)
@@ -136,15 +157,15 @@ class TestOutsideAgentTimeout(unittest.TestCase):
 
     def test_tier_override_selects_requested_tier_model(self):
         # delegate defaults to normal, review defaults to better
-        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "delegate"), "claude-sonnet-5.5")
-        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "delegate", tier="better"), "claude-opus-5.5")
-        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "review"), "claude-opus-5.5")
-        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "review", tier="normal"), "claude-sonnet-5.5")
+        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "delegate"), "claude-fixture-normal")
+        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "delegate", tier="better"), "claude-fixture-better")
+        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "review"), "claude-fixture-better")
+        self.assertEqual(oa_catalog.model_for("kiro-cli:claude", "review", tier="normal"), "claude-fixture-normal")
 
         up = oa_argv.build_argv("kiro-cli:claude", "hard task", "delegate", allow_edits=True, tier="better")
-        self.assertIn("claude-opus-5.5", up)
+        self.assertIn("claude-fixture-better", up)
         down = oa_argv.build_argv("kiro-cli:gpt", "quick check", "review", allow_edits=False, tier="normal")
-        self.assertIn("gpt-6-luna", down)
+        self.assertIn("openai-fixture-normal", down)
 
     def test_tier_and_model_together_exit_2(self):
         rc = oa_commands.main([
@@ -186,9 +207,9 @@ class TestOutsideAgentTimeout(unittest.TestCase):
                     "--agent", "kiro-cli:claude", "--tier", "better", "hard task",
                 ])
         self.assertEqual(rc, 0)
-        self.assertIn("used=kiro-cli:claude tier=better model=claude-opus-5.5 ", err.getvalue())
+        self.assertIn("used=kiro-cli:claude tier=better model=claude-fixture-better ", err.getvalue())
         self.assertEqual(seen, {"name": "kiro-cli:claude", "tier": "better", "model": None})
-        self.assertEqual(logged.get("model"), "claude-opus-5.5")
+        self.assertEqual(logged.get("model"), "claude-fixture-better")
         mock_sync.assert_called_once()
 
     def test_spawn_kiro_langfuse_sync_respects_disable_env(self):
@@ -358,6 +379,13 @@ class TestSharedLimits(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertEqual(logged_runs[-1]["family"], "claude")
             self.assertEqual(logged_runs[-1]["model"], "claude-opus-5.5")
+
+    def test_shared_model_family_vectors(self):
+        import json
+        cases = json.loads((SCRIPT_PATH.parent.parent / "extensions/lib/model-family.cases.json").read_text())
+        for model, family in cases:
+            with self.subTest(model=model):
+                self.assertEqual(oa_catalog.model_family(model), {"gpt": "openai", "other": "unknown"}.get(family, family))
 
     def test_model_family_recognizes_claude_short_aliases(self):
         for alias in ("opus", "sonnet", "haiku"):

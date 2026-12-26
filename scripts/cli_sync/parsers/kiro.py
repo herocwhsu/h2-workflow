@@ -7,6 +7,8 @@ import pathlib
 from datetime import timedelta
 from typing import Any
 
+from outside_agents.catalog import model_family
+
 from ..common import (
     _build_trace_scores,
     _iso_from_dt,
@@ -106,7 +108,7 @@ def parse_kiro_session(path: pathlib.Path, capture: str = "sanitized") -> list[d
         key = f"{sess_id}:{t['idx']}"
         trace_id = det_uuid(f"kiro:trace:{key}")
         model = t["model"] or default_model
-        family = "claude" if "claude" in model.lower() else ("gpt" if "gpt" in model.lower() else "other")
+        family = {"claude": "claude", "openai": "gpt"}.get(model_family(model), "other")
         agent_tag = f"kiro-cli:{family}"
         out_text = "\n".join(t["outputs"])
         tags = [

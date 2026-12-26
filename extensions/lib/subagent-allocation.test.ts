@@ -31,6 +31,24 @@ function setup(fresh: string[]) {
 	return { dir, calls, deps };
 }
 
+test("catalog tier patterns do not claim models listed in another tier", async () => {
+	const catalog = JSON.parse(fs.readFileSync(new URL("../../catalog.json", import.meta.url), "utf8"));
+	for (const [tier, ids] of Object.entries(catalog.subagentTiers) as [string, string[]][]) {
+		for (const id of ids) {
+			const spec = `p/${id}`;
+			const { dir, deps } = setup([spec]);
+			try {
+				const allocation = await HostAllocation.load({ ...deps([spec]), catalog: { tiers: {}, providerOrder: [], tierPatterns: catalog.subagentTierPatterns } });
+				for (const other of Object.keys(catalog.subagentTiers).filter((t) => t !== tier)) {
+					assert.ok(!allocation.candidatesFor({ tier: other })?.includes(spec), `${id} is in ${tier} but matches ${other}`);
+				}
+			} finally {
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		}
+	}
+});
+
 test("probes once, then reuses the file while the session inventory is unchanged", async () => {
 	const { dir, calls, deps } = setup(["anthropic/claude-opus-5-5", "antigravity/gemini-4-neon"]);
 	const session = ["kiro-claude/claude-opus-5.5", "anthropic/claude-opus-5-5", "antigravity/gemini-4-neon"];

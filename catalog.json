@@ -157,8 +157,8 @@
   "subagentProviderOrder": ["kiro-claude", "kiro-codex", "anthropic", "openai-codex", "antigravity"],
   "subagentLowPriority": ["antigravity/claude-*"],
   "subagentTierPatterns": {
-    "strong": ["opus", "neon", "terra", "pro", "gpt-5"],
-    "fast": ["sonnet", "hydrogen", "luna", "flash", "haiku", "mini", "nano", "lite"]
+    "strong": ["opus", "neon", "sol", "astra", "pro"],
+    "fast": ["sonnet", "hydrogen", "terra", "luna", "flash", "haiku", "mini", "nano", "lite"]
   },
   "providers": {
     "kiro-claude": {
