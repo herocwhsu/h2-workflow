@@ -1,5 +1,12 @@
 {
   "schemaVersion": 1,
+  "quotaPolicy": {
+    "softCap": 0.6,
+    "reserveCap": 0.85,
+    "bucket": 0.1,
+    "recoveryMargin": 0.05,
+    "estimates": {"claude-sub": {"weeklyBudgetUsd": 290}}
+  },
   "pricing": [
     {
       "match": "opus-5.5|opus-5-5",

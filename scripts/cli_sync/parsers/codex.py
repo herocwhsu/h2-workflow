@@ -44,8 +44,13 @@ def _codex_output_is_error(output: Any) -> bool:
 
 
 def latest_rate_limits(lines_or_path: Any) -> dict | None:
+    return latest_rate_limits_with_timestamp(lines_or_path)[0]
+
+
+def latest_rate_limits_with_timestamp(lines_or_path: Any) -> tuple[dict | None, str | None]:
     rows = _read_jsonl_rows(pathlib.Path(lines_or_path)) if isinstance(lines_or_path, (str, pathlib.Path)) else lines_or_path
     latest = None
+    timestamp = None
     for row in rows:
         if isinstance(row, str):
             try:
@@ -59,6 +64,7 @@ def latest_rate_limits(lines_or_path: Any) -> dict | None:
             continue
         limits = payload.get("rate_limits")
         latest = None
+        timestamp = row.get("timestamp")
         if isinstance(limits, dict):
             summary = {}
             for name in ("primary", "secondary"):
@@ -68,7 +74,7 @@ def latest_rate_limits(lines_or_path: Any) -> dict | None:
                     if fields:
                         summary[name] = fields
             latest = summary or None
-    return latest
+    return latest, timestamp
 
 
 def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") -> list[dict]:
