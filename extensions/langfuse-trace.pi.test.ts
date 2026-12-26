@@ -207,7 +207,8 @@ test("langfuse-trace extension wires top-level OTLP run, bridge hops as spans, a
 
 test("langfuse-trace preserves child subagent traceContext when spooled and replayed later", async () => {
 	const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "lf-ext-child-"));
-	writeLangfuseEnv(agentDir, "otel");
+	const host = "http://lf.test:3000";
+	writeLangfuseEnv(agentDir, "otel", host);
 
 	const parentTraceId = "11111111-2222-3333-4444-555555555555";
 	const parentSpanId = "abcdef0123456789";
@@ -236,6 +237,10 @@ test("langfuse-trace preserves child subagent traceContext when spooled and repl
 			assert.equal(process.env.PI_LANGFUSE_PARENT_SPAN_ID, parentSpanId);
 		},
 	);
+
+	const files = fs.readdirSync(spoolDirForHost(agentDir, host));
+	assert.ok(files.length > 0, "expected a spooled batch");
+	assert.ok(files.every((file) => !file.endsWith(".json")), "legacy drain must ignore context-bearing batches");
 
 	// Second run: completely separate top-level session drains the spool
 	const replayed: Array<Record<string, unknown>> = [];

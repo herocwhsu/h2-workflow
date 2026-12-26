@@ -901,6 +901,12 @@ export function serializeSpoolEntry(batch: IngestionEvent[], traceContext?: Otlp
 	return cleanCtx ? JSON.stringify({ events: batch, traceContext: cleanCtx }) : JSON.stringify(batch);
 }
 
+const CONTEXT_SPOOL_SUFFIX = ".json.v2";
+
+export function isSpoolFile(name: string): boolean {
+	return !name.startsWith(".") && (name.endsWith(".json") || name.endsWith(CONTEXT_SPOOL_SUFFIX));
+}
+
 export function appendSpool(
 	agentDir: string,
 	host: string,
@@ -911,7 +917,9 @@ export function appendSpool(
 	const dir = spoolDirForHost(agentDir, host);
 	try {
 		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-		const name = `${Date.now()}-${process.pid}-${randomUUID().slice(0, 8)}.json`;
+		// Older sessions delete object entries when draining .json files.
+		const suffix = traceContext ? CONTEXT_SPOOL_SUFFIX : ".json";
+		const name = `${Date.now()}-${process.pid}-${randomUUID().slice(0, 8)}${suffix}`;
 		const tmp = path.join(dir, `.${name}.tmp`);
 		const dst = path.join(dir, name);
 		fs.writeFileSync(tmp, serializeSpoolEntry(batch, traceContext), { mode: 0o600 });
@@ -920,7 +928,7 @@ export function appendSpool(
 
 		const files = fs
 			.readdirSync(dir)
-			.filter((f) => f.endsWith(".json") && !f.startsWith("."))
+			.filter(isSpoolFile)
 			.sort();
 		if (files.length > MAX_SPOOL_LINES) {
 			for (const old of files.slice(0, files.length - MAX_SPOOL_LINES)) {

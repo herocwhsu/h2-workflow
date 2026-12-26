@@ -41,6 +41,7 @@ import {
 	inspectOtlpResponse,
 	isAgyBridgeToolHop,
 	isPermanentHttpStatus,
+	isSpoolFile,
 	loadConfig,
 	type OtlpTraceContext,
 	parseSpoolEntry,
@@ -311,7 +312,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			files = fs
 				.readdirSync(dir)
-				.filter((f) => f.endsWith(".json") && !f.startsWith("."))
+				.filter(isSpoolFile)
 				.sort();
 		} catch {
 			return;
