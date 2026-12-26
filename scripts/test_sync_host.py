@@ -96,6 +96,7 @@ class TestSyncHost(unittest.TestCase):
             home = self._make_fake_home(tmp)
             agent = home / '.pi' / 'agent'
             installed = (agent / 'git/github.com/herocwhsu/h2-workflow').resolve()
+            installed.mkdir(parents=True)
             (agent / 'settings.json').write_text(json.dumps({'packages': ['git:github.com/herocwhsu/h2-workflow']}))
             state = agent / 'h2-workflow-sync-state.json'
             state.write_text('unchanged')

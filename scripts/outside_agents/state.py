@@ -88,16 +88,19 @@ def state_path() -> Path:
 
 
 def source() -> str:
-    return "host-local.json" if host_local.outside_agents() is not None else "outside-agents.conf (legacy)"
+    return "host-local.json" if "outsideAgents" in host_local.load() else "outside-agents.conf (legacy)"
 
 
 def read_conf() -> list[str]:
-    configured = host_local.outside_agents()
-    if configured is not None:
+    config = host_local.load()
+    configured = config.get("outsideAgents")
+    if "outsideAgents" in config:
+        if not isinstance(configured, list):
+            raise ConfError("outsideAgents in host-local.json must be a list of known agent names")
         names = []
         for item in configured:
             if not isinstance(item, str) or resolve_agent(item) not in KINDS:
-                raise ConfError(f"unknown outside agent {item!r} in host-local.json")
+                raise ConfError(f"unknown outside agent {item!r} in host-local.json outsideAgents")
             name = resolve_agent(item)
             if name not in names:
                 names.append(name)
@@ -109,13 +112,14 @@ def filter_allowed(names: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
     live, skipped = [], []
     for name in names:
         runner = KINDS[name].runner
-        harness = {"direct:claude": "claude", "direct:gpt": "codex"}.get(name, runner)
-        if runner == "kiro-gw":
-            reason = "kiroGateway.mode is not local" if host_local.kiro_mode() != "local" else None
+        harness = ({"claude": "claude", "openai": "codex"}[KINDS[name].family]
+                   if runner in ("direct", "kiro-gw", "kiro-acp") else runner)
+        if not host_local.allowed_harness(harness):
+            reason = f"harness {harness} disallowed"
+        elif runner == "kiro-gw" and host_local.kiro_mode() != "local":
+            reason = "kiroGateway.mode is not local"
         else:
-            if runner == "kiro-acp":
-                harness = "kiro-cli"
-            reason = f"harness {harness} disallowed" if not host_local.allowed_harness(harness) else None
+            reason = None
         if reason:
             skipped.append((name, reason))
         else:

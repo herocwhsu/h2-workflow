@@ -25,10 +25,24 @@ class TestDoctor(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_equivalent_git_sources_and_home_local_roots(self):
+        from host_sync.packages import installed_workflow_roots
+        root = self.agent / 'git/github.com/herocwhsu/h2-workflow'
+        root.mkdir(parents=True)
+        local = pathlib.Path(self.tmp.name) / 'local'
+        local.mkdir()
+        (local / 'package.json').write_text(json.dumps({'name': 'h2-workflow'}))
+        specs = ['git:github.com/herocwhsu/h2-workflow.git@main', 'https://github.com/herocwhsu/h2-workflow', 'git@github.com:herocwhsu/h2-workflow.git@main', 'ssh://git@github.com/herocwhsu/h2-workflow@main', '~/local']
+        (self.agent / 'settings.json').write_text(json.dumps({'packages': specs}))
+        self.assertEqual(installed_workflow_roots(self.agent), [root.resolve()] * 4 + [local.resolve()])
+        root.rmdir()
+        self.assertEqual(installed_workflow_roots(self.agent), [local.resolve()])
+
     def test_host_configuration_and_package_diagnostics(self):
         local = pathlib.Path(self.tmp.name) / 'local'
         local.mkdir()
         (local / 'package.json').write_text(json.dumps({'name': 'h2-workflow'}))
+        (self.agent / 'git/github.com/herocwhsu/h2-workflow').mkdir(parents=True)
         (self.agent / 'settings.json').write_text(json.dumps({'packages': ['git:github.com/herocwhsu/h2-workflow', str(local)]}))
         (self.agent / 'host-local.json').write_text(json.dumps({'schemaVersion': 2, 'outsideAgents': [], 'kiroGateway': {'mode': 'none'}}))
         (self.agent / 'h2-workflow-sync-state.json').write_text(json.dumps({'repoDir': str(local)}))

@@ -265,7 +265,7 @@ def cmd_init(a: argparse.Namespace) -> int:
     from concurrent.futures import ThreadPoolExecutor
 
     if getattr(a, "migrate", False):
-        if host_local.outside_agents() is not None:
+        if "outsideAgents" in host_local.load():
             _say("host-local.json outsideAgents already exists; unchanged", sys.stdout)
             return 0
         try:
@@ -279,15 +279,16 @@ def cmd_init(a: argparse.Namespace) -> int:
 
     # A repo's agent Stop hooks (e.g. a harness gate) would run after every probe answer.
     cwd = _probe_cwd()
+    candidates, _ = state.filter_allowed(DEFAULT_ORDER)
     try:
         with ThreadPoolExecutor(max_workers=len(DEFAULT_ORDER)) as ex:
-            results = dict(ex.map(lambda n: _probe(n, cwd), DEFAULT_ORDER))
+            results = dict(ex.map(lambda n: _probe(n, cwd), candidates))
     except Exception as e:  # install must not fail on detection
         _say(f"WARNING: detection failed: {e}", sys.stdout)
         results = {}
     live = [n for n in DEFAULT_ORDER if results.get(n) == "ok"]
     failed = [(n, results.get(n, "not probed")) for n in DEFAULT_ORDER if n not in live]
-    if host_local.outside_agents() is not None and not a.force:
+    if "outsideAgents" in host_local.load() and not a.force:
         try:
             listed = state.read_conf()
         except ConfError as e:
@@ -306,6 +307,8 @@ def cmd_init(a: argparse.Namespace) -> int:
         return 0
     detected = {}
     for name in ("pi", "claude", "codex", "agy", "kiro-cli"):
+        if not host_local.allowed_harness(name):
+            continue
         binary = shutil.which(name)
         version = None
         if binary:

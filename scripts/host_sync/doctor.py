@@ -97,6 +97,13 @@ def diagnose(
     except (OSError, UnicodeError, ValueError) as exc:
         config = {}
         config_check = Check('host-local', False, 'host-local.json', f'host-local.json parse error: {exc}', 'FAIL')
+    from outside_agents.catalog import KINDS, resolve_agent
+    outside = config.get('outsideAgents')
+    if 'outsideAgents' in config and (not isinstance(outside, list) or any(not isinstance(n, str) or resolve_agent(n) not in KINDS for n in outside)):
+        config_check = Check('host-local', False, 'host-local.json', 'outsideAgents must be a list of known agent names', 'FAIL')
+    harnesses = config.get('harnesses')
+    if config_check.ok and isinstance(harnesses, dict) and any(not isinstance(v, bool) for v in harnesses.values()):
+        config_check = Check('host-local', True, 'host-local.json', 'harnesses contains non-boolean values; ignored', 'WARN')
     source = 'host-local.json' if 'outsideAgents' in config else 'outside-agents.conf (legacy)'
     gateway = config.get('kiroGateway')
     mode = gateway.get('mode') if isinstance(gateway, dict) else None

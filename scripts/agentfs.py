@@ -10,7 +10,7 @@ from typing import Optional
 
 def agent_dir(home: Optional[Path] = None) -> Path:
     """`$PI_CODING_AGENT_DIR`, else `<home>/.pi/agent`; an empty variable counts as unset."""
-    return Path(os.environ.get("PI_CODING_AGENT_DIR") or (home or Path.home()) / ".pi" / "agent")
+    return Path(os.environ.get("PI_CODING_AGENT_DIR") or (home or Path.home()) / ".pi" / "agent").expanduser()
 
 
 def atomic_write_text(path: Path, content: str, mode: Optional[int] = None) -> None:

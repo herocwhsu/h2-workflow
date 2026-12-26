@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 from typing import Any, Optional
@@ -69,8 +70,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     explicit_repo = args.repo_dir is not None
     args.repo_dir = args.repo_dir or pathlib.Path(__file__).resolve().parent.parent
     agent_dir = args.pi_agent_dir or agentfs.agent_dir(args.home)
-    roots = installed_workflow_roots(agent_dir)
-    if not explicit_repo and roots and args.repo_dir.resolve() != roots[0]:
+    roots = installed_workflow_roots(agent_dir, args.home)
+    def same_root(root):
+        try:
+            return os.path.samefile(args.repo_dir, root)
+        except OSError:
+            return args.repo_dir.resolve() == root.resolve()
+    if not explicit_repo and roots and not any(same_root(root) for root in roots):
         msg = (f'this checkout ({args.repo_dir.resolve()}) is not the installed h2-workflow package ({roots[0]}); '
                f'run {roots[0]}/scripts/update-all.sh or pass --repo-dir explicitly')
         if not args.check and not args.doctor and not args.uninstall:

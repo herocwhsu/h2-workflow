@@ -9,8 +9,6 @@ import re
 import subprocess
 from typing import Any, Optional
 
-from .io_utils import DanglingSymlinkError, atomic_write
-
 HOST_LOCAL_FILENAME = "host-local.json"
 EXTERNAL_SKILLS_DIRNAME = "external-skills"
 _SAFE_EXT_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -76,18 +74,10 @@ def write_host_profiles(
         return ("unchanged", normalized)
 
     if apply:
-        payload: dict[str, Any] = {}
-        if path.is_file():
-            try:
-                cur = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(cur, dict):
-                    payload = cur
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                payload = {}
-        payload["profiles"] = normalized
+        import host_local
         try:
-            atomic_write(path, json.dumps(payload, indent=2) + "\n", default_mode=0o644)
-        except DanglingSymlinkError as exc:
+            host_local.save(lambda payload: payload.update({"profiles": normalized}), path, default_mode=0o644)
+        except (OSError, ValueError) as exc:
             warnings.append(f"profile: {exc}")
             return ("skipped", existing)
     return ("changed", normalized)

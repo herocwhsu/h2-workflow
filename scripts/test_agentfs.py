@@ -13,6 +13,10 @@ import agentfs  # noqa: E402
 
 
 class TestAgentDir(unittest.TestCase):
+    def test_override_expands_tilde(self) -> None:
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home, "PI_CODING_AGENT_DIR": "~/custom"}):
+            self.assertEqual(agentfs.agent_dir(), pathlib.Path(home) / "custom")
+
     def test_env_wins_and_empty_counts_as_unset(self) -> None:
         home = pathlib.Path("/h")
         with mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": "/custom"}):

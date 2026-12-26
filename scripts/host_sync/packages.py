@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 
@@ -25,7 +26,7 @@ def normalize_pkg_id(spec: str) -> str:
     return s
 
 
-def installed_workflow_roots(agent_dir: pathlib.Path) -> list[pathlib.Path]:
+def installed_workflow_roots(agent_dir: pathlib.Path, home: pathlib.Path | None = None) -> list[pathlib.Path]:
     try:
         settings = json.loads((agent_dir / 'settings.json').read_text(encoding='utf-8'))
         packages = settings.get('packages', [])
@@ -38,10 +39,12 @@ def installed_workflow_roots(agent_dir: pathlib.Path) -> list[pathlib.Path]:
         spec = item if isinstance(item, str) else item.get('source') if isinstance(item, dict) else None
         if not isinstance(spec, str):
             continue
-        if normalize_pkg_id(spec) == 'git:github.com/herocwhsu/h2-workflow':
-            roots.append((agent_dir / 'git/github.com/herocwhsu/h2-workflow').resolve())
-        elif not spec.startswith(('git:', 'npm:', 'http:', 'https:')):
-            root = pathlib.Path(spec).expanduser()
+        if re.fullmatch(r'(?:git:github\.com/|https://github\.com/|git@github\.com:|ssh://git@github\.com/)herocwhsu/h2-workflow(?:\.git)?(?:@[^/]+)?', spec):
+            root = agent_dir / 'git/github.com/herocwhsu/h2-workflow'
+            if root.is_dir():
+                roots.append(root.resolve())
+        elif not spec.startswith(('git:', 'npm:', 'http:', 'https:', 'ssh:', 'git@')):
+            root = (home / spec[2:] if home is not None and spec.startswith('~/') else pathlib.Path(spec).expanduser())
             if not root.is_absolute():
                 root = agent_dir / root
             try:

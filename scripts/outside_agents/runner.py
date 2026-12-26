@@ -40,6 +40,10 @@ def precheck(
     cwd: str | None = None,
 ) -> str | None:
     name = resolve_agent(name)
+    from .state import filter_allowed
+    _, skipped = filter_allowed([name])
+    if skipped:
+        return skipped[0][1]
     if (
         name == "agy:gemini"
         and purpose in ("review", "delegate")

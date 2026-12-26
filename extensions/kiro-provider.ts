@@ -16,7 +16,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ProviderConfig } from "@earendil-works/pi-coding-agent";
-import { kiroMode } from "./lib/kiro-mode.ts";
+import { kiroMode, kiroStatePath } from "./lib/kiro-mode.ts";
 import { keyResolves } from "./lib/kiro-key.ts";
 
 interface CatalogFile {
@@ -97,7 +97,7 @@ export default function (pi: ExtensionAPI) {
 	const agentDir = getAgentDir();
 	let hostConfig = "";
 	try { hostConfig = fs.readFileSync(path.join(agentDir, "host-local.json"), "utf-8"); } catch {}
-	const local = kiroMode(hostConfig, fs.existsSync(path.join(agentDir, "kiro-gateway.state"))) === "local";
+	const local = kiroMode(hostConfig, fs.existsSync(kiroStatePath(agentDir, process.env.KIRO_GATEWAY_STATE_FILE))) === "local";
 	const pkgRoot = getPackageRoot();
 	const providers = loadCatalogProviders(pkgRoot);
 	const keyExpr = detectKiroKeyExpr();
