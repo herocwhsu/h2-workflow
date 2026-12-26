@@ -25,6 +25,9 @@ jobs:
         with:
           python-version: "3.x"
 
+      - name: Install semgrep
+        run: python3 -m pip install semgrep==1.189.0
+
       - name: Install gitleaks
         run: brew install gitleaks
 
@@ -35,4 +38,6 @@ jobs:
           echo "PI_NODE_MODULES=$RUNNER_TEMP/pi/node_modules" >> "$GITHUB_ENV"
 
       - name: Run tests
+        env:
+          SEMGREP_SEND_METRICS: "off"
         run: python3 scripts/run-tests.py --strict
