@@ -217,3 +217,14 @@ test("low-priority models go after every other candidate", async () => {
 	]);
 	fs.rmSync(dir, { recursive: true });
 });
+
+ test("quota sorts tiers stably before low priority but never explicit lists", async () => {
+ const specs = ["p/a", "p/b", "p/c", "p/d", "p/e"];
+ const {dir, deps} = setup(specs);
+ const a = await HostAllocation.load({...deps(specs), catalog:{tiers:{strong:["a","b","c","d","e"]}, providerOrder:["p"], lowPriority:["p/e"]}});
+ assert.deepEqual(a.candidatesFor({tier:"strong"}), specs);
+ a.setQuota({"p/a":{band:1,bucket:0}, "p/b":{band:0,bucket:4}, "p/c":{band:0,bucket:2}, "p/d":{band:0,bucket:2}, "p/e":{band:0,bucket:0}});
+ assert.deepEqual(a.candidatesFor({tier:"strong"}), ["p/c","p/d","p/b","p/a","p/e"]);
+ assert.deepEqual(a.candidatesFor({models:specs,tier:"strong"}), specs);
+ fs.rmSync(dir,{recursive:true});
+ });

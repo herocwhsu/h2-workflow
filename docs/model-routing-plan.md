@@ -106,7 +106,7 @@ Changes:
 - Record Pi subagent child usage (role, model, tokens) from the parent.
 - Record polish and compaction usage.
 
-### 3. Quota snapshot and ranking
+### 3. Quota snapshot and ranking — done
 
 - Add a snapshot command: `agy usage`, Codex `rate_limits`, local Claude/Kiro burn with an optional calibration. Cached; computed on `session_start` (`startup`/`reload`).
 - Use it to rank candidates within a tier in subagent allocation and in outside-agent ordering.
@@ -143,6 +143,6 @@ Tests:
 
 ## Open questions
 
-- Quota thresholds (proposed: demote at 70%, last resort at 85%).
+- Quota thresholds: demote at 60%, last resort at 85%.
 - Whether a non-interactive Claude usage source exists.
 - Whether the main session should later switch model automatically, after a week of warnings.

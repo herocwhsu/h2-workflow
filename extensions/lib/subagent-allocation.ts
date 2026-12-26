@@ -17,6 +17,7 @@ import {
 	writeHostModels,
 } from "./host-models.ts";
 import { tierCandidates } from "./tier-allocation.ts";
+import type { QuotaRank } from "./limits-client.ts";
 
 export interface SubagentCatalog {
 	tiers: Record<string, string[]>;
@@ -42,6 +43,7 @@ export class HostAllocation {
 	private data: HostModels | undefined;
 	/** Usage limits from limits.json: model → until. */
 	private blocked: Record<string, string> = {};
+	private quota: Record<string, QuotaRank> = {};
 	/** Why this dispatch could not check usage limits, if it could not. */
 	limitsError: string | undefined;
 
@@ -90,6 +92,10 @@ export class HostAllocation {
 		this.blocked = { ...this.blocked, ...limits };
 	}
 
+	setQuota(quota: Record<string, QuotaRank>): void {
+		this.quota = { ...this.quota, ...quota };
+	}
+
 	blockedUntil(spec: string): string | undefined {
 		const until = this.blocked[spec];
 		return until && Date.parse(until) > Date.parse(this.deps.now()) ? until : undefined;
@@ -103,7 +109,10 @@ export class HostAllocation {
 	candidatesFor(agent: { models?: string[]; tier?: string }): string[] | undefined {
 		if (agent.models && agent.models.length > 0) return agent.models;
 		if (!agent.tier) return undefined;
-		return this.lastIfLowPriority(this.tierModels(agent.tier, this.usable()));
+		const specs = this.tierModels(agent.tier, this.usable());
+		const rank = (spec: string) => this.quota[spec] ?? { band: 0, bucket: 5 };
+		specs.sort((a, b) => rank(a).band - rank(b).band || (rank(a).band === 0 ? rank(a).bucket - rank(b).bucket : 0));
+		return this.lastIfLowPriority(specs);
 	}
 
 	private lastIfLowPriority(specs: string[]): string[] {

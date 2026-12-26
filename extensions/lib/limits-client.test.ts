@@ -28,3 +28,15 @@ test("untilLabel shows the time, and the date when it is not today", () => {
 	assert.equal(untilLabel("2026-12-19T15:03:00+08:00", now, tz), "15:03");
 	assert.equal(untilLabel("2026-12-21T17:00:00+08:00", now, tz), "12-21 17:00");
 });
+
+ test("quota metadata is parsed independently of old blocked output", async () => {
+ const { parseQuotaOutput } = await import("./limits-client.ts");
+ assert.deepEqual(parseQuotaOutput('{"model:a/x":{"group":"g","band":1,"bucket":8},"model:b/y":{"until":"x"}}'), {"a/x":{band:1,bucket:8}});
+ assert.deepEqual(parseQuotaOutput('{}'), {});
+ });
+
+ test("quota warning formats demoted estimates only", async () => {
+ const { quotaWarning } = await import("./limits-client.ts");
+ assert.equal(quotaWarning("claude-sub", {band:1, usedRatio:0.83, source:"estimate", at:"2026-12-19T15:48:00Z"}, "UTC"), "quota: claude-sub 83% (estimate, 15:48) — current model is in a demoted group; other providers are preferred for subagents");
+ assert.equal(quotaWarning("x", {band:0, usedRatio:0.1, source:"server", at:"2026-12-19T15:48:00Z"}, "UTC"), undefined);
+ });

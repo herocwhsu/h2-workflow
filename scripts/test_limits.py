@@ -260,7 +260,10 @@ class TestCli(unittest.TestCase):
         checked = self.run_cli("check", "model:antigravity/gemini-4-hydrogen", "model:antigravity/claude-opus-5-5", "agent:agy:gemini")
         self.assertIn("model:antigravity/gemini-4-hydrogen", checked)
         self.assertIn("agent:agy:gemini", checked)
-        self.assertNotIn("model:antigravity/claude-opus-5-5", checked)
+        self.assertNotIn("until", checked["model:antigravity/claude-opus-5-5"])
+        self.assertEqual(checked["model:antigravity/gemini-4-hydrogen"]["kind"], "exhausted")
+        self.assertEqual(checked["model:antigravity/gemini-4-hydrogen"]["key"], "group:antigravity-gemini")
+        self.assertIn("until", checked["model:antigravity/gemini-4-hydrogen"])
 
     def test_exhausted_without_time_uses_the_group_default(self):
         out = self.run_cli("record", "--source", "agent:direct:gpt", stdin="You've hit your usage limit.")
@@ -280,3 +283,19 @@ class TestCli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestQuotaCheck(unittest.TestCase):
+    def test_cli_cached_quota_auth_and_neutral(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = pathlib.Path(tmp)
+            (agent / "auth.json").write_text(json.dumps({"anthropic": {"type": "oauth"}}))
+            (agent / "state").mkdir()
+            (agent / "state" / "quota-snapshot.json").write_text(json.dumps({"groups": {"claude-sub": {"band": 1, "bucket": 8}}}))
+            env = {**os.environ, "PI_CODING_AGENT_DIR": tmp, "H2_LIMITS_FILE": str(agent / "limits.json")}
+            source = "model:anthropic/claude-opus-5-5"
+            def run():
+                return json.loads(subprocess.check_output([sys.executable, str(SCRIPT), "check", source], env=env))
+            self.assertEqual(run()[source], {"group": "claude-sub", "band": 1, "bucket": 8})
+            (agent / "state" / "quota-snapshot.json").unlink()
+            self.assertEqual(run()[source], {"group": "claude-sub", "band": 0, "bucket": 5})

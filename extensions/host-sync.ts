@@ -26,6 +26,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { quotaWarning } from "./lib/limits-client.ts";
 
 const STATE_FILENAME = "h2-workflow-sync-state.json";
 const LEGACY_STATE_FILENAMES = ["pi-workflow-sync-state.json"];
@@ -374,6 +375,21 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (event, ctx) => {
 		if (event.reason === "startup" || event.reason === "reload") {
 			void maybeAutoSync(ctx);
+			if (process.env.H2_WORKFLOW_DISABLE_QUOTA !== "1" && !process.env.PI_LANGFUSE_AGENT_NAME) {
+				execFile("python3", [path.join(pkgRoot, "scripts", "quota.py"), "snapshot", "--refresh", "--json"], { timeout: 30_000, maxBuffer: 2 * 1024 * 1024 }, (error, stdout) => {
+					if (error || !ctx.model) return;
+					const spec = `model:${ctx.model.provider}/${ctx.model.id}`;
+					execFile("python3", [path.join(pkgRoot, "scripts", "limits.py"), "check", spec], { timeout: 15_000 }, (checkError, checkOutput) => {
+						if (checkError) return;
+						try {
+							const group = JSON.parse(checkOutput)[spec]?.group;
+							const entry = JSON.parse(stdout).groups?.[group];
+							const message = entry && quotaWarning(group, entry);
+							if (message) ctx.ui.notify(message, "warning");
+						} catch { /* best effort */ }
+					});
+				});
+			}
 		}
 	});
 

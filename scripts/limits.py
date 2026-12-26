@@ -10,7 +10,7 @@ were blocked do not all return at the same second. Keys:
 
 Usage:
   limits.py record --source model:<provider/id>|agent:<name> [--auth oauth|api_key] [--by X] < error-text
-  limits.py check <source>...        JSON of the sources currently blocked
+  limits.py check <source>...        JSON of blocked sources and model quota ranks
   limits.py status                    active limits, one per line
 """
 
@@ -439,7 +439,16 @@ def main(argv: list[str]) -> int:
     if a.cmd == "record":
         print(json.dumps(record_text(a.source, sys.stdin.read(), a.by or a.source, a.auth)))
     elif a.cmd == "check":
-        print(json.dumps(check(a.sources)))
+        import quota
+        result = check(a.sources)
+        groups = quota.cached_groups()
+        catalog = load_catalog()
+        for source in a.sources:
+            if source.startswith("model:"):
+                group = quota_group(source, catalog, _source_auth(source, None))
+                entry = groups.get(group) or {}
+                result.setdefault(source, {}).update(group=group, band=entry.get("band", 0), bucket=entry.get("bucket", 5))
+        print(json.dumps(result))
     else:
         now = datetime.now().astimezone()
         for key, e in sorted(_load(default_path())["limits"].items()):
