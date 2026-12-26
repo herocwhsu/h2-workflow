@@ -63,8 +63,6 @@ def latest_rate_limits_with_timestamp(lines_or_path: Any) -> tuple[dict | None, 
         if not isinstance(payload, dict) or payload.get("type") != "token_count":
             continue
         limits = payload.get("rate_limits")
-        latest = None
-        timestamp = row.get("timestamp")
         if isinstance(limits, dict):
             summary = {}
             for name in ("primary", "secondary"):
@@ -73,7 +71,9 @@ def latest_rate_limits_with_timestamp(lines_or_path: Any) -> tuple[dict | None, 
                     fields = {key: window[key] for key in ("used_percent", "window_minutes", "resets_at", "resets_in_seconds") if key in window}
                     if fields:
                         summary[name] = fields
-            latest = summary or None
+            if summary:
+                latest = summary
+                timestamp = row.get("timestamp")
     return latest, timestamp
 
 

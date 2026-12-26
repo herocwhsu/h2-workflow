@@ -439,15 +439,20 @@ def main(argv: list[str]) -> int:
     if a.cmd == "record":
         print(json.dumps(record_text(a.source, sys.stdin.read(), a.by or a.source, a.auth)))
     elif a.cmd == "check":
-        import quota
-        result = check(a.sources)
-        groups = quota.cached_groups()
         catalog = load_catalog()
-        for source in a.sources:
-            if source.startswith("model:"):
-                group = quota_group(source, catalog, _source_auth(source, None))
-                entry = groups.get(group) or {}
-                result.setdefault(source, {}).update(group=group, band=entry.get("band", 0), bucket=entry.get("bucket", 5))
+        result = check(a.sources, catalog=catalog)
+        try:
+            import quota
+            groups = quota.cached_groups()
+            for source in a.sources:
+                if source.startswith("model:"):
+                    group = quota_group(source, catalog, _source_auth(source, None))
+                    entry = groups.get(group)
+                    if not isinstance(entry, dict) or type(entry.get('band')) is not int or entry['band'] not in (0, 1, 2) or type(entry.get('bucket')) is not int or not 0 <= entry['bucket'] <= 9:
+                        entry = {'band': 0, 'bucket': 5}
+                    result.setdefault(source, {}).update(group=group, band=entry['band'], bucket=entry['bucket'])
+        except Exception:
+            pass
         print(json.dumps(result))
     else:
         now = datetime.now().astimezone()

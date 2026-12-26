@@ -281,11 +281,23 @@ class TestCli(unittest.TestCase):
         self.assertFalse(self.path.exists())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestQuotaCheck(unittest.TestCase):
+    def test_corrupt_quota_preserves_hard_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = pathlib.Path(tmp)
+            (agent / 'state').mkdir()
+            snapshot = agent / 'state' / 'quota-snapshot.json'
+            until = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+            (agent / 'state' / 'limits.json').write_text(json.dumps({'limits': {'group:kiro': {'until': until, 'kind': 'exhausted'}}}))
+            env = {**os.environ, 'PI_CODING_AGENT_DIR': tmp, 'H2_LIMITS_FILE': str(agent / 'state' / 'limits.json')}
+            source = 'model:kiro-claude/example'
+            for entry in ('corrupt', {'band': '1', 'bucket': 3}, {'band': 1, 'bucket': 10}):
+                snapshot.write_text(json.dumps({'groups': {'kiro': entry}}))
+                proc = subprocess.run([sys.executable, str(SCRIPT), 'check', source], env=env, text=True, capture_output=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                result = json.loads(proc.stdout)[source]
+                self.assertEqual((result['key'], result['band'], result['bucket']), ('group:kiro', 0, 5))
+
     def test_cli_cached_quota_auth_and_neutral(self):
         with tempfile.TemporaryDirectory() as tmp:
             agent = pathlib.Path(tmp)
@@ -299,3 +311,7 @@ class TestQuotaCheck(unittest.TestCase):
             self.assertEqual(run()[source], {"group": "claude-sub", "band": 1, "bucket": 8})
             (agent / "state" / "quota-snapshot.json").unlink()
             self.assertEqual(run()[source], {"group": "claude-sub", "band": 0, "bucket": 5})
+
+
+if __name__ == "__main__":
+    unittest.main()

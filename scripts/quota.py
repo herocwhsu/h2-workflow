@@ -11,8 +11,6 @@ from pathlib import Path
 
 import agentfs
 import limits
-from cli_sync.parsers.codex import latest_rate_limits_with_timestamp
-from host_sync.catalog import estimate_cost_usd
 
 
 def parse_agy_usage(text):
@@ -36,11 +34,12 @@ def band_for(ratio, prev_band, policy):
     if ratio is None:
         return 0
     band = 2 if ratio >= policy['reserveCap'] else 1 if ratio >= policy['softCap'] else 0
-    return max(1, band) if prev_band >= 1 and ratio > policy['softCap'] - policy['recoveryMargin'] else band
+    threshold = Decimal(str(policy['softCap'])) - Decimal(str(policy['recoveryMargin']))
+    return max(1, band) if prev_band >= 1 and Decimal(str(ratio)) >= threshold else band
 
 
 def bucket_for(ratio, policy):
-    return 5 if ratio is None else min(9, int((Decimal(str(ratio)) / Decimal(str(policy['bucket']))).to_integral_value(rounding=ROUND_FLOOR)))
+    return 5 if ratio is None else max(0, min(9, int((Decimal(str(ratio)) / Decimal(str(policy['bucket']))).to_integral_value(rounding=ROUND_FLOOR))))
 
 
 def parse_time(value):
@@ -61,19 +60,30 @@ def claude_estimate(burn, budget, calibration, burn_since_calibration, now):
 
 
 def codex_weekly(codex_dir):
-    files = list((codex_dir / 'sessions').rglob('*.jsonl'))
-    if not files:
-        return None
-    try:
-        path = max(files, key=lambda p: p.stat().st_mtime)
-        data, at = latest_rate_limits_with_timestamp(path)
-        weekly = (data or {}).get('secondary') or {}
-        ratio = float(weekly['used_percent']) / 100
-        reset = weekly.get('resets_at')
-        reset = datetime.fromtimestamp(float(reset), timezone.utc).isoformat() if reset is not None else None
-        return {'usedRatio': ratio, 'source': 'server', 'at': at, 'resetsAt': reset}
-    except (OSError, ValueError, TypeError, KeyError, OverflowError):
-        return None
+    from cli_sync.parsers.codex import latest_rate_limits_with_timestamp
+
+    now = datetime.now(timezone.utc)
+    files = []
+    for path in (codex_dir / 'sessions').rglob('*.jsonl'):
+        try:
+            mtime = path.stat().st_mtime
+            if mtime >= (now - timedelta(days=8)).timestamp():
+                files.append((mtime, path))
+        except OSError:
+            continue
+    for _, path in sorted(files, reverse=True)[:50]:
+        try:
+            data, at = latest_rate_limits_with_timestamp(path)
+            weekly = (data or {}).get('secondary') or {}
+            ratio = float(weekly['used_percent']) / 100
+            reset = weekly.get('resets_at')
+            reset = datetime.fromtimestamp(float(reset), timezone.utc) if reset is not None else None
+            if reset is not None and reset <= now:
+                continue
+            return {'usedRatio': ratio, 'source': 'server', 'at': at, 'resetsAt': reset.isoformat() if reset else None}
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError):
+            continue
+    return None
 
 
 def recent_rows(paths, now):
@@ -94,8 +104,10 @@ def recent_rows(paths, now):
 
 
 def claude_burn(agent, home, now, since=None):
+    from host_sync.catalog import estimate_cost_usd
+
     total = after = 0.0
-    seen = set()
+    messages = {}
     def add(ts, cost):
         nonlocal total, after
         at = parse_time(ts)
@@ -118,20 +130,23 @@ def claude_burn(agent, home, now, since=None):
         msg = row.get('message') or {}
         if row.get('type') != 'assistant' or not isinstance(msg, dict):
             continue
-        ident = msg.get('id')
-        if ident and ident in seen:
-            continue
         at = parse_time(row.get('timestamp'))
         if not at or not now - timedelta(days=7) <= at <= now:
             continue
-        if ident:
-            seen.add(ident)
         usage = msg.get('usage') or {}
         try:
-            cost = estimate_cost_usd(msg.get('model') or '', usage.get('input_tokens', 0), usage.get('output_tokens', 0), usage.get('cache_read_input_tokens', 0), usage.get('cache_creation_input_tokens', 0))
+            tokens = [int(usage.get(key) or 0) for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')]
         except (TypeError, ValueError, AttributeError):
             continue
-        add(row.get('timestamp'), cost)
+        ident = msg.get('id')
+        if ident and ident in messages:
+            old = messages[ident]
+            old[2] = [max(a, b) for a, b in zip(old[2], tokens)]
+        else:
+            key = ident if ident else object()
+            messages[key] = [row.get('timestamp'), msg.get('model') or '', tokens]
+    for ts, model, tokens in messages.values():
+        add(ts, estimate_cost_usd(model, *tokens))
     return total, after
 
 
@@ -174,16 +189,27 @@ def snapshot(refresh=False, agent=None, home=None, agy_runner=run_agy, now=None)
     if codex and 'chatgpt-sub' in groups:
         groups['chatgpt-sub'] = codex
     local = (read_json(agent / 'host-local.json').get('quota') or {}).get('claude-sub') or {}
-    budget = local.get('weeklyBudgetUsd', policy['estimates']['claude-sub']['weeklyBudgetUsd'])
+    budget = local.get('weeklyBudgetUsd')
+    if type(budget) not in (int, float) or not 0 < budget < float('inf'):
+        budget = policy['estimates']['claude-sub']['weeklyBudgetUsd']
     calibration = local.get('calibration')
     since = parse_time(calibration.get('at')) if isinstance(calibration, dict) else None
     burn, after = claude_burn(agent, home, now, since)
     if 'claude-sub' in groups:
         groups['claude-sub'] = {'usedRatio': claude_estimate(burn, budget, calibration, after, now), 'source': 'estimate', 'at': stamp, 'resetsAt': None}
+    previous_groups = previous.get('groups')
+    if not isinstance(previous_groups, dict):
+        previous_groups = {}
     for name, entry in groups.items():
-        prev = (previous.get('groups') or {}).get(name) or {}
-        entry['band'] = band_for(entry['usedRatio'], prev.get('band', 0), policy)
-        entry['bucket'] = bucket_for(entry['usedRatio'], policy)
+        prev = previous_groups.get(name)
+        if not isinstance(prev, dict) or type(prev.get('band')) is not int or prev['band'] not in (0, 1, 2):
+            prev = {}
+        if entry['usedRatio'] is None and prev and prev.get('usedRatio') is not None:
+            entry.update(prev)
+            entry['stale'] = True
+        else:
+            entry['band'] = band_for(entry['usedRatio'], prev.get('band', 0), policy)
+            entry['bucket'] = bucket_for(entry['usedRatio'], policy)
     result = {'schemaVersion': 1, 'computedAt': stamp, 'groups': groups}
     agentfs.atomic_write_text(path, json.dumps(result, indent=2) + '\n')
     return result

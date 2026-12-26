@@ -14,6 +14,67 @@ POLICY = {"softCap": 0.6, "reserveCap": 0.85, "bucket": 0.1, "recoveryMargin": 0
 
 
 class QuotaTests(unittest.TestCase):
+    def test_invalid_previous_and_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); agent = root / 'agent'; state = agent / 'state'; state.mkdir(parents=True)
+            for previous in ({'groups': 'bad'}, {'groups': {'antigravity-gemini': 'bad'}}, {'groups': {'antigravity-gemini': {'band': 'bad'}}}):
+                for budget in (0, -1, 'bad', None):
+                    (state / 'quota-snapshot.json').write_text(json.dumps(previous))
+                    (agent / 'host-local.json').write_text(json.dumps({'quota': {'claude-sub': {'weeklyBudgetUsd': budget}}}))
+                    result = quota.snapshot(True, agent, root, lambda: '', NOW)
+                    self.assertEqual(result['groups']['antigravity-gemini']['band'], 0)
+                    self.assertEqual(result['groups']['claude-sub']['usedRatio'], 0)
+
+    def test_codex_null_and_fallback_and_expiry(self):
+        from cli_sync.parsers.codex import latest_rate_limits_with_timestamp
+        now = datetime.now(timezone.utc)
+        def event(limits, ts):
+            return {'timestamp': ts, 'type': 'event_msg', 'payload': {'type': 'token_count', 'rate_limits': limits}}
+        valid = {'secondary': {'used_percent': 42, 'resets_at': (now + timedelta(days=1)).timestamp()}}
+        self.assertEqual(latest_rate_limits_with_timestamp([event(valid, 'first'), event(None, 'last')]), (valid, 'first'))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); sessions = root / 'sessions'; sessions.mkdir()
+            older = sessions / 'older.jsonl'; newer = sessions / 'newer.jsonl'
+            older.write_text(json.dumps(event(valid, 'first')) + '\n')
+            newer.write_text(json.dumps(event(None, 'last')) + '\n')
+            os.utime(older, (now.timestamp()-10,)*2); os.utime(newer, (now.timestamp(),)*2)
+            self.assertEqual(quota.codex_weekly(root)['usedRatio'], .42)
+            valid['secondary']['resets_at'] = (now - timedelta(days=1)).timestamp()
+            older.write_text(json.dumps(event(valid, 'first')) + '\n')
+            self.assertIsNone(quota.codex_weekly(root))
+
+    def test_stale_preserves_hysteresis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); agent = root / 'agent'
+            def refresh(ratio):
+                text = '' if ratio is None else f'Gemini\tweekly\t{(1-ratio)*100}%'
+                return quota.snapshot(True, agent, root, lambda: text, NOW)['groups']['antigravity-gemini']
+            first = refresh(.70); stale = refresh(None); later = refresh(.58); recovered = refresh(.549)
+            self.assertEqual([first['band'], stale['band'], later['band'], recovered['band']], [1, 1, 1, 0])
+            self.assertTrue(stale['stale'])
+            self.assertEqual((stale['usedRatio'], stale['source'], stale['at']), (first['usedRatio'], first['source'], first['at']))
+
+    def test_boundaries(self):
+        policy = {**POLICY, 'softCap': .75, 'recoveryMargin': .25}
+        self.assertEqual(quota.band_for(.5, 1, policy), 1)
+        self.assertEqual(quota.band_for(.55, 1, POLICY), 1)
+        self.assertEqual(quota.bucket_for(-.1, POLICY), 0)
+
+    def test_claude_partial_rows_and_nulls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); path = root / '.claude' / 'projects' / 'p' / 's.jsonl'; path.parent.mkdir(parents=True)
+            def row(output):
+                return {'type': 'assistant', 'timestamp': NOW.isoformat(), 'message': {'id': 'x', 'model': 'claude-opus-5-5', 'usage': {'input_tokens': None, 'output_tokens': output}}}
+            path.write_text(''.join(json.dumps(row(n)) + '\n' for n in (1, 1000000)))
+            os.utime(path, (NOW.timestamp(),)*2)
+            from host_sync.catalog import estimate_cost_usd
+            self.assertEqual(quota.claude_burn(root / 'agent', root, NOW)[0], estimate_cost_usd('claude-opus-5-5', 0, 1000000, 0, 0))
+
+    def test_import_is_lightweight(self):
+        code = "import sys; import quota; assert not any(m == 'cli_sync' or m.startswith('cli_sync.') or m == 'host_sync' or m.startswith('host_sync.') for m in sys.modules)"
+        proc = subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).parent, text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_agy_weekly(self):
         text = (Path(__file__).parent / 'fixtures' / 'agy-usage.txt').read_text()
         result = quota.parse_agy_usage(text)
@@ -37,11 +98,12 @@ class QuotaTests(unittest.TestCase):
     def test_codex_weekly_and_timestamp(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); p = root / 'sessions' / 'x.jsonl'; p.parent.mkdir()
-            p.write_text(json.dumps({'timestamp':'2026-12-26T10:00:00Z','type':'event_msg','payload':{'type':'token_count','rate_limits':{'secondary':{'used_percent':42,'resets_at':1798500000}}}})+'\n')
+            reset = int((datetime.now(timezone.utc) + timedelta(days=1)).timestamp())
+            p.write_text(json.dumps({'timestamp':'2026-12-26T10:00:00Z','type':'event_msg','payload':{'type':'token_count','rate_limits':{'secondary':{'used_percent':42,'resets_at':reset}}}})+'\n')
             result = quota.codex_weekly(root)
             self.assertEqual(result['usedRatio'], .42)
             self.assertEqual(result['at'], '2026-12-26T10:00:00Z')
-            self.assertEqual(datetime.fromisoformat(result['resetsAt']).timestamp(), 1798500000)
+            self.assertEqual(datetime.fromisoformat(result['resetsAt']).timestamp(), reset)
 
     def test_burn_all_sources_filter_and_dedupe(self):
         with tempfile.TemporaryDirectory() as tmp:
