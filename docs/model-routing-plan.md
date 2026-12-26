@@ -33,9 +33,11 @@ Status: Phases 1–6 implemented (2026-12-26).
 | Quota | Source | Covers other hosts and the phone |
 |---|---|---|
 | Antigravity (Gemini, Claude/GPT) | `agy usage`, reported by the server | yes |
-| ChatGPT/Codex | `rate_limits` in `~/.codex/sessions` jsonl, reported by the server | yes, as of the last local codex call |
-| Claude subscription | local burn estimate only; no non-interactive meter found yet | no; the estimate is a lower bound |
+| ChatGPT/Codex | Codex CLI `rate_limits` in `~/.codex/sessions` JSONL; Pi server headers when `transport` is `sse` (default WebSocket emits none) | yes, as of the latest reading |
+| Claude subscription | Pi Anthropic server headers; local weekly burn estimate when unavailable | server readings: yes; estimate: no, lower bound |
 | Kiro | credits in local sessions | single host |
+
+For server readings, the tighter of the 5h and weekly windows wins. Snapshots refresh on startup/reload and in the background after 20 minutes when the agent settles.
 
 ### Seven-day burn on this host (2026-12-26)
 

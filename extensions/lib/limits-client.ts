@@ -63,10 +63,10 @@ export function rankByQuota(specs: string[], stdout: string | undefined): string
 	});
 }
 
-export function quotaWarning(group: string, entry: { band?: number; usedRatio?: number | null; source?: string; at?: string | null }, timeZone?: string): string | undefined {
+export function quotaWarning(group: string, entry: { band?: number; usedRatio?: number | null; window?: string; source?: string; at?: string | null }, timeZone?: string): string | undefined {
 	if (!(typeof entry.band === "number" && entry.band >= 1) || typeof entry.usedRatio !== "number" || !entry.at || !Number.isFinite(Date.parse(entry.at))) return undefined;
 	const time = new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(entry.at));
-	return `quota: ${group} ${Math.round(entry.usedRatio * 100)}% (${entry.source ?? "unknown"}, ${time}) — current model is in a demoted group; other providers are preferred for subagents`;
+	return `quota: ${group} ${Math.round(entry.usedRatio * 100)}%${entry.window ? ` of ${entry.window}` : ""} (${entry.source ?? "unknown"}, ${time}) — current model is in a demoted group; other providers are preferred for subagents`;
 }
 
 export function untilLabel(iso: string, now = new Date(), timeZone?: string): string {

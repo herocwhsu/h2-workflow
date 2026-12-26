@@ -18,20 +18,21 @@ from outside_agents import telemetry as oa_telemetry  # noqa: E402
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("outside_agent.py")
 _LIMITS_DIR = None
+_ENV_PATCH = None
 
 
 def setUpModule():
     # Never read or write the real ~/.pi/agent/state/limits.json from tests.
     import os
     import tempfile
-    global _LIMITS_DIR
+    global _LIMITS_DIR, _ENV_PATCH
     _LIMITS_DIR = tempfile.TemporaryDirectory()
-    os.environ["H2_LIMITS_FILE"] = str(pathlib.Path(_LIMITS_DIR.name) / "limits.json")
+    _ENV_PATCH = unittest.mock.patch.dict(os.environ, {'HOME': _LIMITS_DIR.name, 'PI_CODING_AGENT_DIR': _LIMITS_DIR.name, 'H2_LIMITS_FILE': str(pathlib.Path(_LIMITS_DIR.name) / 'limits.json')})
+    _ENV_PATCH.start()
 
 
 def tearDownModule():
-    import os
-    os.environ.pop("H2_LIMITS_FILE", None)
+    _ENV_PATCH.stop()
     _LIMITS_DIR.cleanup()
 
 

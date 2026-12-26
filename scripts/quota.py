@@ -17,7 +17,11 @@ def parse_agy_usage(text):
     result = {}
     for line in text.splitlines():
         fields = line.split('\t')
-        if len(fields) < 3 or 'weekly' not in fields[1].lower():
+        if len(fields) < 3:
+            continue
+        label = fields[1].lower()
+        window = 'weekly' if 'weekly' in label else '5h' if 'five hour' in label else None
+        if not window:
             continue
         name = fields[0].lower()
         group = 'antigravity-gemini' if 'gemini' in name else 'antigravity-claude' if 'claude' in name and 'gpt' in name else None
@@ -26,7 +30,7 @@ def parse_agy_usage(text):
         except ValueError:
             continue
         if group and 0 <= remaining <= 100:
-            result[group] = (round(1 - remaining / 100, 10), fields[3].strip() or None if len(fields) > 3 else None)
+            result.setdefault(group, {})[window] = {'usedRatio': round(1 - remaining / 100, 10), 'resetsAt': fields[3].strip() or None if len(fields) > 3 else None}
     return result
 
 
@@ -74,13 +78,20 @@ def codex_weekly(codex_dir):
     for _, path in sorted(files, reverse=True)[:50]:
         try:
             data, at = latest_rate_limits_with_timestamp(path)
-            weekly = (data or {}).get('secondary') or {}
-            ratio = float(weekly['used_percent']) / 100
-            reset = weekly.get('resets_at')
-            reset = datetime.fromtimestamp(float(reset), timezone.utc) if reset is not None else None
-            if reset is not None and reset <= now:
-                continue
-            return {'usedRatio': ratio, 'source': 'server', 'at': at, 'resetsAt': reset.isoformat() if reset else None}
+            windows = {}
+            for key, name in (('primary', '5h'), ('secondary', 'weekly')):
+                try:
+                    row = (data or {}).get(key) or {}
+                    ratio = float(row['used_percent']) / 100
+                    reset = row.get('resets_at')
+                    reset = datetime.fromtimestamp(float(reset), timezone.utc) if reset is not None else None
+                    if 0 <= ratio <= 1 and (reset is None or reset > now):
+                        windows[name] = {'usedRatio': ratio, 'resetsAt': reset.isoformat() if reset else None}
+                except (ValueError, TypeError, KeyError, OverflowError, OSError):
+                    continue
+            entry = server_entry(windows, at, now)
+            if entry:
+                return entry
         except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError):
             continue
     return None
@@ -158,9 +169,73 @@ def read_json(path):
         return {}
 
 
+def server_entry(windows, at, now):
+    if not isinstance(windows, dict):
+        return None
+    valid = {}
+    for name in ('5h', 'weekly'):
+        row = windows.get(name)
+        if not isinstance(row, dict):
+            continue
+        ratio = row.get('usedRatio')
+        reset = row.get('resetsAt')
+        parsed = parse_time(reset) if reset else None
+        if type(ratio) not in (int, float) or not 0 <= ratio <= 1 or (reset and not parsed) or (parsed and parsed <= now):
+            continue
+        valid[name] = {'usedRatio': ratio, 'resetsAt': reset}
+    if not valid:
+        return None
+    window = max(valid, key=lambda name: valid[name]['usedRatio'])
+    return {**valid[window], 'window': window, 'windows': valid, 'source': 'server', 'at': at}
+
+
+def overlay_observed(groups, agent, now, policy):
+    observed = read_json(agent / 'state' / 'quota-observed.json')
+    for name in ('claude-sub', 'chatgpt-sub'):
+        old = groups.get(name)
+        row = observed.get(name)
+        if not isinstance(old, dict) or not isinstance(row, dict):
+            continue
+        at = parse_time(row.get('at'))
+        if not at or at > now or (name == 'claude-sub' and at <= now - timedelta(days=1)):
+            continue
+        old_at = parse_time(old.get('at'))
+        if old.get('source') == 'server' and old_at and at <= old_at:
+            continue
+        entry = server_entry(row.get('windows'), row.get('at'), now)
+        if entry:
+            prev = old.get('band', 0)
+            entry['band'] = band_for(entry['usedRatio'], prev if type(prev) is int and prev in (0, 1, 2) else 0, policy)
+            entry['bucket'] = bucket_for(entry['usedRatio'], policy)
+            groups[name] = entry
+
+
 def cached_groups():
-    groups = read_json(agentfs.agent_dir() / 'state' / 'quota-snapshot.json').get('groups')
-    return groups if isinstance(groups, dict) else {}
+    agent = agentfs.agent_dir()
+    groups = read_json(agent / 'state' / 'quota-snapshot.json').get('groups')
+    if not isinstance(groups, dict):
+        return {}
+    policy = limits.load_catalog().get('quotaPolicy') or read_json(Path(__file__).resolve().parent.parent / 'catalog.json').get('quotaPolicy')
+    if policy:
+        now = datetime.now(timezone.utc)
+        for name, old in list(groups.items()):
+            if isinstance(old, dict) and old.get('source') == 'server' and isinstance(old.get('windows'), dict):
+                entry = server_entry(old['windows'], old.get('at'), now)
+                at = parse_time(old.get('at'))
+                if name == 'claude-sub' and (not at or at <= now - timedelta(days=1)):
+                    entry = None
+                if not entry and isinstance(old.get('estimate'), dict):
+                    entry = old['estimate']
+                if entry:
+                    if isinstance(old.get('estimate'), dict) and entry.get('source') == 'server':
+                        entry['estimate'] = old['estimate']
+                    entry['band'] = band_for(entry['usedRatio'], old.get('band', 0), policy)
+                    entry['bucket'] = bucket_for(entry['usedRatio'], policy)
+                    groups[name] = entry
+                else:
+                    groups[name] = {'usedRatio': None, 'source': 'none', 'at': None, 'resetsAt': None, 'band': 0, 'bucket': 5}
+        overlay_observed(groups, agent, now, policy)
+    return groups
 
 
 def run_agy():
@@ -182,9 +257,10 @@ def snapshot(refresh=False, agent=None, home=None, agy_runner=run_agy, now=None)
     catalog = limits.load_catalog()
     policy = catalog['quotaPolicy']
     groups = {name: {'usedRatio': None, 'source': 'none', 'at': None, 'resetsAt': None} for name in catalog.get('quotaGroups', {})}
-    for name, (ratio, reset) in parse_agy_usage(agy_runner()).items():
-        if name in groups:
-            groups[name] = {'usedRatio': ratio, 'source': 'server', 'at': stamp, 'resetsAt': reset}
+    for name, windows in parse_agy_usage(agy_runner()).items():
+        entry = server_entry(windows, stamp, now)
+        if name in groups and entry:
+            groups[name] = entry
     codex = codex_weekly(home / '.codex')
     if codex and 'chatgpt-sub' in groups:
         groups['chatgpt-sub'] = codex
@@ -196,7 +272,12 @@ def snapshot(refresh=False, agent=None, home=None, agy_runner=run_agy, now=None)
     since = parse_time(calibration.get('at')) if isinstance(calibration, dict) else None
     burn, after = claude_burn(agent, home, now, since)
     if 'claude-sub' in groups:
-        groups['claude-sub'] = {'usedRatio': claude_estimate(burn, budget, calibration, after, now), 'source': 'estimate', 'at': stamp, 'resetsAt': None}
+        ratio = claude_estimate(burn, budget, calibration, after, now)
+        groups['claude-sub'] = {'usedRatio': ratio, 'source': 'estimate', 'at': stamp, 'resetsAt': None, 'window': 'weekly', 'windows': {'weekly': {'usedRatio': ratio, 'resetsAt': None}}}
+    estimate = groups.get('claude-sub')
+    overlay_observed(groups, agent, now, policy)
+    if estimate and groups.get('claude-sub', {}).get('source') == 'server':
+        groups['claude-sub']['estimate'] = estimate
     previous_groups = previous.get('groups')
     if not isinstance(previous_groups, dict):
         previous_groups = {}
@@ -204,8 +285,16 @@ def snapshot(refresh=False, agent=None, home=None, agy_runner=run_agy, now=None)
         prev = previous_groups.get(name)
         if not isinstance(prev, dict) or type(prev.get('band')) is not int or prev['band'] not in (0, 1, 2):
             prev = {}
+        if prev.get('source') == 'server' and isinstance(prev.get('windows'), dict):
+            remaining = server_entry(prev['windows'], prev.get('at'), now)
+            if remaining:
+                prev = {**prev, **remaining}
+            else:
+                prev = {}
         if entry['usedRatio'] is None and prev and prev.get('usedRatio') is not None:
             entry.update(prev)
+            entry['band'] = band_for(entry['usedRatio'], prev.get('band', 0), policy)
+            entry['bucket'] = bucket_for(entry['usedRatio'], policy)
             entry['stale'] = True
         else:
             entry['band'] = band_for(entry['usedRatio'], prev.get('band', 0), policy)

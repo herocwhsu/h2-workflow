@@ -27,6 +27,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { quotaWarning } from "./lib/limits-client.ts";
+import { quotaHeaders, shouldRefreshQuota, writeObservedQuota } from "./lib/quota-headers.ts";
 
 const STATE_FILENAME = "h2-workflow-sync-state.json";
 const LEGACY_STATE_FILENAMES = ["pi-workflow-sync-state.json"];
@@ -329,6 +330,22 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	let autoSyncRunning = false;
+	let quotaRefreshRunning = false;
+
+	pi.on("after_provider_response", async (event, ctx) => {
+		try {
+			const reading = quotaHeaders(ctx.model?.provider ?? "", event.headers);
+			if (reading) writeObservedQuota(path.resolve(getAgentDir()), reading);
+		} catch { /* best effort */ }
+	});
+
+	pi.on("agent_settled", async () => {
+		let computedAt: unknown;
+		try { computedAt = JSON.parse(readTextOrEmpty(path.join(getAgentDir(), "state", "quota-snapshot.json"))).computedAt; } catch { /* refresh missing or invalid snapshot */ }
+		if (!shouldRefreshQuota(computedAt, Date.now(), quotaRefreshRunning, !!process.env.PI_LANGFUSE_AGENT_NAME, process.env.H2_WORKFLOW_DISABLE_QUOTA === "1")) return;
+		quotaRefreshRunning = true;
+		execFile("python3", [path.join(pkgRoot, "scripts", "quota.py"), "snapshot", "--refresh", "--json"], { timeout: 30_000, maxBuffer: 2 * 1024 * 1024 }, () => { quotaRefreshRunning = false; });
+	});
 
 	async function maybeAutoSync(ctx: ExtensionContext): Promise<void> {
 		if (disabled || autoSyncRunning) return;
@@ -374,11 +391,15 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (event, ctx) => {
 		if (event.reason === "startup" || event.reason === "reload") {
-			void maybeAutoSync(ctx);
-			if (process.env.H2_WORKFLOW_DISABLE_QUOTA !== "1" && !process.env.PI_LANGFUSE_AGENT_NAME) {
+			void maybeAutoSync(ctx).catch(() => {});
+			if (process.env.H2_WORKFLOW_DISABLE_QUOTA !== "1" && !process.env.PI_LANGFUSE_AGENT_NAME && !quotaRefreshRunning) {
+				quotaRefreshRunning = true;
+				// ctx goes stale once the session ends or reloads, which can happen before these callbacks run.
+				const model = ctx.model;
 				execFile("python3", [path.join(pkgRoot, "scripts", "quota.py"), "snapshot", "--refresh", "--json"], { timeout: 30_000, maxBuffer: 2 * 1024 * 1024 }, (error, stdout) => {
-					if (error || !ctx.model) return;
-					const spec = `model:${ctx.model.provider}/${ctx.model.id}`;
+					quotaRefreshRunning = false;
+					if (error || !model) return;
+					const spec = `model:${model.provider}/${model.id}`;
 					execFile("python3", [path.join(pkgRoot, "scripts", "limits.py"), "check", spec], { timeout: 15_000 }, (checkError, checkOutput) => {
 						if (checkError) return;
 						try {

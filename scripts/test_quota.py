@@ -75,11 +75,48 @@ class QuotaTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).parent, text=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_agy_windows_and_expiry(self):
+        text = 'Gemini\tWeekly Limit Remaining\t70%\t2099-01-01T00:00:00Z\nGemini\tFive Hour Limit Remaining\t8%\t2099-01-01T00:00:00Z'
+        windows = quota.parse_agy_usage(text)['antigravity-gemini']
+        self.assertEqual(windows['5h']['usedRatio'], .92)
+        self.assertEqual(windows['weekly']['usedRatio'], .3)
+
+    def test_expired_previous_window_is_not_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); agent = root / 'agent'; state = agent / 'state'; state.mkdir(parents=True)
+            old = {'usedRatio': .92, 'band': 2, 'bucket': 9, 'source': 'server', 'at': (NOW-timedelta(hours=2)).isoformat(), 'window': '5h', 'resetsAt': (NOW-timedelta(hours=1)).isoformat(), 'windows': {'5h': {'usedRatio': .92, 'resetsAt': (NOW-timedelta(hours=1)).isoformat()}}}
+            (state/'quota-snapshot.json').write_text(json.dumps({'groups': {'antigravity-gemini': old}}))
+            entry = quota.snapshot(True, agent, root, lambda: '', NOW)['groups']['antigravity-gemini']
+            self.assertIsNone(entry['usedRatio'])
+
+    def test_cached_claude_falls_back_when_observation_expires(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'PI_CODING_AGENT_DIR': tmp, 'HOME': tmp}):
+            root = Path(tmp); state = root / 'state'; state.mkdir()
+            now = datetime.now(timezone.utc)
+            (state/'quota-observed.json').write_text(json.dumps({'claude-sub': {'at': now.isoformat(), 'windows': {'5h': {'usedRatio': .92, 'resetsAt': (now + timedelta(seconds=1)).isoformat()}}}}))
+            quota.snapshot(True, root, root, lambda: '', now)
+            with patch('quota.datetime') as clock:
+                clock.now.return_value = now + timedelta(seconds=2)
+                clock.fromisoformat.side_effect = datetime.fromisoformat
+                entry = quota.cached_groups()['claude-sub']
+            self.assertEqual((entry['source'], entry['window'], entry['usedRatio']), ('estimate', 'weekly', 0))
+
+    def test_observed_overlays_cached_snapshot(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'PI_CODING_AGENT_DIR': tmp, 'HOME': tmp}):
+            state = Path(tmp) / 'state'; state.mkdir()
+            now = datetime.now(timezone.utc)
+            (state / 'quota-snapshot.json').write_text(json.dumps({'groups': {'claude-sub': {'band': 0, 'source': 'estimate', 'at': now.isoformat()}}}))
+            (state / 'quota-observed.json').write_text(json.dumps({'claude-sub': {'at': now.isoformat(), 'windows': {'5h': {'usedRatio': .92, 'resetsAt': (now + timedelta(hours=1)).isoformat()}}}}))
+            result = quota.cached_groups()['claude-sub']
+            self.assertEqual((result['window'], result['band'], result['usedRatio']), ('5h', 2, .92))
+
     def test_agy_weekly(self):
         text = (Path(__file__).parent / 'fixtures' / 'agy-usage.txt').read_text()
         result = quota.parse_agy_usage(text)
-        self.assertAlmostEqual(result['antigravity-gemini'][0], .37)
-        self.assertEqual(result['antigravity-claude'], (.03, '2026-12-28T08:37:07Z'))
+        self.assertAlmostEqual(result['antigravity-gemini']['weekly']['usedRatio'], .37)
+        self.assertEqual(result['antigravity-claude']['weekly'], {'usedRatio': .03, 'resetsAt': '2026-12-28T08:37:07Z'})
 
     def test_bands_and_buckets(self):
         for ratio, prev, expected in [(0.599, 0, 0), (.60, 0, 1), (.56, 1, 1), (.549, 1, 0), (.85, 0, 2), (None, 1, 0)]:
@@ -134,6 +171,8 @@ class QuotaTests(unittest.TestCase):
             groups = {'kiro': {'band': 1, 'bucket': 7}}
             path.write_text(json.dumps({'groups': groups}))
             self.assertEqual(quota.cached_groups(), groups)
+            with patch('quota.limits.load_catalog', return_value={}):
+                self.assertEqual(quota.cached_groups(), groups)
 
     def test_cli_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
