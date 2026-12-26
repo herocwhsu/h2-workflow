@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import pathlib
+import json
+import os
+import tempfile
+from unittest.mock import patch
 import subprocess
 import sys
 import unittest
@@ -12,6 +16,43 @@ from host_sync.doctor import diagnose, format_report  # noqa: E402
 
 
 class TestDoctor(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.agent = pathlib.Path(self.tmp.name) / 'agent'
+        self.agent.mkdir()
+        env = patch.dict(os.environ, {'HOME': self.tmp.name, 'PI_CODING_AGENT_DIR': str(self.agent)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_host_configuration_and_package_diagnostics(self):
+        local = pathlib.Path(self.tmp.name) / 'local'
+        local.mkdir()
+        (local / 'package.json').write_text(json.dumps({'name': 'h2-workflow'}))
+        (self.agent / 'settings.json').write_text(json.dumps({'packages': ['git:github.com/herocwhsu/h2-workflow', str(local)]}))
+        (self.agent / 'host-local.json').write_text(json.dumps({'schemaVersion': 2, 'outsideAgents': [], 'kiroGateway': {'mode': 'none'}}))
+        (self.agent / 'h2-workflow-sync-state.json').write_text(json.dumps({'repoDir': str(local)}))
+        report = format_report(diagnose(which=lambda name: '/bin/' + name, platform='darwin', node_version=lambda: (24, 0, 0)))
+        self.assertIn('schemaVersion', report)
+        self.assertIn('host-local.json', report)
+        self.assertIn('none', report)
+        self.assertIn('FAIL', report)
+        self.assertIn('WARN', report)
+
+    def test_v1_host_local_is_a_warning_with_migration_hint(self):
+        (self.agent / 'host-local.json').write_text(json.dumps({'profiles': ['private']}))
+        checks = diagnose(which=lambda name: '/bin/' + name, platform='darwin', node_version=lambda: (24, 0, 0))
+        host_local = next(c for c in checks if c.name == 'host-local')
+        self.assertTrue(host_local.ok)
+        self.assertEqual(host_local.severity, 'WARN')
+        self.assertIn('init --migrate', host_local.detail)
+
+    def test_invalid_host_local_is_reported(self):
+        (self.agent / 'host-local.json').write_text('{')
+        report = format_report(diagnose(which=lambda name: '/bin/' + name, platform='darwin', node_version=lambda: (24, 0, 0)))
+        self.assertIn('FAIL', report)
+        self.assertIn('outside-agents.conf', report)
+
     def test_reports_each_missing_tool_with_what_needs_it(self) -> None:
         present = {"gitleaks", "node", "sandbox-exec"}
         checks = diagnose(which=lambda name: f"/bin/{name}" if name in present else None, platform="darwin",

@@ -60,6 +60,8 @@ class TestUpdateAllScript(unittest.TestCase):
         self.log = self.home / "calls.log"
         for rel, rc in (("sync-host.py", 0), ("bump-external-skills.py", 0), ("kiro-gateway/kiro-gateway.sh", 0), ("kiro-acp/kiro-acp.sh", 0)):
             self.stub(rel, rc)
+        for module in ('host_local.py', 'agentfs.py'):
+            (self.scripts / module).write_text((HERE / module).read_text())
         self.agent = self.home / ".pi" / "agent"
         self.agent.mkdir(parents=True)
 
@@ -123,13 +125,25 @@ class TestUpdateAllScript(unittest.TestCase):
             ["sync-host.py --pull --apply", "bump-external-skills.py", "sync-host.py --apply"],
         )
 
-    def test_legacy_kiro_gateway_state_path_triggers_update(self):
-        legacy = self.home / ".agent-skills-setup"
-        legacy.mkdir()
-        (legacy / "kiro-gateway.state").write_text("x")
+    def test_explicit_kiro_mode_overrides_state(self):
+        config = self.agent / 'host-local.json'
+        config.write_text(json.dumps({'kiroGateway': {'mode': 'local'}}))
         r, calls = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("kiro-gateway/kiro-gateway.sh update", calls)
+        self.assertIn('kiro-gateway/kiro-gateway.sh update', calls)
+        self.log.unlink()
+        (self.agent / 'kiro-gateway.state').write_text('x')
+        config.write_text(json.dumps({'kiroGateway': {'mode': 'none'}}))
+        r, calls = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('kiro-gateway/kiro-gateway.sh update', calls)
+
+    def test_sync_refusal_stops_updates(self):
+        self.stub('sync-host.py', 2)
+        (self.agent / 'kiro-gateway.state').write_text('x')
+        r, calls = self.run_script()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, ['sync-host.py --pull --apply'])
 
     def test_help_strips_comment_prefixes(self):
         r, _ = self.run_script("--help")

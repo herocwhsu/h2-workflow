@@ -1,4 +1,6 @@
-# Host setup, credentials and uninstall
+# Host setup
+
+Run `update-all.sh` from the installed h2-workflow package, not a development checkout. Implicit `sync-host.py --apply` refuses a different checkout; pass `--repo-dir` explicitly to override. Configure `kiroGateway.mode` as `local` only on the gateway host and `none` on others; when omitted, the agent directory's `kiro-gateway.state` determines the mode., credentials and uninstall
 
 Remove h2-workflow's host changes (shell fence, `workflow-env.sh`, Claude/Codex/agy hooks, managed symlinks, sync state). User-owned files such as `settings.json`, `langfuse.env`, and `host-local.json` are kept and listed:
 ```bash

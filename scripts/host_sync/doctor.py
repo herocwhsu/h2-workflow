@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import shutil
@@ -9,6 +10,10 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from typing import Callable, Optional
+
+import agentfs
+
+from .packages import installed_workflow_roots
 
 # Tool, what uses it, and what happens without it.
 TOOLS: tuple[tuple[str, str, str], ...] = (
@@ -39,6 +44,7 @@ class Check:
     ok: bool
     needed_by: str
     detail: str
+    severity: str = ""
 
 
 REPO_DIR = pathlib.Path(__file__).resolve().parents[2]
@@ -49,6 +55,7 @@ def diagnose(
     platform: str = sys.platform,
     repo_dir: pathlib.Path = REPO_DIR,
     node_version: Callable[[], Optional[tuple[int, ...]]] = probe_node_version,
+    agent_dir: Optional[pathlib.Path] = None,
 ) -> list[Check]:
     def find(name: str) -> Optional[str]:
         # The typecheck also uses a tsc installed into this checkout.
@@ -71,13 +78,48 @@ def diagnose(
         found = which("sandbox-exec")
         sandbox = Check("sandbox", found is not None, "read-only reviewers, outside_agent allowExec",
                         found or "sandbox-exec not found; reviewers run without bash")
-    return [*checks, sandbox]
+    agent_dir = agent_dir or agentfs.agent_dir()
+    config_path = agent_dir / 'host-local.json'
+    try:
+        config = json.loads(config_path.read_text(encoding='utf-8'))
+        if not isinstance(config, dict):
+            raise ValueError('expected an object')
+        version = config.get('schemaVersion')
+        if version == 2:
+            config_check = Check('host-local', True, 'host-local.json', 'host-local.json parsed; schemaVersion=2')
+        elif version in (None, 1):
+            config_check = Check('host-local', True, 'host-local.json', 'host-local.json v1; run: outside-agent.sh init --migrate', 'WARN')
+        else:
+            config_check = Check('host-local', False, 'host-local.json', f'host-local.json unknown schemaVersion={version}', 'FAIL')
+    except FileNotFoundError:
+        config = {}
+        config_check = Check('host-local', True, 'host-local.json', 'host-local.json absent; using legacy defaults')
+    except (OSError, UnicodeError, ValueError) as exc:
+        config = {}
+        config_check = Check('host-local', False, 'host-local.json', f'host-local.json parse error: {exc}', 'FAIL')
+    source = 'host-local.json' if 'outsideAgents' in config else 'outside-agents.conf (legacy)'
+    gateway = config.get('kiroGateway')
+    mode = gateway.get('mode') if isinstance(gateway, dict) else None
+    if mode not in ('local', 'none'):
+        mode = 'local' if (agent_dir / 'kiro-gateway.state').exists() else 'none'
+    roots = installed_workflow_roots(agent_dir)
+    duplicate = len(roots) > 1
+    extra = [config_check, Check('outsideAgents', True, '', source), Check('kiro mode', True, '', mode),
+             Check('packages', not duplicate, 'settings.json', 'duplicate h2-workflow package entries' if duplicate else 'no duplicate h2-workflow entries', 'FAIL' if duplicate else '')]
+    try:
+        state = json.loads((agent_dir / 'h2-workflow-sync-state.json').read_text(encoding='utf-8'))
+        state_repo = state.get('repoDir')
+        if roots and isinstance(state_repo, str) and pathlib.Path(state_repo).resolve() != roots[0]:
+            extra.append(Check('sync-state', True, '', f'repoDir {state_repo} differs from installed package {roots[0]}', 'WARN'))
+    except (OSError, ValueError, AttributeError):
+        pass
+    return [*checks, sandbox, *extra]
 
 
 def format_report(checks: list[Check]) -> str:
     width = max(len(c.name) for c in checks)
     lines = [
-        f"{'ok' if c.ok else 'MISSING':<8} {c.name:<{width}}  {c.detail}" + ("" if c.ok else f"  [{c.needed_by}]")
+        f"{c.severity or ('ok' if c.ok else 'MISSING'):<8} {c.name:<{width}}  {c.detail}" + ("" if c.ok else f"  [{c.needed_by}]")
         for c in checks
     ]
     return "\n".join(lines)

@@ -25,6 +25,33 @@ def normalize_pkg_id(spec: str) -> str:
     return s
 
 
+def installed_workflow_roots(agent_dir: pathlib.Path) -> list[pathlib.Path]:
+    try:
+        settings = json.loads((agent_dir / 'settings.json').read_text(encoding='utf-8'))
+        packages = settings.get('packages', [])
+        if not isinstance(packages, list):
+            return []
+    except (OSError, ValueError, AttributeError):
+        return []
+    roots = []
+    for item in packages:
+        spec = item if isinstance(item, str) else item.get('source') if isinstance(item, dict) else None
+        if not isinstance(spec, str):
+            continue
+        if normalize_pkg_id(spec) == 'git:github.com/herocwhsu/h2-workflow':
+            roots.append((agent_dir / 'git/github.com/herocwhsu/h2-workflow').resolve())
+        elif not spec.startswith(('git:', 'npm:', 'http:', 'https:')):
+            root = pathlib.Path(spec).expanduser()
+            if not root.is_absolute():
+                root = agent_dir / root
+            try:
+                if json.loads((root / 'package.json').read_text(encoding='utf-8')).get('name') == 'h2-workflow':
+                    roots.append(root.resolve())
+            except (OSError, ValueError, AttributeError):
+                pass
+    return roots
+
+
 def reconcile_packages(
     pi_agent_dir: pathlib.Path,
     desired_packages: list[str],

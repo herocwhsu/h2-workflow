@@ -46,7 +46,7 @@ if [[ "$CHECK_ONLY" -eq 0 && "$UNINSTALL" -eq 0 ]]; then
   SYNC_ARGS=("--apply" ${SYNC_ARGS[@]+"${SYNC_ARGS[@]}"})
 fi
 
-python3 "$REPO_DIR/scripts/sync-host.py" ${SYNC_ARGS[@]+"${SYNC_ARGS[@]}"}
+python3 "$REPO_DIR/scripts/sync-host.py" --repo-dir "$REPO_DIR" ${SYNC_ARGS[@]+"${SYNC_ARGS[@]}"}
 
 if [[ "$CHECK_ONLY" -eq 1 || "$UNINSTALL" -eq 1 ]]; then
   if [[ "$UNINSTALL" -eq 1 && "$CHECK_ONLY" -eq 0 ]] && command -v pi >/dev/null 2>&1; then

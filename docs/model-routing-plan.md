@@ -132,6 +132,8 @@ Tests:
 
 Phase 5a — done: v2 reader and outside-agent selection, detection and migration.
 
+Phase 5b — done: gateway mode gating, installed-package sync guard, and host configuration diagnostics.
+
 - Declares allowed harnesses, providers, outside agents and `kiroGateway.mode`, plus a `detected` cache that never enables anything on its own.
 - Migrate `outside-agents.conf`, which stays readable for one release.
 - Gate `kiro-provider.ts` and `update-all.sh` on `kiroGateway.mode`.

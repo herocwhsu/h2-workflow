@@ -114,7 +114,8 @@ if [[ $CHECK -eq 1 ]]; then
   echo "==> versions"; show_version_table
   echo "(preview only: Pi packages, kiro-gateway and kiro-acp were not touched)"
 else
-  step "pull and sync host" python3 "$HERE/sync-host.py" --pull --apply
+  echo "==> pull and sync host"
+  python3 "$HERE/sync-host.py" --pull --apply || { rc=$?; echo "!! pull and sync host failed" >&2; exit "$rc"; }
   if [[ $BUMP -eq 1 ]]; then
     step "bump external skills" python3 "$HERE/bump-external-skills.py"
     step "sync bumped external skills" python3 "$HERE/sync-host.py" --apply
@@ -134,7 +135,7 @@ else
     echo "-- after:"; cli_versions
     step "permission tests" bash -c 'cd "$1" && python3 -m unittest test_outside_agent_permissions test_outside_agent_sandbox' _ "$HERE"
   fi
-  if [[ -f "${KIRO_GATEWAY_STATE_FILE:-$AGENT_DIR/kiro-gateway.state}" || -f "$HOME/.agent-skills-setup/kiro-gateway.state" ]]; then
+  if [[ "$(PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" python3 -c 'import host_local; print(host_local.kiro_mode())')" == local ]]; then
     step "update kiro-gateway" bash "$HERE/kiro-gateway/kiro-gateway.sh" update
   else
     echo "-- kiro-gateway not installed; skipping"

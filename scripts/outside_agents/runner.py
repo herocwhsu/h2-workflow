@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import threading
+import host_local
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,8 @@ def precheck(
             return "kiro proxy key not found"
         return None
     if KINDS[name].group == "kiro":
+        if host_local.kiro_mode() != "local":
+            return "kiroGateway.mode is not local"
         # The HTTP probe takes milliseconds; check it before paying for an interactive shell.
         if not _gateway_up():
             return "kiro-gateway not answering"

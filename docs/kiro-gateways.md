@@ -1,5 +1,7 @@
 # Kiro gateways: install, update, uninstall
 
+Only the gateway host should set `kiroGateway.mode` to `local` in `host-local.json`; set it to `none` elsewhere. Without an explicit mode, the agent directory's `kiro-gateway.state` selects `local`, otherwise `none`. Provider registration, outside-agent probes and gateway updates require `local`. This setting does not control kiro-acp.
+
 | | `:7788` gateway (`scripts/kiro-gateway/kiro-gateway.sh`) | `:7789` ACP bridge (`scripts/kiro-acp/kiro-acp.sh`) |
 |---|---|---|
 | Runs as | Docker container `kiro-gateway` | background `uv run main.py` in `~/.pi/agent/kiro-acp` |

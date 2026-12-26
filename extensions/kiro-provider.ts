@@ -13,10 +13,10 @@
 
 import { execFileSync, execSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ProviderConfig } from "@earendil-works/pi-coding-agent";
+import { kiroMode } from "./lib/kiro-mode.ts";
 import { keyResolves } from "./lib/kiro-key.ts";
 
 interface CatalogFile {
@@ -42,7 +42,7 @@ function commandExists(cmd: string): boolean {
 }
 
 function kiroAgentDir(): string {
-	return process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+	return getAgentDir();
 }
 
 export function detectKiroKeyExpr(mode = process.env.PI_KIRO_KEY_MODE || "auto"): string {
@@ -94,6 +94,10 @@ export function loadCatalogProviders(pkgRoot: string): Record<string, ProviderCo
 export default function (pi: ExtensionAPI) {
 	if (process.env.H2_WORKFLOW_DISABLE_KIRO_PROVIDER === "1") return;
 
+	const agentDir = getAgentDir();
+	let hostConfig = "";
+	try { hostConfig = fs.readFileSync(path.join(agentDir, "host-local.json"), "utf-8"); } catch {}
+	const local = kiroMode(hostConfig, fs.existsSync(path.join(agentDir, "kiro-gateway.state"))) === "local";
 	const pkgRoot = getPackageRoot();
 	const providers = loadCatalogProviders(pkgRoot);
 	const keyExpr = detectKiroKeyExpr();
@@ -110,7 +114,7 @@ export default function (pi: ExtensionAPI) {
 
 	for (const [providerName, rawConfig] of Object.entries(providers)) {
 		if (!rawConfig || typeof rawConfig !== "object") continue;
-		if (rawConfig.apiKey === "__KIRO_API_KEY_EXPR__" && !kiroKeyUsable()) {
+		if (rawConfig.apiKey === "__KIRO_API_KEY_EXPR__" && (!local || !kiroKeyUsable())) {
 			unusable.push(providerName);
 			continue;
 		}

@@ -91,6 +91,34 @@ class TestSyncHost(unittest.TestCase):
         )
         return home
 
+    def test_cli_refuses_dev_checkout_unless_explicit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            agent = home / '.pi' / 'agent'
+            installed = (agent / 'git/github.com/herocwhsu/h2-workflow').resolve()
+            (agent / 'settings.json').write_text(json.dumps({'packages': ['git:github.com/herocwhsu/h2-workflow']}))
+            state = agent / 'h2-workflow-sync-state.json'
+            state.write_text('unchanged')
+            env = dict(os.environ, HOME=str(home), PI_CODING_AGENT_DIR=str(agent))
+            cmd = [sys.executable, str(SCRIPT_PATH), '--apply', '--skip-models', '--skip-env', '--skip-shell-rc', '--skip-hooks', '--skip-packages']
+            refused = subprocess.run(cmd, env=env, text=True, capture_output=True)
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn(f'not the installed h2-workflow package ({installed})', refused.stderr)
+            self.assertEqual(state.read_text(), 'unchanged')
+            allowed = subprocess.run(cmd + ['--repo-dir', str(REPO_DIR)], env=env, text=True, capture_output=True)
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_cli_allows_missing_or_matching_local_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            agent = home / '.pi' / 'agent'
+            env = dict(os.environ, HOME=str(home), PI_CODING_AGENT_DIR=str(agent))
+            cmd = [sys.executable, str(SCRIPT_PATH), '--apply', '--skip-models', '--skip-env', '--skip-shell-rc', '--skip-hooks', '--skip-packages']
+            for packages in ([], [str(REPO_DIR)]):
+                (agent / 'settings.json').write_text(json.dumps({'packages': packages}))
+                result = subprocess.run(cmd, env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_fresh_apply_reconciles_all_targets_and_second_apply_is_noop(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = self._make_fake_home(tmp)

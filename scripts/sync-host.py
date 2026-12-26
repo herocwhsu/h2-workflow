@@ -37,6 +37,8 @@ from host_sync import (  # noqa: E402
     uninstall_host,
 )
 from host_sync.doctor import diagnose, format_report  # noqa: E402
+from host_sync.packages import installed_workflow_roots  # noqa: E402
+import agentfs  # noqa: E402
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -46,7 +48,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     mode_group.add_argument("--check", action="store_true", help="Dry-run; report pending changes only")
     parser.add_argument("--uninstall", action="store_true", help="Remove the shell fence, workflow-env.sh, CLI hooks, and managed symlinks (add --check to preview)")
     parser.add_argument("--pull", action="store_true", help="Pull latest h2-workflow before applying")
-    parser.add_argument("--repo-dir", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parent.parent)
+    parser.add_argument("--repo-dir", type=pathlib.Path, default=None)
     parser.add_argument("--home", type=pathlib.Path, default=None)
     parser.add_argument("--pi-agent-dir", type=pathlib.Path, default=None)
     parser.add_argument("--shell-rc", type=pathlib.Path, default=None)
@@ -64,8 +66,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--doctor", action="store_true", help="List optional tools the hooks need that this host lacks; exit 1 if any")
     args = parser.parse_args(argv)
 
+    explicit_repo = args.repo_dir is not None
+    args.repo_dir = args.repo_dir or pathlib.Path(__file__).resolve().parent.parent
+    agent_dir = args.pi_agent_dir or agentfs.agent_dir(args.home)
+    roots = installed_workflow_roots(agent_dir)
+    if not explicit_repo and roots and args.repo_dir.resolve() != roots[0]:
+        msg = (f'this checkout ({args.repo_dir.resolve()}) is not the installed h2-workflow package ({roots[0]}); '
+               f'run {roots[0]}/scripts/update-all.sh or pass --repo-dir explicitly')
+        if not args.check and not args.doctor and not args.uninstall:
+            print(msg, file=sys.stderr)
+            return 2
+        print(f'[sync-host] WARN: {msg}', file=sys.stderr)
+
     if args.doctor:
-        checks = diagnose()
+        checks = diagnose(agent_dir=agent_dir)
         if args.json:
             print(json.dumps([c.__dict__ for c in checks], indent=2))
         else:
