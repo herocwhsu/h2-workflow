@@ -17,7 +17,11 @@ Handover list for the next session. Remove an item when it is done.
 
 ## Next improvements (ranked)
 
-0. **Model routing and host capability** — quota-aware ranking for every provider, one model ladder, `host-local.json` v2, `pi` outside-agent runner. Plan and phases: [model-routing-plan.md](model-routing-plan.md).
+0. **Model routing rollout** (Phases 1–6 done, see [model-routing-plan.md](model-routing-plan.md)):
+   - Other hosts: run the installed copy's `scripts/update-all.sh`, then `outside-agent.sh init --migrate`; check `sync-host.py --doctor`.
+   - The kiro host: set `"kiroGateway": {"mode": "local"}` in its `host-local.json` (the state-file fallback also works).
+   - Claude quota is a local estimate (`quotaPolicy.estimates.claude-sub.weeklyBudgetUsd` 290); calibrate with `host-local.json` `quota.claude-sub.calibration` after reading `/usage`.
+   - After about a week of startup warnings, decide whether the main session should switch model automatically.
 1. **Shared hooks, remaining gaps** (the cut-over of hangar and atelier is done, see [hooks.md](hooks.md)):
    - **hangar `grype-scan.sh` (done, merged 2026-12-20):** the agent only commits; the job checks a fresh clone of the committed HEAD with a pre-run copy of these hooks and pushes (`scripts/jobs/gated-push-lib.sh`). Watch the first real run (07:30): the ntfy report ends with a "Shipping:" block; a held commit is a patch under `~/hangar-logs/agent-patches`. Known limits: the agent can still read the job's secret files and `curl` anywhere, and a held run repeats daily.
    - Codex and agy hook timeouts are unmeasured (Claude Code accepts at least 1500 s); `GLOBAL_STOP_TIMEOUT` is 300 for all three. (`codex` 0.180.0 is installed and logged in on this host since 2026-12-26, so Codex can be measured here.)
