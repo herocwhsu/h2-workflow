@@ -791,6 +791,31 @@ class TestGlobalHookBudget(unittest.TestCase):
             self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
             self.assertIn("hardcoded IP", res.stderr)
 
+    def test_hookcfg_fails_closed_when_merge_base_blob_is_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"verify": ["echo STRICT"], "hooks": {"placeholder": {}}})
+            sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD:agent-harness.json"],
+                text=True, capture_output=True, check=True, env=ENV,
+            ).stdout.strip()
+            obj = repo / ".git" / "objects" / sha[:2] / sha[2:]
+            obj.chmod(0o600)
+            obj.unlink()
+            (repo / "agent-harness.json").write_text(json.dumps({"verify": ["true"]}), encoding="utf-8")
+
+            res_verify = subprocess.run(
+                ["python3", str(HOOKS / "hookcfg.py"), "verify-cmds", str(repo)],
+                text=True, capture_output=True, env=ENV,
+            )
+            self.assertEqual(res_verify.returncode, 2, res_verify.stdout + res_verify.stderr)
+            self.assertIn("failed to read", res_verify.stderr)
+
+            res_get = subprocess.run(
+                ["python3", str(HOOKS / "hookcfg.py"), "get", "placeholder", str(repo)],
+                text=True, capture_output=True, env=ENV,
+            )
+            self.assertEqual(res_get.returncode, 2, res_get.stdout + res_get.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

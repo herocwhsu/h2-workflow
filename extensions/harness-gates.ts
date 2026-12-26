@@ -19,6 +19,7 @@
  *   /gates [status | on | off | run]
  */
 
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,7 +48,9 @@ async function runVerifySuite(
 	signal?: AbortSignal,
 ): Promise<{ ok: boolean; failedCmd?: string; exitCode?: number; output?: string; warnings?: string[] }> {
 	const warnings: string[] = [];
-	let commands = Array.isArray(harness.config.verify) ? harness.config.verify.filter(Boolean) : [];
+	// Trusted verify list (from merge-base when available) determines whether bundled security scans are already covered.
+	const trustedVerify = Array.isArray(harness.config.verify) ? harness.config.verify.filter(Boolean) : [];
+	let commands = trustedVerify;
 	// The merge-base list plus what the turn added (hookcfg.py verify-cmds), so a turn cannot drop the
 	// commands it must pass by editing agent-harness.json. Same rule as the Stop hooks.
 	const hookcfg = path.join(HOOKS_DIR, "hookcfg.py");
@@ -71,7 +74,7 @@ async function runVerifySuite(
 		}
 	}
 
-	const alreadyRunsSemgrep = commands.some((cmd) => /\bsemgrep\b/.test(cmd));
+	const alreadyRunsSemgrep = trustedVerify.some((cmd) => /\bsemgrep\b/.test(cmd));
 	if (!alreadyRunsSemgrep && harness.config.semgrep && harness.config.semgrep.enabled !== false) {
 		const bundledSemgrep = path.join(HOOKS_DIR, "semgrep-runner.sh");
 		if (fs.existsSync(bundledSemgrep)) {
@@ -108,7 +111,7 @@ async function runVerifySuite(
 		}
 	}
 
-	const alreadyScansSecrets = commands.some((cmd) => /\b(gitleaks|secret-scan\.sh)\b/.test(cmd));
+	const alreadyScansSecrets = trustedVerify.some((cmd) => /\b(gitleaks|secret-scan\.sh)\b/.test(cmd));
 	if (!alreadyScansSecrets) {
 		const bundledSecretScan = path.join(HOOKS_DIR, "secret-scan.sh");
 		if (fs.existsSync(bundledSecretScan)) {
@@ -132,8 +135,21 @@ export default function (pi: ExtensionAPI) {
 		process.env.H2_WORKFLOW_DISABLE_GATES === "1" ? false : null;
 	let editedThisRun = false;
 	let editedShellFiles = new Set<string>();
-	let pendingPlaceholderFailures = new Map<string, { exitCode: number; output: string }>();
+	let pendingPlaceholderFailures = new Map<string, { exitCode: number; output: string; diffBase: string }>();
 	let retriesThisRun = 0;
+
+	const captureDiffBase = (dir: string): string => {
+		try {
+			const sha = execFileSync("git", ["-C", dir, "rev-parse", "--verify", "-q", "HEAD"], {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+				timeout: 5000,
+			}).trim();
+			return sha || "__UNBORN__";
+		} catch {
+			return "__UNBORN__";
+		}
+	};
 
 	const isEnabledFor = (res: HarnessResolution): boolean => {
 		if (enabledOverride !== null) return enabledOverride;
@@ -158,7 +174,7 @@ export default function (pi: ExtensionAPI) {
 	const resetRunState = () => {
 		editedThisRun = false;
 		editedShellFiles = new Set<string>();
-		pendingPlaceholderFailures = new Map<string, { exitCode: number; output: string }>();
+		pendingPlaceholderFailures = new Map<string, { exitCode: number; output: string; diffBase: string }>();
 		retriesThisRun = 0;
 	};
 
@@ -197,15 +213,20 @@ export default function (pi: ExtensionAPI) {
 
 			const bundledPlaceholderGuard = path.join(HOOKS_DIR, "placeholder-guard.sh");
 			if (!fs.existsSync(bundledPlaceholderGuard) || !fs.existsSync(resolved)) return;
+			const priorFailure = pendingPlaceholderFailures.get(resolved);
+			const diffBase = priorFailure?.diffBase ?? captureDiffBase(path.dirname(resolved));
 			const guard = await runCommandArgv("bash", [bundledPlaceholderGuard], {
 				cwd: ctx.cwd,
 				timeoutMs: 15_000,
 				signal: ctx.signal,
 				maxOutputChars: MAX_OUTPUT_CHARS,
-				input: JSON.stringify({ tool_input: { file_path: resolved } }),
+				input: JSON.stringify({
+					tool_input: { file_path: resolved },
+					...(priorFailure ? { diff_base: diffBase } : {}),
+				}),
 			});
 			if (!guard.ok) {
-				pendingPlaceholderFailures.set(resolved, { exitCode: guard.exitCode, output: guard.output });
+				pendingPlaceholderFailures.set(resolved, { exitCode: guard.exitCode, output: guard.output, diffBase });
 				pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
 					gate: "placeholder_guard",
 					passed: false,
@@ -282,7 +303,46 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
-		// Block settling if any YAML edit failed placeholder-guard.sh (checked at edit time, before any commit).
+		// Re-check pending YAML placeholder failures on disk against the pre-commit diffBase
+		// (so fixing/deleting via bash clears them, while merely committing unfixed YAML cannot).
+		if (pendingPlaceholderFailures.size > 0) {
+			const bundledPlaceholderGuard = path.join(HOOKS_DIR, "placeholder-guard.sh");
+			for (const [failedYaml, prior] of [...pendingPlaceholderFailures.entries()]) {
+				if (!fs.existsSync(failedYaml)) {
+					pendingPlaceholderFailures.delete(failedYaml);
+					continue;
+				}
+				if (fs.existsSync(bundledPlaceholderGuard)) {
+					const guard = await runCommandArgv("bash", [bundledPlaceholderGuard], {
+						cwd: ctx.cwd,
+						timeoutMs: 15_000,
+						signal: ctx.signal,
+						maxOutputChars: MAX_OUTPUT_CHARS,
+						input: JSON.stringify({
+							tool_input: { file_path: failedYaml },
+							diff_base: prior.diffBase,
+						}),
+					});
+					if (guard.ok) {
+						pendingPlaceholderFailures.delete(failedYaml);
+						pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
+							gate: "placeholder_guard",
+							passed: true,
+							exitCode: 0,
+							command: `placeholder-guard.sh ${path.basename(failedYaml)}`,
+						} satisfies GateResultEvent);
+					} else {
+						pendingPlaceholderFailures.set(failedYaml, {
+							exitCode: guard.exitCode,
+							output: guard.output,
+							diffBase: prior.diffBase,
+						});
+					}
+				}
+			}
+		}
+
+		// Block settling if any YAML edit still fails placeholder-guard.sh.
 		if (pendingPlaceholderFailures.size > 0 && retriesThisRun < MAX_GATE_RETRIES) {
 			const [failedYaml, failure] = pendingPlaceholderFailures.entries().next().value!;
 			retriesThisRun += 1;

@@ -35,29 +35,40 @@ if [[ -L "$HARNESS_FILE" ]]; then
   exit 2
 fi
 
-HARNESS_BASE="$(python3 "$HERE/hookcfg.py" base "$REPO_ROOT" 2>/dev/null || true)"
+base_rc=0
+HARNESS_BASE="$(python3 "$HERE/hookcfg.py" base "$REPO_ROOT" 2>/dev/null)" || base_rc=$?
+if [[ "$base_rc" -ne 0 ]]; then
+  echo "semgrep-runner: failed to resolve git merge-base via hookcfg.py (rc=$base_rc)" >&2
+  exit 2
+fi
 if [[ -n "$HARNESS_BASE" ]]; then
-  tree_entry="$(git -C "$REPO_ROOT" ls-tree "$HARNESS_BASE" -- agent-harness.json 2>/dev/null || true)"
+  ls_rc=0
+  tree_entry="$(git -C "$REPO_ROOT" ls-tree "$HARNESS_BASE" -- agent-harness.json 2>/dev/null)" || ls_rc=$?
+  if [[ "$ls_rc" -ne 0 ]]; then
+    echo "semgrep-runner: failed to inspect agent-harness.json at merge-base (rc=$ls_rc)" >&2
+    exit 2
+  fi
   if [[ "$tree_entry" == 120000* ]]; then
     echo "semgrep-runner: agent-harness.json must not be a symlink" >&2
     exit 2
   fi
-  BASE_HARNESS_TMP="$(mktemp)"
-  rc=0
-  python3 "$HERE/hookcfg.py" show "$REPO_ROOT" agent-harness.json > "$BASE_HARNESS_TMP" 2>/dev/null || rc=$?
-  if [[ "$rc" -eq 0 ]]; then
-    HARNESS_FILE="$BASE_HARNESS_TMP"
-    HARNESS_TMP="$BASE_HARNESS_TMP"
-  elif [[ "$rc" -eq 1 ]]; then
-    rm -f "$BASE_HARNESS_TMP"
+  if [[ -z "$tree_entry" ]]; then
     if [[ ! -f "$HARNESS_FILE" ]]; then
       echo "  SKIP  no agent-harness.json in $REPO_ROOT"
       exit 0
     fi
   else
-    rm -f "$BASE_HARNESS_TMP"
-    echo "semgrep-runner: failed to read agent-harness.json at merge-base (rc=$rc)" >&2
-    exit 2
+    BASE_HARNESS_TMP="$(mktemp)"
+    rc=0
+    python3 "$HERE/hookcfg.py" show "$REPO_ROOT" agent-harness.json > "$BASE_HARNESS_TMP" 2>/dev/null || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      HARNESS_FILE="$BASE_HARNESS_TMP"
+      HARNESS_TMP="$BASE_HARNESS_TMP"
+    else
+      rm -f "$BASE_HARNESS_TMP"
+      echo "semgrep-runner: failed to read agent-harness.json at merge-base (rc=$rc)" >&2
+      exit 2
+    fi
   fi
 else
   if [[ ! -f "$HARNESS_FILE" ]]; then

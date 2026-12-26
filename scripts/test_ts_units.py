@@ -53,6 +53,8 @@ class TestAgainstInstalledPi(unittest.TestCase):
             self.skipTest("the Pi install's node_modules not found")
         root = pathlib.Path(tmp)
         (root / "extensions").symlink_to(EXTENSIONS)
+        (root / "hooks").symlink_to(REPO_ROOT / "hooks")
+        (root / "templates").symlink_to(REPO_ROOT / "templates")
         (root / "node_modules").symlink_to(nm)
         (root / "package.json").symlink_to(REPO_ROOT / "package.json")
         return root

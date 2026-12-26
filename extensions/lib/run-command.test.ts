@@ -62,3 +62,18 @@ test("runCommandArgv bypasses shell expansion and separates stdout when requeste
 	assert.equal(r.ok, true);
 	assert.equal(r.stdout, literal);
 });
+
+test("pre-aborted AbortSignal short-circuits without spawning the child", async () => {
+	const ac = new AbortController();
+	ac.abort();
+	const r = await runCommandArgv("/nonexistent-h2-test-binary-should-not-spawn", [], {
+		cwd: here,
+		timeoutMs: 5000,
+		signal: ac.signal,
+		separateStdout: true,
+	});
+	assert.equal(r.ok, false);
+	assert.equal(r.timedOut, false);
+	assert.equal(r.stdout, "");
+	assert.equal(r.output, "", "pre-aborted signal must short-circuit before spawn() (no ENOENT error)");
+});

@@ -132,21 +132,27 @@ export function resolveRepoHarness(cwd: string, hookcfgPath = DEFAULT_HOOKCFG_PA
 			return readWorkingTreeHarness(workingCopy, repoRoot);
 		}
 
+		let tree = "";
 		try {
-			const tree = execFileSync("git", ["ls-tree", base, "--", "agent-harness.json"], {
+			tree = execFileSync("git", ["ls-tree", base, "--", "agent-harness.json"], {
 				cwd: repoRoot,
 				encoding: "utf8",
 				stdio: ["ignore", "pipe", "ignore"],
 				timeout: 5000,
-			});
-			if (tree.startsWith("120000")) {
-				return { status: "error", reason: "agent-harness.json must not be a symlink at merge-base" };
-			}
+			}).trim();
 		} catch (err) {
 			return {
 				status: "error",
 				reason: `failed to inspect agent-harness.json at merge-base: ${err instanceof Error ? err.message : String(err)}`,
 			};
+		}
+
+		if (tree.startsWith("120000")) {
+			return { status: "error", reason: "agent-harness.json must not be a symlink at merge-base" };
+		}
+		if (!tree) {
+			// Absent at merge-base: fall back to repo-root working copy only (never parent directories).
+			return readWorkingTreeHarness(workingCopy, repoRoot);
 		}
 
 		let raw = "";
@@ -158,10 +164,6 @@ export function resolveRepoHarness(cwd: string, hookcfgPath = DEFAULT_HOOKCFG_PA
 				timeout: 5000,
 			});
 		} catch (err) {
-			const status = (err as { status?: number | null })?.status;
-			// Exit 1 from `hookcfg.py show` means the file is absent at merge-base:
-			// fall back to repo-root working copy only (never parent directories).
-			if (status === 1) return readWorkingTreeHarness(workingCopy, repoRoot);
 			return {
 				status: "error",
 				reason: `failed to read agent-harness.json at merge-base: ${err instanceof Error ? err.message : String(err)}`,

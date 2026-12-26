@@ -28,6 +28,15 @@ export function runCommandArgv(
 	args: string[],
 	opts: RunCommandOptions,
 ): Promise<CommandResult> {
+	if (opts.signal?.aborted) {
+		return Promise.resolve({
+			ok: false,
+			exitCode: 1,
+			output: "",
+			...(opts.separateStdout ? { stdout: "" } : {}),
+			timedOut: false,
+		});
+	}
 	const cap = opts.maxOutputChars ?? 5000;
 	return new Promise((resolve) => {
 		const proc = spawn(command, args, {
@@ -55,7 +64,9 @@ export function runCommandArgv(
 		let killTimer: NodeJS.Timeout | undefined;
 		const stop = () => {
 			killProcessTree(proc, "SIGTERM");
-			killTimer = setTimeout(() => killProcessTree(proc, "SIGKILL"), GRACE_MS);
+			if (!killTimer) {
+				killTimer = setTimeout(() => killProcessTree(proc, "SIGKILL"), GRACE_MS);
+			}
 		};
 		const timer = setTimeout(() => {
 			timedOut = true;
@@ -63,7 +74,6 @@ export function runCommandArgv(
 		}, opts.timeoutMs);
 		const onAbort = () => stop();
 		opts.signal?.addEventListener("abort", onAbort, { once: true });
-		if (opts.signal?.aborted) onAbort();
 
 		const finish = (exitCode: number, extra = "") => {
 			if (settled) return;

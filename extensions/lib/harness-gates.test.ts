@@ -171,3 +171,25 @@ test("placeholder-guard runs via runCommandArgv stdin and flags hardcoded IPs in
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}
 });
+
+test("resolveRepoHarness fails closed when merge-base lists agent-harness.json but its blob is unreadable", () => {
+	const { tmp, repo } = makePushedRepo({ verify: ["echo STRICT"] });
+	try {
+		// Find the committed blob SHA for agent-harness.json and remove it from .git/objects
+		const blobSha = execFileSync("git", ["rev-parse", "HEAD:agent-harness.json"], {
+			cwd: repo,
+			encoding: "utf8",
+			env: GIT_ENV,
+		}).trim();
+		const objPath = path.join(repo, ".git", "objects", blobSha.slice(0, 2), blobSha.slice(2));
+		fs.chmodSync(objPath, 0o600);
+		fs.unlinkSync(objPath);
+
+		// Weaken the working-tree copy; resolver must NOT fall back to it
+		fs.writeFileSync(path.join(repo, "agent-harness.json"), JSON.stringify({ verify: ["true"] }), "utf8");
+		const res = resolveRepoHarness(repo);
+		assert.equal(res.status, "error", `expected fail-closed error, got ${JSON.stringify(res)}`);
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});

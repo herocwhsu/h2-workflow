@@ -89,11 +89,20 @@ def configs(repo: pathlib.Path):
     base = merge_base(repo)
     old = None
     if base:
-        tree = git(repo, "ls-tree", base, "--", "agent-harness.json").stdout
+        ls = git(repo, "ls-tree", base, "--", "agent-harness.json")
+        if ls.returncode != 0:
+            raise ConfigError(
+                f"failed to inspect agent-harness.json at the merge-base: {ls.stderr.strip() or ls.returncode}"
+            )
+        tree = ls.stdout.strip()
         if tree.startswith("120000"):
             raise ConfigError("agent-harness.json must not be a symlink")
-        shown = git(repo, "show", f"{base}:agent-harness.json")
-        if shown.returncode == 0:
+        if tree:
+            shown = git(repo, "show", f"{base}:agent-harness.json")
+            if shown.returncode != 0:
+                raise ConfigError(
+                    f"failed to read agent-harness.json at the merge-base: {shown.stderr.strip() or shown.returncode}"
+                )
             old = parse(shown.stdout, "agent-harness.json at the merge-base")
     return work, old, base
 

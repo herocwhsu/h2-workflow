@@ -444,6 +444,49 @@ class TestSemgrepRunnerHardening(unittest.TestCase):
             self.assertEqual(res_base.returncode, 2, res_base.stdout + res_base.stderr)
             self.assertIn("symlink", res_base.stderr)
 
+    def test_unreadable_merge_base_blob_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._repo(td, {})
+            sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD:agent-harness.json"],
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout.strip()
+            obj = repo / ".git" / "objects" / sha[:2] / sha[2:]
+            obj.chmod(0o600)
+            obj.unlink()
+            # Delete working copy so fail-open would print SKIP and exit 0
+            (repo / "agent-harness.json").unlink()
+            res = _dry_run(repo)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("failed to read", res.stderr)
+
+    def test_hookcfg_base_failure_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._repo(td, {})
+            # Point python3 to a wrapper that fails `hookcfg.py base` so `|| true` would fail open
+            fake_bin = pathlib.Path(td) / "bin"
+            fake_bin.mkdir()
+            real_py = shutil.which("python3")
+            wrapper = fake_bin / "python3"
+            wrapper.write_text(
+                f"#!/usr/bin/env bash\n"
+                f'if [[ "$*" == *"hookcfg.py base"* ]]; then exit 9; fi\n'
+                f'exec "{real_py}" "$@"\n',
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            res = subprocess.run(
+                ["bash", str(RUNNER), "--dry-run", str(repo)],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("merge-base", res.stderr)
+
 
 @unittest.skipUnless(shutil.which("semgrep"), "semgrep not installed")
 class TestSemgrepRunnerToolErrors(unittest.TestCase):
