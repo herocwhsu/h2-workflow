@@ -49,6 +49,20 @@ export function parseQuotaOutput(stdout: string | undefined): Record<string, Quo
 	} catch { return {}; }
 }
 
+/** Orders model specs by a `check` output: blocked last, then by quota band, then bucket among healthy ones. */
+export function rankByQuota(specs: string[], stdout: string | undefined): string[] {
+	const blocked = parseCheckOutput(stdout);
+	const quota = parseQuotaOutput(stdout);
+	const key = (spec: string) => {
+		const { band, bucket } = quota[spec] ?? { band: 0, bucket: 5 };
+		return [spec in blocked ? 1 : 0, band, band === 0 ? bucket : 0];
+	};
+	return [...specs].sort((a, b) => {
+		const [x, y] = [key(a), key(b)];
+		return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+	});
+}
+
 export function quotaWarning(group: string, entry: { band?: number; usedRatio?: number | null; source?: string; at?: string | null }, timeZone?: string): string | undefined {
 	if (!(typeof entry.band === "number" && entry.band >= 1) || typeof entry.usedRatio !== "number" || !entry.at || !Number.isFinite(Date.parse(entry.at))) return undefined;
 	const time = new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(entry.at));

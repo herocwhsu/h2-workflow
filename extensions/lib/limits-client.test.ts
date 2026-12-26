@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseCheckOutput, parseRecordOutput, untilLabel } from "./limits-client.ts";
+import { parseCheckOutput, parseRecordOutput, rankByQuota, untilLabel } from "./limits-client.ts";
 
 test("record output is read defensively", () => {
 	assert.deepEqual(parseRecordOutput('{"limited": true, "key": "group:claude-sub", "kind": "exhausted", "n": "x", "until": "2026-12-19T15:03:00+08:00"}'), {
@@ -40,3 +40,19 @@ test("untilLabel shows the time, and the date when it is not today", () => {
  assert.equal(quotaWarning("claude-sub", {band:1, usedRatio:0.83, source:"estimate", at:"2026-12-19T15:48:00Z"}, "UTC"), "quota: claude-sub 83% (estimate, 15:48) — current model is in a demoted group; other providers are preferred for subagents");
  assert.equal(quotaWarning("x", {band:0, usedRatio:0.1, source:"server", at:"2026-12-19T15:48:00Z"}, "UTC"), undefined);
  });
+
+test("rankByQuota puts blocked last, then demoted groups, then fuller buckets, keeping ties in order", () => {
+	const out = JSON.stringify({
+		"model:anthropic/haiku": { group: "claude-sub", band: 1, bucket: 8 },
+		"model:openai-codex/luna": { group: "chatgpt-sub", band: 0, bucket: 0 },
+		"model:a/blocked": { group: "x", band: 0, bucket: 0, until: "2099-01-01T00:00:00Z" },
+		"model:b/tie": { group: "y", band: 0, bucket: 0 },
+	});
+	assert.deepEqual(rankByQuota(["a/blocked", "anthropic/haiku", "openai-codex/luna", "b/tie"], out), [
+		"openai-codex/luna",
+		"b/tie",
+		"anthropic/haiku",
+		"a/blocked",
+	]);
+	assert.deepEqual(rankByQuota(["x/1", "x/2"], undefined), ["x/1", "x/2"]);
+});

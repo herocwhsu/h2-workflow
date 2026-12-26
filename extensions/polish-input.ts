@@ -32,6 +32,7 @@ import { promisify } from "node:util";
 import { type Model, uuidv7 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
+import { rankByQuota } from "./lib/limits-client.ts";
 import { appendUsage, polishUsage } from "./lib/usage-ledger.ts";
 
 const execFileAsync = promisify(execFile);
@@ -206,8 +207,21 @@ function resolvePolishCandidates(ctx: ExtensionContext, pinnedModel: string | nu
 	return found;
 }
 
-function resolvePolishModel(ctx: ExtensionContext, pinnedModel: string | null): Model<any> | undefined {
-	return resolvePolishCandidates(ctx, pinnedModel)[0];
+async function byQuota(models: Model<any>[]): Promise<Model<any>[]> {
+	if (models.length < 2) return models;
+	const spec = (m: Model<any>) => `${m.provider}/${m.id}`;
+	const script = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "scripts", "limits.py");
+	try {
+		const { stdout } = await execFileAsync("python3", [script, "check", ...models.map((m) => `model:${spec(m)}`)], { timeout: 3000 });
+		const order = rankByQuota(models.map(spec), stdout);
+		return [...models].sort((a, b) => order.indexOf(spec(a)) - order.indexOf(spec(b)));
+	} catch {
+		return models;
+	}
+}
+
+async function resolvePolishModel(ctx: ExtensionContext, pinnedModel: string | null): Promise<Model<any> | undefined> {
+	return (await byQuota(resolvePolishCandidates(ctx, pinnedModel)))[0];
 }
 
 function findLegacyPolishScript(): string | undefined {
@@ -269,7 +283,7 @@ async function runPolish(
 	pinnedModel: string | null,
 ): Promise<{ polished: string; modelLabel: string } | null> {
 	const timeoutMs = parseTimeoutMs();
-	const candidates = resolvePolishCandidates(ctx, pinnedModel);
+	const candidates = await byQuota(resolvePolishCandidates(ctx, pinnedModel));
 
 	for (const model of candidates) {
 		try {
@@ -404,7 +418,7 @@ export default function (pi: ExtensionAPI) {
 				case "model": {
 					if (!arg || arg === "auto") {
 						state.pinnedModel = null;
-						const resolved = resolvePolishModel(ctx, null);
+						const resolved = await resolvePolishModel(ctx, null);
 						ctx.ui.notify(
 							`polish-input model: auto (${resolved ? `${resolved.provider}/${resolved.id}` : findLegacyPolishScript() ? "polish.py fallback" : "none"})`,
 							"info",
@@ -441,7 +455,7 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				default: {
-					const active = resolvePolishModel(ctx, state.pinnedModel);
+					const active = await resolvePolishModel(ctx, state.pinnedModel);
 					const modelText = active
 						? `${active.provider}/${active.id}`
 						: findLegacyPolishScript()
