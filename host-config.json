@@ -65,25 +65,25 @@
         {
           "name": "promql",
           "repo": "grafana/skills",
-          "ref": "8fb72a527961f05e708f53d2a0500709e12d7970",
+          "ref": "dabe5c7b560e7db1067efd0e9a62be3204cd18e8",
           "subpath": "skills/grafana-core/promql"
         },
         {
           "name": "prometheus",
           "repo": "grafana/skills",
-          "ref": "8fb72a527961f05e708f53d2a0500709e12d7970",
+          "ref": "dabe5c7b560e7db1067efd0e9a62be3204cd18e8",
           "subpath": "skills/grafana-lgtm/prometheus"
         },
         {
           "name": "loki",
           "repo": "grafana/skills",
-          "ref": "8fb72a527961f05e708f53d2a0500709e12d7970",
+          "ref": "dabe5c7b560e7db1067efd0e9a62be3204cd18e8",
           "subpath": "skills/grafana-lgtm/loki"
         },
         {
           "name": "alerting-irm",
           "repo": "grafana/skills",
-          "ref": "8fb72a527961f05e708f53d2a0500709e12d7970",
+          "ref": "dabe5c7b560e7db1067efd0e9a62be3204cd18e8",
           "subpath": "skills/grafana-core/alerting-irm"
         },
         {
