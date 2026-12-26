@@ -38,6 +38,7 @@ from .catalog import (
     load_models,
     model_family,
     model_for,
+    pi_model,
     resolve_agent,
     resolve_timeout,
 )
@@ -59,7 +60,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     if tier and a.model:
         _say("--tier cannot be used with --model")
         return 2
-    if a.model is not None and not MODEL_RE.match(a.model):
+    if a.model is not None and not (MODEL_RE.fullmatch(a.model) or re.fullmatch(r'[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9._-]*', a.model)):
         _say(f"--model {a.model!r}: use a name from `agy models` (a-z, 0-9, '.', '-')")
         return 2
     a.timeout = resolve_timeout(a.timeout, a.purpose)
@@ -102,6 +103,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             return 2
         conf = ["agy:gemini"]
     model = a.model
+    pi_resolved, pi_source = (model, '--model') if model else pi_model()
     if not model:
         try:
             load_models()
@@ -114,11 +116,14 @@ def cmd_run(a: argparse.Namespace) -> int:
     catalog = qlimits.load_catalog()
     groups = quota.cached_groups()
     quotas = {}
+    def group_for(name: str) -> str:
+        source = f'model:{pi_resolved}' if name == 'direct:pi' and pi_resolved else f'agent:{name}'
+        return qlimits.quota_group(source, catalog, qlimits._source_auth(source, None))
     for name in conf:
-        entry = groups.get(qlimits.quota_group(f'agent:{name}', catalog))
+        entry = groups.get(group_for(name))
         if isinstance(entry, dict) and type(entry.get('band')) is int and entry['band'] in (0, 1, 2) and type(entry.get('bucket')) is int and 0 <= entry['bucket'] <= 9:
             quotas[name] = (entry['band'], entry['bucket'])
-    order, skipped = order_candidates(conf, loaded, now, a.purpose, a.from_, blocked=state._blocked(conf), quota=quotas)
+    order, skipped = order_candidates(conf, loaded, now, a.purpose, a.from_, blocked=state._blocked(conf), quota=quotas, families={'direct:pi': model_family(pi_resolved or '')})
     notes = [f"{n}({why})" for n, why in capability_skipped + skipped]
     if not order:
         reset = state._earliest_reset(conf) or "n/a"
@@ -132,7 +137,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     env = dict(os.environ)
     limited: set[str] = set()
     for name in order:
-        if f"group:{qlimits.quota_group(f'agent:{name}', catalog)}" in limited:
+        if f"group:{group_for(name)}" in limited:
             notes.append(f"{name}(rate_limit, shared quota)")
             telemetry._log_attempt(
                 name,
@@ -145,21 +150,33 @@ def cmd_run(a: argparse.Namespace) -> int:
                 model=model,
             )
             continue
-        resolved_model = model or model_for(name, a.purpose, tier)
+        resolved_model = pi_resolved if name == 'direct:pi' else model or model_for(name, a.purpose, tier)
+        if resolved_model is None and name == 'direct:pi':
+            notes.append(f'{name}(precheck: no default model (set one with /model or pass --model))')
+            continue
         if resolved_model is None:
             no_model = f"no model in table for {tier or a.purpose}"
             notes.append(f"{name}({no_model})")
             telemetry._log_attempt(name, a.purpose, a.from_, "skipped", 0, no_model, cwd=a.cwd)
             continue
-        why = agent_runner.precheck(name, env, purpose=a.purpose, allow_edits=a.allow_edits, allow_exec=getattr(a, "allow_exec", False), cwd=a.cwd)
+        check_kwargs = {'model': resolved_model} if name == 'direct:pi' else {}
+        why = agent_runner.precheck(name, env, purpose=a.purpose, allow_edits=a.allow_edits, allow_exec=getattr(a, "allow_exec", False), cwd=a.cwd, **check_kwargs)
         if why:
             notes.append(f"{name}(precheck: {why})")
             telemetry._log_attempt(name, a.purpose, a.from_, "skipped", 0, why, cwd=a.cwd, model=resolved_model)
             continue
+        if name == 'direct:pi':
+            entry = groups.get(group_for(name), {})
+            if isinstance(entry, dict) and type(entry.get('band')) is int and entry['band'] >= 1:
+                ratio = entry.get('usedRatio')
+                percent = str(round(ratio * 100)) if type(ratio) in (int, float) else '?'
+                at = quota.parse_time(entry.get('at'))
+                clock = at.strftime('%H:%M') if at else '?'
+                _say(f"warning: {group_for(name)} at {percent}% ({entry.get('source', '?')}, {clock}) — direct:pi default model is in a demoted group")
         started = time.monotonic()
         try:
             cls, out = agent_runner.run_one(
-                name, prompt, a.purpose, a.allow_edits, a.timeout, a.cwd, model, a.effort,
+                name, prompt, a.purpose, a.allow_edits, a.timeout, a.cwd, resolved_model if name == 'direct:pi' else model, a.effort,
                 getattr(a, "allow_exec", False), tier,
             )
         except BaseException:
@@ -190,6 +207,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             error_reason(out) if result == "error" else None,
             cwd=a.cwd,
             model=resolved_model,
+            **({'model_source': pi_source} if name == 'direct:pi' else {}),
         )
         if cls == "ok":
             print(out)
@@ -198,7 +216,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             fresh["last_used"][name] = _now().astimezone(UTC).isoformat()
             state.save_state(fresh)
             used = (
-                f"used={name}{f' tier={tier}' if tier else ''}{f' model={resolved_model}' if resolved_model else ''} skipped={','.join(notes) or '-'}"
+                f"used={name}{f' tier={tier or chr(45)}' if name == 'direct:pi' else (f' tier={tier}' if tier else '')}{f' model={resolved_model}' if resolved_model else ''}{f' source={pi_source}' if name == 'direct:pi' else ''} skipped={','.join(notes) or '-'}"
             )
             # Owner decision 2026-10-20: a fresh context makes a reviewer independent,
             # whatever its model family.
@@ -212,6 +230,7 @@ def cmd_run(a: argparse.Namespace) -> int:
                 independent=True,
                 cwd=a.cwd,
                 model=resolved_model,
+                **({'model_source': pi_source} if name == 'direct:pi' else {}),
             )
             _say(used)
             return 0
@@ -253,7 +272,7 @@ def _probe(name: str, cwd: str) -> tuple[str, str]:
     if why:
         return name, why
     try:
-        if model_for(name, "review") is None:
+        if (pi_model()[0] if name == 'direct:pi' else model_for(name, "review")) is None:
             return name, "no model in table"
     except ModelsError as e:
         return name, str(e).splitlines()[0][:200]

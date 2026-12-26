@@ -25,9 +25,10 @@ KINDS: dict[str, Kind] = {
         Kind("agy:gemini", "agy", "gemini", "agy"),
         Kind("direct:claude", "claude", "claude", "direct"),
         Kind("direct:gpt", "codex", "openai", "direct"),
+        Kind("direct:pi", "pi", "unknown", "pi"),
     )
 }
-RUNNERS = ("kiro-cli", "kiro-gw", "kiro-acp", "agy", "direct")
+RUNNERS = ("kiro-cli", "kiro-gw", "kiro-acp", "agy", "direct", "pi")
 DEFAULT_ORDER = [
     "kiro-cli:claude",
     "kiro-cli:gpt",
@@ -36,6 +37,7 @@ DEFAULT_ORDER = [
     "agy:gemini",
     "direct:claude",
     "direct:gpt",
+    "direct:pi",
 ]
 FAMILIES = ("claude", "openai", "gemini")
 FAMILY_CHOICES = ("claude", "gpt", "openai", "gemini")
@@ -50,9 +52,24 @@ AGENT_ALIASES: dict[str, str] = {
     "agy": "agy:gemini",
     "claude": "direct:claude",
     "codex": "direct:gpt",
+    "pi": "direct:pi",
 }
 _KIRO_GW_ALIAS = {"kiro-gw:claude": "claude-kiro", "kiro-gw:gpt": "codex-kiro"}
-_DIRECT_BIN = {"agy:gemini": "agy", "direct:claude": "claude", "direct:gpt": "codex"}
+_DIRECT_BIN = {"agy:gemini": "agy", "direct:claude": "claude", "direct:gpt": "codex", "direct:pi": "pi"}
+
+
+def pi_model() -> tuple[str | None, str | None]:
+    import agentfs
+    from datetime import datetime
+    path = agentfs.agent_dir() / 'settings.json'
+    try:
+        data = json.loads(path.read_text())
+        provider, model = data.get('defaultProvider'), data.get('defaultModel')
+        if not isinstance(provider, str) or not provider or not isinstance(model, str) or not model:
+            return None, None
+        return f'{provider}/{model}', f'settings.json defaultModel (mtime {datetime.fromtimestamp(path.stat().st_mtime):%Y-%m-%d %H:%M})'
+    except (OSError, ValueError, AttributeError):
+        return None, None
 
 
 def resolve_agent(name: str) -> str:

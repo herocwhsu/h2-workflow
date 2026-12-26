@@ -66,6 +66,7 @@ def _log_outside_run(
     independent: bool,
     cwd: str | None = None,
     model: str | None = None,
+    model_source: str | None = None,
 ) -> None:
     """Log outside agent run to runtime state and repo telemetry."""
     ts = datetime.now(UTC).isoformat()
@@ -84,6 +85,8 @@ def _log_outside_run(
     }
     if model:
         entry["model"] = model
+    if model_source:
+        entry['model_source'] = model_source
     line = json.dumps(entry) + "\n"
 
     # 1. Runtime state directory (~/.pi/agent/state/outside-agent-runs.jsonl)
@@ -115,6 +118,7 @@ def _log_attempt(
     reason: str | None = None,
     cwd: str | None = None,
     model: str | None = None,
+    model_source: str | None = None,
 ) -> None:
     """Record one attempt (any result) in the runtime state log. Never raises."""
     fam = model_family(model) if model else "unknown"
@@ -134,6 +138,8 @@ def _log_attempt(
         entry["reason"] = reason
     if model:
         entry["model"] = model
+    if model_source:
+        entry['model_source'] = model_source
     try:
         log = runtime_dir() / "state" / "outside-agent-runs.jsonl"
         log.parent.mkdir(parents=True, exist_ok=True)

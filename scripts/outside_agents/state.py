@@ -31,6 +31,7 @@ def order_candidates(
     conf: list[str], records: dict, now: datetime, purpose: str, caller: str,
     blocked: dict[str, str] | None = None,
     quota: dict[str, tuple[int, int]] | None = None,
+    families: dict[str, str] | None = None,
 ) -> tuple[list[str], list[tuple[str, str]]]:
     """`blocked`: agent -> ISO `until` of a usage limit on it or its quota group (limits.json)."""
     blocked = blocked or {}
@@ -56,7 +57,7 @@ def order_candidates(
     live.sort(key=quota_key)
     live.sort(key=lambda n: _active(auth.get(n), now) is not None)
     if purpose in ("review", "investigate", "delegate"):
-        live.sort(key=lambda n: KINDS[n].family == caller)
+        live.sort(key=lambda n: (families or {}).get(n, KINDS[n].family) == caller)
     return live, skipped
 
 

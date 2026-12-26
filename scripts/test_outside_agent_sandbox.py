@@ -335,6 +335,23 @@ class TestExecArgv(unittest.TestCase):
     def flat(self, name, purpose, allow_exec):
         return " ".join(oa_argv.build_argv(name, "p", purpose, False, allow_exec=allow_exec))
 
+    def test_pi_review_allow_exec_wraps_sandbox(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {'HOME': tmp, 'PI_CODING_AGENT_DIR': tmp}):
+            proc = unittest.mock.Mock(returncode=0, pid=123)
+            proc.communicate.return_value = ('OK', '')
+            with (unittest.mock.patch.object(oa_runner, 'sandbox_available', return_value=True),
+                  unittest.mock.patch.object(oa_runner, '_repo_chain', return_value=[tmp]),
+                  unittest.mock.patch.object(oa_runner, '_status_snapshot', return_value='clean'),
+                  unittest.mock.patch.object(oa_runner, 'sandbox_wrap', side_effect=lambda argv, *args: ['wrapped', *argv]) as wrap,
+                  unittest.mock.patch.object(oa_runner.subprocess, 'Popen', return_value=proc) as popen):
+                self.assertEqual(oa_runner.run_one('direct:pi', 'hello', 'review', False, 30, tmp, 'anthropic/claude-test', allow_exec=True), ('ok', 'OK'))
+                wrap.assert_called_once()
+                argv = popen.call_args.args[0]
+                self.assertEqual(argv[0], 'wrapped')
+                self.assertIn('read,grep,find,ls,bash', argv)
+                self.assertEqual(popen.call_args.kwargs['env']['PI_LANGFUSE_AGENT_NAME'], 'outside:direct:pi')
+
     def test_review_gains_exec_tools_only_with_allow_exec(self):
         self.assertNotIn("execute_bash", self.flat("kiro-cli:claude", "review", False))
         self.assertIn("execute_bash", self.flat("kiro-cli:claude", "review", True))

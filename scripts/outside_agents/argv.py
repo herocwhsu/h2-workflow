@@ -124,13 +124,18 @@ def build_argv(
 ) -> list[str]:
     name = resolve_agent(name)
     exec_ok = purpose == "investigate" or (purpose == "review" and allow_exec)
-    effective = model or model_for(name, purpose, tier)
+    if name == 'direct:pi' and allow_edits:
+        raise ValueError('direct:pi is read-only; --allow-edits is not supported')
+    effective = model or (None if name == 'direct:pi' else model_for(name, purpose, tier))
     if effective is None:
         raise ValueError(f"no model in table for {name} {tier or purpose}")
     # agy rejects an --effort that differs from the level a model name ends in, so a
     # model gets --effort only when one was asked for.
     chosen = ["--model", effective, *(["--effort", effort] if effort else [])]
-    if KINDS[name].runner == "kiro-cli":
+    if name == 'direct:pi':
+        tools = 'read,grep,find,ls' + (',bash' if purpose == 'review' and allow_exec else '')
+        argv = ['pi', '-p', '--no-session', '--no-mcp', '--model', effective, '--tools', tools, '--', prompt]
+    elif KINDS[name].runner == "kiro-cli":
         if exec_ok:
             trust = "fs_read,grep,glob,execute_bash"
         elif purpose == "delegate" and allow_edits:

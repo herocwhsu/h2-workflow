@@ -206,7 +206,7 @@ export default function (pi: ExtensionAPI) {
 			family: Type.Optional(Type.String({ description: `Filter by model family (${hostList(host?.families)})` })),
 			agent: Type.Optional(Type.String({ description: `Force a specific agent (${hostList(host?.agents)})` })),
 			tier: Type.Optional(StringEnum(["better", "normal"] as const, { description: "Model tier override (better | normal). Default: review/investigate=better, delegate=normal" })),
-			model: Type.Optional(Type.String({ description: "agy model name; runs agy only" })),
+			model: Type.Optional(Type.String({ description: "Explicit model for agy or pi (Pi: provider/id)" })),
 			effort: Type.Optional(StringEnum(["low", "medium", "high", "xhigh", "max"] as const, { description: "agy effort; needs model" })),
 			allowEdits: Type.Optional(Type.Boolean({ description: "Let a delegate edit files. Default false" })),
 			allowExec: Type.Optional(Type.Boolean({ description: "review only: let the reviewer run commands (tests, scripts) with the repo write-protected by an OS sandbox (macOS). Default false" })),

@@ -12,6 +12,10 @@ Edit `catalog.json` `subagentTiers` to change model preference. Outside-agent na
 | `agy` | Antigravity CLI | `agy:gemini` (`agy`) | yes |
 | `direct` | official CLI login | `direct:claude` (`claude`), `direct:gpt` (`codex`) | yes, if the CLI is installed |
 
+## direct:pi
+
+`direct:pi` (alias `pi`) uses Pi's current `defaultProvider` and `defaultModel` from its agent directory's `settings.json`, reporting the source and modification time on each run. Pin a model with `--agent direct:pi --model provider/id`; the source is then `--model`. This runner is read-only and refuses `--allow-edits`. Review with `--allow-exec` adds bash inside the existing OS sandbox; other purposes use read-only tools. A cached demoted quota group produces a warning, never an automatic model switch.
+
 ## What each purpose may do
 
 | Purpose | Tools | Writes |

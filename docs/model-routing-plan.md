@@ -1,6 +1,6 @@
 # Model routing and host capability plan
 
-Status: planned, not started. Investigation 2026-12-26 (10 agents across claude, gpt and gemini).
+Status: Phases 1–6 implemented (2026-12-26).
 
 ## Requirements
 
@@ -139,7 +139,7 @@ Phase 5b — done: gateway mode gating, installed-package sync guard, and host c
 - Gate `kiro-provider.ts` and `update-all.sh` on `kiroGateway.mode`.
 - Make `sync-host`/`update-all` refuse, or warn and use the installed clone, when run from a checkout that is not the installed package (see Findings).
 
-### 6. `pi` outside-agent runner
+### 6. `pi` outside-agent runner — done
 
 - Read-only at first.
 - Model chosen as described above.

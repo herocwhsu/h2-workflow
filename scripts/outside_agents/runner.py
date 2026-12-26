@@ -19,7 +19,7 @@ from outside_agent_sandbox import (
 )
 
 from .argv import build_argv
-from .catalog import KINDS, _DIRECT_BIN, _KIRO_GW_ALIAS, resolve_agent
+from .catalog import KINDS, _DIRECT_BIN, _KIRO_GW_ALIAS, resolve_agent, pi_model
 from .classify import _classify_output
 from .gateway import (
     STRIP_ENV,
@@ -38,12 +38,18 @@ def precheck(
     allow_edits: bool = False,
     allow_exec: bool = False,
     cwd: str | None = None,
+    model: str | None = None,
 ) -> str | None:
     name = resolve_agent(name)
     from .state import filter_allowed
     _, skipped = filter_allowed([name])
     if skipped:
         return skipped[0][1]
+    if name == 'direct:pi':
+        if allow_edits:
+            return 'direct:pi is read-only; --allow-edits is not supported'
+        if not (model or pi_model()[0]):
+            return 'no default model (set one with /model or pass --model)'
     if (
         name == "agy:gemini"
         and purpose in ("review", "delegate")
@@ -136,6 +142,9 @@ def run_one(
     env = dict(os.environ)
     env["OUTSIDE_AGENT_PURPOSE"] = purpose
     env["POLISH_DISABLE"] = "1"
+    if name == 'direct:pi':
+        env['PI_LANGFUSE_AGENT_NAME'] = 'outside:direct:pi'
+        model = model or pi_model()[0]
     if KINDS[name].group == "kiro-acp":
         acp_url = _acp_gateway_url()
         key = _read_kiro_proxy_key(env)
@@ -146,7 +155,7 @@ def run_one(
         for k in STRIP_ENV:
             env.pop(k, None)
     argv = build_argv(name, prompt, purpose, allow_edits, model, effort, allow_exec, tier)
-    exec_run = purpose == "investigate" or (purpose == "review" and allow_exec)
+    exec_run = (purpose == "investigate" and name != 'direct:pi') or (purpose == "review" and allow_exec)
     chain = _repo_chain(cwd) if exec_run else []
     repo = chain[0] if chain else _repo_root(cwd)
     before = None

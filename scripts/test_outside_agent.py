@@ -310,6 +310,74 @@ class TestOutsideAgentTimeout(unittest.TestCase):
         mock_popen.assert_not_called()
 
 
+class TestDirectPi(unittest.TestCase):
+    def test_pi_alias_and_read_only_argv(self):
+        self.assertEqual(oa_catalog.resolve_agent('pi'), 'direct:pi')
+        for purpose in ('review', 'delegate', 'investigate'):
+            argv = oa_argv.build_argv('direct:pi', 'hello', purpose, False, model='anthropic/claude-test')
+            self.assertEqual(argv[0], 'pi')
+            self.assertIn('read,grep,find,ls', argv)
+            self.assertNotIn('bash', ','.join(argv))
+        argv = oa_argv.build_argv('direct:pi', 'hello', 'review', False, model='anthropic/claude-test', allow_exec=True)
+        self.assertIn('read,grep,find,ls,bash', argv)
+        with self.assertRaises(ValueError):
+            oa_argv.build_argv('direct:pi', 'hello', 'delegate', True, model='anthropic/claude-test')
+
+    def test_pi_default_and_override_report_source_and_log(self):
+        import contextlib, io, json, os, tempfile
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {'HOME': tmp, 'PI_CODING_AGENT_DIR': tmp, 'OUTSIDE_AGENT_DIR': tmp}):
+            pathlib.Path(tmp, 'settings.json').write_text(json.dumps({'defaultProvider': 'anthropic', 'defaultModel': 'claude-test'}))
+            with (unittest.mock.patch.object(oa_state, 'read_conf', return_value=['direct:pi']),
+                  unittest.mock.patch.object(oa_runner, 'precheck', return_value=None),
+                  unittest.mock.patch.object(oa_runner, 'run_one', return_value=('ok', 'OK'))):
+                for extra, model, source in [([], 'anthropic/claude-test', 'settings.json defaultModel (mtime '), (['--model', 'openai/gpt-test'], 'openai/gpt-test', '--model')]:
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        rc = oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', '--agent', 'pi', *extra, 'hello'])
+                    self.assertEqual(rc, 0, err.getvalue())
+                    self.assertIn(f'model={model} source={source}', err.getvalue())
+                    rows = [json.loads(line) for line in pathlib.Path(tmp, 'state/outside-agent-runs.jsonl').read_text().splitlines()]
+                    self.assertEqual(rows[-1]['model'], model)
+                    self.assertIn(source, rows[-1]['model_source'])
+
+    def test_pi_family_quota_warning_and_order(self):
+        import contextlib, io, json, os, tempfile
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {'HOME': tmp, 'PI_CODING_AGENT_DIR': tmp, 'OUTSIDE_AGENT_DIR': tmp}):
+            pathlib.Path(tmp, 'settings.json').write_text(json.dumps({'defaultProvider': 'anthropic', 'defaultModel': 'claude-test'}))
+            pathlib.Path(tmp, 'auth.json').write_text(json.dumps({'anthropic': {'type': 'oauth'}}))
+            state_dir = pathlib.Path(tmp, 'state'); state_dir.mkdir()
+            (state_dir / 'quota-snapshot.json').write_text(json.dumps({'groups': {'claude-sub': {'band': 1, 'bucket': 7, 'usedRatio': .72, 'source': 'estimate', 'at': '2026-12-26T09:46:00+00:00'}}}))
+            with (unittest.mock.patch.object(oa_state, 'read_conf', return_value=['direct:pi', 'direct:gpt']),
+                  unittest.mock.patch.object(oa_runner, 'precheck', return_value=None),
+                  unittest.mock.patch.object(oa_runner, 'run_one', return_value=('ok', 'OK')) as run):
+                for purpose in ('review', 'delegate'):
+                    self.assertEqual(oa_commands.main(['run', '--purpose', purpose, '--from', 'claude', 'hello']), 0)
+                    self.assertEqual(run.call_args.args[0], 'direct:gpt')
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(oa_commands.main(['run', '--purpose', 'review', '--from', 'gemini', '--agent', 'pi', 'hello']), 0)
+                self.assertIn('claude-sub at 72% (estimate, 09:46)', err.getvalue())
+
+    def test_pi_status_and_edits_refusal(self):
+        import contextlib, io, json, os, tempfile
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {'HOME': tmp, 'PI_CODING_AGENT_DIR': tmp, 'OUTSIDE_AGENT_DIR': tmp}):
+            pathlib.Path(tmp, 'settings.json').write_text(json.dumps({'defaultProvider': 'anthropic', 'defaultModel': 'claude-test'}))
+            pathlib.Path(tmp, 'outside-agents.conf').write_text('pi\n')
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(oa_commands.main(['status', '--json']), 0)
+            self.assertEqual(json.loads(out.getvalue())['agents'], ['direct:pi'])
+            with contextlib.redirect_stderr(err), unittest.mock.patch('shutil.which', return_value='/bin/pi'):
+                self.assertEqual(oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', '--agent', 'pi', '--allow-edits', 'hello']), 2)
+            self.assertIn('read-only', err.getvalue())
+
+    def test_pi_missing_default_precheck(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {'HOME': tmp, 'PI_CODING_AGENT_DIR': tmp}):
+            with unittest.mock.patch('shutil.which', return_value='/bin/pi'):
+                self.assertIn('no default model', oa_runner.precheck('direct:pi', dict(os.environ)) or '')
+
+
 class TestStatusKiroModels(unittest.TestCase):
 
     def _status(self, conf):
