@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from outside_agents import argv as oa_argv  # noqa: E402
@@ -64,10 +65,11 @@ class TestNonWritingPurposesAreReadOnly(unittest.TestCase):
             agy_bin = pathlib.Path(tmp) / "agy"
             agy_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             agy_bin.chmod(0o755)
-            env = {"PATH": tmp}
-            why = oa_runner.precheck("agy:gemini", env, purpose="review", cwd="/private/var/folders/x/T/untrusted")
-            self.assertIn("trustedWorkspaces", why or "")
-            self.assertIsNone(oa_runner.precheck("agy:gemini", env, purpose="investigate", cwd="/private/var/folders/x/T/untrusted"))
+            env = {"PATH": tmp, "HOME": tmp, "PI_CODING_AGENT_DIR": tmp}
+            with mock.patch.dict(os.environ, {"HOME": tmp, "PI_CODING_AGENT_DIR": tmp}):
+                why = oa_runner.precheck("agy:gemini", env, purpose="review", cwd="/private/var/folders/x/T/untrusted")
+                self.assertIn("trustedWorkspaces", why or "")
+                self.assertIsNone(oa_runner.precheck("agy:gemini", env, purpose="investigate", cwd="/private/var/folders/x/T/untrusted"))
 
     def test_edits_still_get_write_capable_flags_when_asked(self):
         self.assertIn("--dangerously-skip-permissions", oa_argv.build_argv("kiro-gw:claude", "p", "delegate", True)[-1])
