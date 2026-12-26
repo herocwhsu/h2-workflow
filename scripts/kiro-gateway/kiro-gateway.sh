@@ -194,16 +194,10 @@ PATCH_FILE_PRICING="$LIB_DIR/patches/kiro-gateway-pricing.patch"
 PATCH_FILE_TELEMETRY="$LIB_DIR/patches/kiro-gateway-telemetry.patch"
 
 catalog_model() {
-  local agent="$1" tier="$2" fallback="$3"
-  if [[ -f "$CATALOG_FILE" ]] && command -v python3 &>/dev/null; then
-    local val
-    val=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("outsideAgents",{}).get(sys.argv[2],{}).get(sys.argv[3],""))' "$CATALOG_FILE" "$agent" "$tier" 2>/dev/null || true)
-    if [[ -n "$val" ]]; then
-      echo "$val"
-      return 0
-    fi
-  fi
-  echo "$fallback"
+  local agent="$1" tier="$2" value
+  value=$(PYTHONPATH="$LIB_DIR/..${PYTHONPATH:+:$PYTHONPATH}" python3 -c 'import sys; from outside_agents.catalog import model_for; value = model_for(sys.argv[1], "delegate", sys.argv[2]); print(value or "")' "$agent" "$tier") || { echo "Cannot load model for $agent ($tier)" >&2; return 1; }
+  [[ -n "$value" ]] || { echo "No model for $agent ($tier)" >&2; return 1; }
+  printf '%s\n' "$value"
 }
 
 # _require_fix <label> <file> <marker-regex> <patch-file> [extra-marker-regex ...]
@@ -512,7 +506,9 @@ sync_hermes_env_key() {
 health_probe() {
   command -v curl &>/dev/null || { echo "curl not found — skipping health probe." >&2; return 0; }
   local key; key="$(read_proxy_key)" || true
-  local body='{"model":"claude-sonnet-5.5","max_tokens":16,"messages":[{"role":"user","content":"ping"},{"role":"system","content":"be terse"}]}'
+  local model body
+  model=$(catalog_model "kiro-gw:claude" "normal") || return 1
+  body='{"model":"'"$model"'","max_tokens":16,"messages":[{"role":"user","content":"ping"},{"role":"system","content":"be terse"}]}'
   # Poll: the app has a blocking startup (token refresh, account init) and does
   # not bind its port for several seconds after `docker run -d` returns. Retry
   # while the connection is refused (HTTP 000), but fail FAST on any real HTTP
@@ -684,8 +680,8 @@ cmd_setup_alias() {
   local rc; rc=$(rc_file_path)
   local read_cmd; read_cmd=$(store_proxy_key)
   local claude_normal claude_better
-  claude_normal=$(catalog_model "kiro-gw:claude" "normal" "claude-sonnet-5.5")
-  claude_better=$(catalog_model "kiro-gw:claude" "better" "claude-opus-5.5")
+  claude_normal=$(catalog_model "kiro-gw:claude" "normal") || return 1
+  claude_better=$(catalog_model "kiro-gw:claude" "better") || return 1
   write_managed_line "$rc" "claude-kiro" \
     "alias claude-kiro='ANTHROPIC_BASE_URL=http://localhost:7788 ANTHROPIC_MODEL=${claude_normal} ANTHROPIC_DEFAULT_OPUS_MODEL=${claude_better} ANTHROPIC_DEFAULT_SONNET_MODEL=${claude_normal} ANTHROPIC_DEFAULT_HAIKU_MODEL=${claude_normal} CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=70 ANTHROPIC_API_KEY=${read_cmd} claude --disallowedTools WebSearch'"
   write_managed_line "$rc" "hermes-kiro" \
@@ -705,7 +701,7 @@ cmd_setup_codex() {
   local rc; rc=$(rc_file_path)
   local read_cmd; read_cmd=$(store_proxy_key)
   local codex_normal
-  codex_normal=$(catalog_model "kiro-gw:gpt" "normal" "gpt-6-luna")
+  codex_normal=$(catalog_model "kiro-gw:gpt" "normal") || return 1
   write_managed_line "$rc" "codex-kiro" \
     "alias codex-kiro='KIRO_PROXY_KEY=${read_cmd} codex -c model_provider=kiro -c model_providers.kiro.name=Kiro -c model_providers.kiro.base_url=http://localhost:7788/v1 -c model_providers.kiro.env_key=KIRO_PROXY_KEY -c model_providers.kiro.wire_api=responses -c model=${codex_normal} -c model_reasoning_effort=medium -c model_context_window=1000000 -c model_auto_compact_token_limit=700000'"
   if [[ -d "$HOME/.codex-kiro" ]]; then

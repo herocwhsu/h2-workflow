@@ -19,9 +19,11 @@ import time
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "credentials"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import credstore  # noqa: E402
+from host_sync.catalog import load_catalog  # noqa: E402
 from runtime_paths import LEGACY_RUNTIME_ID as _LEGACY_RUNTIME_ID  # noqa: E402,F401
 from runtime_paths import add_runtime_site_packages as _add_runtime_site_packages  # noqa: E402
 from runtime_paths import runtime_dirs as _runtime_dirs  # noqa: E402
@@ -57,7 +59,8 @@ def _unwrap(text: str) -> str:
     m = re.fullmatch(r"\s*<text>(.*)</text>\s*", text, re.DOTALL)
     return (m.group(1) if m else text).strip()
 
-DEFAULT_MODEL = "claude-haiku-4-5"
+def polish_default(family: str) -> str:
+    return load_catalog().get("polishDefaults", {}).get(family, "")
 DEFAULT_TIMEOUT_MS = 3000
 DEFAULT_MAX_TOKENS = 1500
 DEFAULT_STATE_DIR = str(_runtime_dirs()[0] / "state" / "polish-input")
@@ -265,7 +268,7 @@ def _polish_anthropic(text: str, cred: str, cred_type: str) -> str | None:
         model = (
             (os.environ.get("POLISH_MODEL") or "").strip()
             or (os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL") or "").strip()
-            or DEFAULT_MODEL
+            or polish_default("claude")
         )
         resp = client.messages.create(
             model=model,
@@ -298,7 +301,7 @@ def _polish_gemini(text: str, cred: str) -> str | None:
         timeout_ms = int(timeout_env) if timeout_env else 10000
         client = genai.Client(api_key=cred, http_options=types.HttpOptions(timeout=timeout_ms))
         response = client.models.generate_content(
-            model=os.environ.get("POLISH_MODEL", "gemini-3.5-flash-lite"),
+            model=os.environ.get("POLISH_MODEL", polish_default("gemini")),
             contents=_wrap(text),
             config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT),
         )

@@ -57,6 +57,37 @@ class TestOutsideAgentTimeout(unittest.TestCase):
                     with self.subTest(agent=agent, purpose=purpose):
                         self.assertIsNotNone(oa_catalog.model_for(agent, purpose))
 
+    def test_ladder_derivation_maps_names_and_respects_pins(self):
+        import json
+        import os
+        path = pathlib.Path(os.environ['OUTSIDE_AGENT_MODELS'])
+        data = {
+            'subagentTiers': {'strong': ['gpt-fixture-strong', 'claude-opus-fixture'], 'fast': ['claude-sonnet-fixture', 'gpt-fixture-fast']},
+            'outsideAgentModelNames': {'direct:claude': {'claude-': 'generic', 'claude-opus-': 'mapped-{id}'}},
+            'outsideAgents': {'kiro-gw:gpt': {'better': 'gpt-pinned'}},
+        }
+        path.write_text(json.dumps(data))
+        self.assertEqual(oa_catalog.model_for('direct:claude', 'review'), 'mapped-claude-opus-fixture')
+        self.assertEqual(oa_catalog.model_for('kiro-gw:gpt', 'review'), 'gpt-pinned')
+        self.assertEqual(oa_catalog.model_for('kiro-gw:gpt', 'delegate'), 'gpt-fixture-fast')
+        self.assertIsNone(oa_catalog.model_for('agy:gemini', 'review'))
+        data['subagentTiers']['strong'][0] = 'gpt-fixture-new'
+        path.write_text(json.dumps(data))
+        self.assertEqual(oa_catalog.model_for('direct:gpt', 'review'), 'gpt-fixture-new')
+
+    def test_real_catalog_exact_table(self):
+        import os
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop('OUTSIDE_AGENT_MODELS', None)
+            expected = {
+                **{f'kiro-{runner}:claude': {'better': 'claude-opus-5.5', 'normal': 'claude-sonnet-5.5'} for runner in ('cli', 'gw', 'acp')},
+                **{f'kiro-{runner}:gpt': {'better': 'gpt-5.6-terra', 'normal': 'gpt-6-luna'} for runner in ('cli', 'gw', 'acp')},
+                'direct:claude': {'better': 'opus', 'normal': 'sonnet'},
+                'direct:gpt': {'better': 'gpt-6.1-sol', 'normal': 'gpt-6.1-terra'},
+                'agy:gemini': {'better': 'gemini-4-neon-medium', 'normal': 'gemini-4-hydrogen-medium'},
+            }
+            self.assertEqual(oa_catalog.load_models(), expected)
+
     def test_default_timeout_is_at_least_1200_for_all_purposes(self):
         for purpose in ("delegate", "review", "investigate"):
             self.assertGreaterEqual(oa_catalog.default_timeout(purpose), 1200)

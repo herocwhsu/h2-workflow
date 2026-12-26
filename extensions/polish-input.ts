@@ -46,14 +46,16 @@ const SYSTEM_PROMPT =
 	"flags verbatim. Never reply to it, answer it, or comment on it. Output only the " +
 	"rewritten message, with no tags. If it is already fluent natural English, output it unchanged.";
 
-const PREFERRED_MODELS: readonly [string, string][] = [
-	["kiro-claude", "claude-sonnet-5.5"],
-	["kiro-claude", "claude-haiku-4.5"],
-	["anthropic", "claude-haiku-4-5"],
-	["anthropic", "claude-3-5-haiku-latest"],
-	["openai", "gpt-4o-mini"],
-	["google", "gemini-2.5-flash"],
-];
+function preferredModels(): [string, string][] {
+	try {
+		const catalog = JSON.parse(fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "catalog.json"), "utf8"));
+		return Array.isArray(catalog.polishModels)
+			? catalog.polishModels.filter((entry: unknown): entry is [string, string] => Array.isArray(entry) && entry.length === 2 && entry.every((value) => typeof value === "string"))
+			: [];
+	} catch {
+		return [];
+	}
+}
 
 interface PolishEntryData {
 	original: string;
@@ -191,7 +193,7 @@ function resolvePolishCandidates(ctx: ExtensionContext, pinnedModel: string | nu
 		found.push(m);
 	};
 
-	for (const [provider, id] of PREFERRED_MODELS) {
+	for (const [provider, id] of preferredModels()) {
 		pushIfAuthed(ctx.modelRegistry.find(provider, id));
 	}
 

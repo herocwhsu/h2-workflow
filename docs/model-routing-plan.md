@@ -118,7 +118,7 @@ Tests:
 - A group at or above its cap is demoted, never dropped.
 - Reviewers keep distinct families.
 
-### 4. One ladder
+### 4. One ladder — done
 
 - Derive the outside-agent models from `subagentTiers`.
 - Move the polish models and the kiro-gateway fallbacks onto the catalog.

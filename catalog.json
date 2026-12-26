@@ -106,43 +106,32 @@
     }
   ],
   "outsideAgents": {
-    "kiro-cli:claude": {
-      "better": "claude-opus-5.5",
-      "normal": "claude-sonnet-5.5"
-    },
     "kiro-cli:gpt": {
       "better": "gpt-5.6-terra",
       "normal": "gpt-6-luna"
-    },
-    "kiro-gw:claude": {
-      "better": "claude-opus-5.5",
-      "normal": "claude-sonnet-5.5"
     },
     "kiro-gw:gpt": {
       "better": "gpt-5.6-terra",
       "normal": "gpt-6-luna"
     },
-    "kiro-acp:claude": {
-      "better": "claude-opus-5.5",
-      "normal": "claude-sonnet-5.5"
-    },
     "kiro-acp:gpt": {
       "better": "gpt-5.6-terra",
       "normal": "gpt-6-luna"
-    },
-    "direct:claude": {
-      "better": "opus",
-      "normal": "sonnet"
-    },
-    "direct:gpt": {
-      "better": "gpt-5.6-terra",
-      "normal": "gpt-5.6-luna"
-    },
-    "agy:gemini": {
-      "better": "gemini-4-neon-medium",
-      "normal": "gemini-4-hydrogen-medium"
     }
   },
+  "outsideAgentModelNames": {
+    "direct:claude": {"claude-opus-": "opus", "claude-sonnet-": "sonnet"},
+    "agy:gemini": {"gemini-": "{id}-medium"}
+  },
+  "polishModels": [
+    ["kiro-claude", "claude-sonnet-5.5"],
+    ["kiro-claude", "claude-haiku-4.5"],
+    ["anthropic", "claude-haiku-4-5"],
+    ["anthropic", "claude-3-5-haiku-latest"],
+    ["openai", "gpt-4o-mini"],
+    ["google", "gemini-2.5-flash"]
+  ],
+  "polishDefaults": {"claude": "claude-haiku-4-5", "gemini": "gemini-3.5-flash-lite"},
   "quotaGroups": {
     "kiro": {
       "providers": ["kiro-claude", "kiro-codex"],

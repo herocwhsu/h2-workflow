@@ -52,6 +52,17 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
     def docker_calls(self):
         return self.calls.read_text().splitlines()
 
+    def test_catalog_model_derives_and_fails_without_model(self):
+        import json
+        fixture = self.root / 'catalog.json'
+        fixture.write_text(json.dumps({'subagentTiers': {'strong': ['claude-opus-fixture'], 'fast': ['claude-sonnet-fixture']}, 'outsideAgents': {}}))
+        result = self.run_bash('catalog_model kiro-gw:claude normal', {'OUTSIDE_AGENT_MODELS': str(fixture)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'claude-sonnet-fixture')
+        result = self.run_bash('catalog_model kiro-gw:gpt normal', {'OUTSIDE_AGENT_MODELS': str(fixture)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr)
+
     def test_uninstall_removes_container_env_state_and_fallback_key_file(self):
         env_file = self.home / ".env.kiro-gateway"
         env_file.write_text("PROXY_API_KEY=x\n")

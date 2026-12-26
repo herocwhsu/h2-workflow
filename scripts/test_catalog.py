@@ -8,10 +8,7 @@ from host_sync.catalog import estimate_cost_usd
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CATALOG = json.loads((ROOT / "catalog.json").read_text())
-ALLOWLIST = {
-    "extensions/polish-input.ts": "Phase 4 migrates polish model selection to the catalog",
-    "scripts/kiro-gateway/kiro-gateway.sh": "Phase 4 migrates gateway fallbacks and probe model to the catalog",
-}
+ALLOWLIST = set()
 
 
 def parse_patch_rules(patch):
@@ -44,6 +41,19 @@ def parse_patch_rules(patch):
 
 
 class TestCatalog(unittest.TestCase):
+    def test_polish_defaults_are_loaded_from_fixture(self):
+        import sys
+        import tempfile
+        from unittest.mock import patch
+        sys.path.insert(0, str(ROOT / 'scripts' / 'polish'))
+        import polish_engine
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = pathlib.Path(tmp) / 'catalog.json'
+            fixture.write_text(json.dumps({'polishDefaults': {'claude': 'claude-fixture', 'gemini': 'gemini-fixture'}}))
+            with patch.object(polish_engine, 'load_catalog', side_effect=lambda: __import__('host_sync.catalog', fromlist=['load_catalog']).load_catalog(fixture)):
+                self.assertEqual(polish_engine.polish_default('claude'), 'claude-fixture')
+                self.assertEqual(polish_engine.polish_default('gemini'), 'gemini-fixture')
+
     def test_tier_models_have_prices(self):
         for tier, models in CATALOG["subagentTiers"].items():
             for model in models:
@@ -84,6 +94,8 @@ class TestCatalog(unittest.TestCase):
     def test_selectable_model_literals_do_not_drift(self):
         ids = {model for models in CATALOG["subagentTiers"].values() for model in models}
         ids.update(model for tiers in CATALOG["outsideAgents"].values() for model in tiers.values())
+        ids.update(model for _, model in CATALOG["polishModels"])
+        ids.update(CATALOG["polishDefaults"].values())
         pattern = re.compile(r'''["'`](''' + "|".join(re.escape(model) for model in sorted(ids, key=len, reverse=True)) + r''')["'`]''')
         files = list((ROOT / "extensions").rglob("*.ts")) + list((ROOT / "scripts").rglob("*.py")) + list((ROOT / "scripts").rglob("*.sh")) + [p for p in (ROOT / "hooks").rglob("*") if p.is_file()]
         violations = []

@@ -118,16 +118,38 @@ def load_models() -> dict[str, dict[str, str]]:
         raise ModelsError(f"{path}: cannot read model table: {e}") from e
     if not isinstance(data, dict):
         raise ModelsError(f"{path}: model table must be a JSON object")
-    if isinstance(data.get("outsideAgents"), dict):
-        data = data["outsideAgents"]
     normalized: dict[str, dict[str, str]] = {}
-    for agent, tiers in data.items():
+    ladder = data.get("subagentTiers", {})
+    names = data.get("outsideAgentModelNames", {})
+    if isinstance(ladder, dict) and isinstance(names, dict):
+        for agent, kind in KINDS.items():
+            for tier, source in (("better", "strong"), ("normal", "fast")):
+                candidates = ladder.get(source, [])
+                if not isinstance(candidates, list):
+                    continue
+                model = next((m for m in candidates if isinstance(m, str) and model_family(m) == kind.family), None)
+                if model is None:
+                    continue
+                mapping = names.get(agent, {})
+                if isinstance(mapping, dict):
+                    prefixes = [p for p in mapping if isinstance(p, str) and model.startswith(p) and isinstance(mapping[p], str)]
+                    if prefixes:
+                        model = mapping[max(prefixes, key=len)].replace("{id}", model)
+                normalized.setdefault(agent, {})[tier] = model
+    pins = data.get("outsideAgents", {}) if "subagentTiers" in data or "outsideAgents" in data else data
+    if not isinstance(pins, dict):
+        raise ModelsError(f"{path}: outsideAgents must be an object")
+    for agent, tiers in pins.items():
         if not isinstance(tiers, dict):
             raise ModelsError(f"{path}: {agent}: expected an object of tier to model")
         for tier, model in tiers.items():
             if not isinstance(model, str) or not MODEL_RE.match(model):
                 raise ModelsError(f"{path}: {agent}.{tier}: invalid model {model!r}")
-        normalized[resolve_agent(agent)] = tiers
+        normalized.setdefault(resolve_agent(agent), {}).update(tiers)
+    for agent, tiers in normalized.items():
+        for tier, model in tiers.items():
+            if not isinstance(model, str) or not MODEL_RE.fullmatch(model):
+                raise ModelsError(f"{path}: {agent}.{tier}: invalid model {model!r}")
     return normalized
 
 

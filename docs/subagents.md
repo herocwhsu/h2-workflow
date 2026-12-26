@@ -4,6 +4,8 @@
 
 Bundled roles declare a `tier` (`strong` or `fast`) and, for the two reviewers, `crossFamily: true`, not fixed models. `catalog.json` `subagentTiers` lists the model ids of each tier in preference order and `subagentProviderOrder` the providers; a `model:` list in a user or project override still wins. Models matching `subagentLowPriority` (Antigravity's Claude, a small quota) are tried only after every other candidate.
 
+Edit `subagentTiers` for model preference; outside-agent names are derived through `outsideAgentModelNames`, with `outsideAgents` pins taking precedence (currently Kiro GPT).
+
 Tier-derived candidates are quota-ordered: below 60% first (lower usage buckets first), then demoted at 60% and last-resort at 85%, with recovery hysteresis. Low-priority models remain last, and explicit `models:` lists are never reordered.
 Quota snapshots refresh asynchronously at startup/reload; each dispatch reads only the cached snapshot.
 

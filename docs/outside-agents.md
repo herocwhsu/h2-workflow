@@ -2,6 +2,8 @@
 
 Canonical IDs are `<runner>:<family>`. Legacy names still work everywhere (`--agent`, `outside-agents.conf`).
 
+Edit `catalog.json` `subagentTiers` to change model preference. Outside-agent names are derived by family and translated by `outsideAgentModelNames`; `outsideAgents` pins override them (currently Kiro GPT).
+
 | Runner | Transport | IDs (legacy alias) | Default pool |
 |---|---|---|---|
 | `kiro-cli` | native `kiro-cli chat --no-interactive`, no daemon | `kiro-cli:claude` (`kiro-claude`), `kiro-cli:gpt` (`kiro-codex`) | yes, tried first |
