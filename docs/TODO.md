@@ -19,9 +19,8 @@ Handover list for the next session. Remove an item when it is done.
 
 1. **Shared hooks, remaining gaps** (the cut-over of hangar and atelier is done, see [hooks.md](hooks.md)):
    - **hangar `grype-scan.sh` (done, merged 2026-12-20):** the agent only commits; the job checks a fresh clone of the committed HEAD with a pre-run copy of these hooks and pushes (`scripts/jobs/gated-push-lib.sh`). Watch the first real run (07:30): the ntfy report ends with a "Shipping:" block; a held commit is a patch under `~/hangar-logs/agent-patches`. Known limits: the agent can still read the job's secret files and `curl` anywhere, and a held run repeats daily.
-   - Codex and agy hook timeouts are unmeasured (Claude Code accepts at least 1500 s); `GLOBAL_STOP_TIMEOUT` is 300 for all three. (`codex` is not installed on this host.)
+   - Codex and agy hook timeouts are unmeasured (Claude Code accepts at least 1500 s); `GLOBAL_STOP_TIMEOUT` is 300 for all three. (`codex` 0.180.0 is installed and logged in on this host since 2026-12-26, so Codex can be measured here.)
 2. **Smaller items.**
-   - `tsc` is installed locally on this host (`npm i --no-save --no-package-lock typescript@5`); install it on remaining hosts so `H2_REQUIRE_TSC=1 python3 scripts/test_ts_units.py` passes everywhere.
-   - **Node 24 on every host.** `--doctor` flags Node older than 24. Done on the first host (2026-12-21); upgrade the other hosts, then restart Pi on each.
+   - **Node 24 and `tsc` on every host.** `--doctor` flags Node older than 24 and a missing `tsc`. This host is done (Node 26, `tsc` 5.9.3, `H2_REQUIRE_TSC=1 python3 scripts/test_ts_units.py` passes, checked 2026-12-26). On each other host: upgrade Node, run `npm i --no-save --no-package-lock typescript@5` in this checkout, restart Pi.
    - `polish-input` pads its entry with a fixed 1: Pi 1.10 does not pass `outputPad` to entry renderers.
 3. **Legacy pi-workflow / agent-skills-setup code** (about 15 places, e.g. `migrate-from-pi-workflow.sh`, fallbacks in `host_sync/`, `lib/lib.sh`, `kiro-gateway.sh`). This host meets all four conditions as of 2026-12-19. Remove only after every host shows: `~/.pi/agent/.legacy-runtime-migrated` exists, `agent-cred list` has no legacy entries, shell rc files have no `pi-workflow` lines, and `~/Project/pi-workflow` is gone.
