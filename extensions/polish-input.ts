@@ -32,6 +32,7 @@ import { promisify } from "node:util";
 import { type Model, uuidv7 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
+import { appendUsage, polishUsage } from "./lib/usage-ledger.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -291,6 +292,7 @@ async function runPolish(
 			);
 
 			if (response.stopReason === "error") continue;
+			appendUsage(polishUsage(model, response.usage));
 
 			const raw = response.content
 				.filter((part): part is { type: "text"; text: string } => part.type === "text")

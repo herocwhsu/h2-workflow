@@ -51,6 +51,7 @@ import {
 	toHexId,
 } from "./lib/langfuse.ts";
 import { type GateResultEvent, WORKFLOW_EVENTS, type WorkContextEvent } from "./workflow-events.ts";
+import { appendUsage, compactionUsage } from "./lib/usage-ledger.ts";
 
 interface ActiveRun {
 	traceId: string;
@@ -86,6 +87,10 @@ const FLUSH_TIMEOUT_MS = 5000;
 const SPOOL_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 export default function (pi: ExtensionAPI) {
+	pi.on("session_compact", (event, ctx) => {
+		const entry = compactionUsage(ctx.model, event.compactionEntry.usage);
+		if (entry) appendUsage(entry);
+	});
 	const rawInheritedEnv = {
 		PI_LANGFUSE_TRACE_ID: process.env.PI_LANGFUSE_TRACE_ID,
 		PI_LANGFUSE_PARENT_SPAN_ID: process.env.PI_LANGFUSE_PARENT_SPAN_ID,

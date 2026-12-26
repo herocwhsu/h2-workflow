@@ -77,6 +77,23 @@ class TestSyncCliSessions(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()
 
+    def test_codex_latest_rate_limits_and_trace_metadata(self):
+        from cli_sync.parsers.codex import latest_rate_limits, parse_codex_session
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "session.jsonl"
+            limits = {"primary": {"used_percent": 42, "window_minutes": 300, "resets_at": 123},
+                      "secondary": {"used_percent": 9, "window_minutes": 10080, "resets_at": 456}}
+            rows = [
+                {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {"primary": {"used_percent": 1}}}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "hello"}},
+                {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": limits}},
+            ]
+            write_jsonl(path, rows)
+            self.assertEqual(latest_rate_limits(path), limits)
+            self.assertEqual(parse_codex_session(path)[0]["body"]["metadata"]["codex_rate_limits"], limits)
+            self.assertIsNone(latest_rate_limits([{"type": "event_msg", "payload": {"type": "token_count", "rate_limits": "bad"}}]))
+            self.assertIsNone(latest_rate_limits([]))
+
     def test_kiro_and_agy_family_mappings(self):
         from cli_sync.parsers.agy import _infer_agy_provider
         from cli_sync.parsers.kiro import parse_kiro_session

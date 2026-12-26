@@ -43,6 +43,34 @@ def _codex_output_is_error(output: Any) -> bool:
     return False
 
 
+def latest_rate_limits(lines_or_path: Any) -> dict | None:
+    rows = _read_jsonl_rows(pathlib.Path(lines_or_path)) if isinstance(lines_or_path, (str, pathlib.Path)) else lines_or_path
+    latest = None
+    for row in rows:
+        if isinstance(row, str):
+            try:
+                row = json.loads(row)
+            except ValueError:
+                continue
+        if not isinstance(row, dict) or row.get("type") != "event_msg":
+            continue
+        payload = row.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "token_count":
+            continue
+        limits = payload.get("rate_limits")
+        latest = None
+        if isinstance(limits, dict):
+            summary = {}
+            for name in ("primary", "secondary"):
+                window = limits.get(name)
+                if isinstance(window, dict):
+                    fields = {key: window[key] for key in ("used_percent", "window_minutes", "resets_at", "resets_in_seconds") if key in window}
+                    if fields:
+                        summary[name] = fields
+            latest = summary or None
+    return latest
+
+
 def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") -> list[dict]:
     rows = _read_jsonl_rows(jsonl_path)
     if not rows:
@@ -170,6 +198,7 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
                     "total": int(u.get("total_tokens") or 0),
                 })
 
+    rate_limits = latest_rate_limits(rows)
     agent_tag = "codex-kiro" if model_provider == "kiro" else "codex"
     project = pathlib.Path(cwd).name if cwd else "workspace"
     events: list[dict] = []
@@ -286,6 +315,7 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
                 "output": format_payload(t["assistant_text"], capture),
                 "metadata": {
                     "source": "cli-sync",
+                    **({"codex_rate_limits": rate_limits} if rate_limits else {}),
                     "agent": agent_tag,
                     "skill_name": f"{agent_tag}:{project}",
                     "model": model_name,

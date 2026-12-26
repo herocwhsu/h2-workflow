@@ -58,6 +58,7 @@ import { renderSubagentResult, resultLabel } from "./render.ts";
 import { killProcessTree, OWN_PROCESS_GROUP, stopGroupOnExit } from "./process.ts";
 import { isInside, isReadOnlyAgent, unsandboxedFallback } from "./sandbox.ts";
 import { findAgentByName } from "../lib/agent-names.ts";
+import { appendUsage, subagentUsage } from "../lib/usage-ledger.ts";
 import { modelUnavailable, overloaded, transientFailure } from "../lib/child-failure.ts";
 import { parseCheckOutput, parseRecordOutput, untilLabel } from "../lib/limits-client.ts";
 import { HostAllocation, type SubagentCatalog } from "../lib/subagent-allocation.ts";
@@ -647,6 +648,8 @@ async function runSingleAgentOnce(
 			}
 		});
 
+		const ledgerEntry = subagentUsage(currentResult);
+		if (ledgerEntry) appendUsage(ledgerEntry);
 		currentResult.exitCode = outcome.code;
 		currentResult.terminationSignal = outcome.signal ?? undefined;
 
