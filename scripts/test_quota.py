@@ -94,7 +94,7 @@ class QuotaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'PI_CODING_AGENT_DIR': tmp, 'HOME': tmp}):
             root = Path(tmp); state = root / 'state'; state.mkdir()
             now = datetime.now(timezone.utc)
-            (state/'quota-observed.json').write_text(json.dumps({'claude-sub': {'at': now.isoformat(), 'windows': {'5h': {'usedRatio': .92, 'resetsAt': (now + timedelta(seconds=1)).isoformat()}}}}))
+            (state/'quota-observed-claude-sub.json').write_text(json.dumps({'at': now.isoformat(), 'windows': {'5h': {'usedRatio': .92, 'resetsAt': (now + timedelta(seconds=1)).isoformat()}}}))
             quota.snapshot(True, root, root, lambda: '', now)
             with patch('quota.datetime') as clock:
                 clock.now.return_value = now + timedelta(seconds=2)
@@ -108,7 +108,7 @@ class QuotaTests(unittest.TestCase):
             state = Path(tmp) / 'state'; state.mkdir()
             now = datetime.now(timezone.utc)
             (state / 'quota-snapshot.json').write_text(json.dumps({'groups': {'claude-sub': {'band': 0, 'source': 'estimate', 'at': now.isoformat()}}}))
-            (state / 'quota-observed.json').write_text(json.dumps({'claude-sub': {'at': now.isoformat(), 'windows': {'5h': {'usedRatio': .92, 'resetsAt': (now + timedelta(hours=1)).isoformat()}}}}))
+            (state / 'quota-observed-claude-sub.json').write_text(json.dumps({'at': now.isoformat(), 'windows': {'5h': {'usedRatio': .92, 'resetsAt': (now + timedelta(hours=1)).isoformat()}}}))
             result = quota.cached_groups()['claude-sub']
             self.assertEqual((result['window'], result['band'], result['usedRatio']), ('5h', 2, .92))
 
@@ -158,6 +158,73 @@ class QuotaTests(unittest.TestCase):
             burn, since = quota.claude_burn(agent, home, NOW, NOW-timedelta(days=2))
             self.assertEqual(burn, 13)
             self.assertEqual(since, 13)
+
+    def test_hysteresis_resets_when_binding_window_expires(self):
+        from unittest.mock import patch
+        now = datetime.now(timezone.utc)
+        expired = (now - timedelta(hours=1)).isoformat()
+        unexpired = (now + timedelta(days=2)).isoformat()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'PI_CODING_AGENT_DIR': tmp, 'HOME': tmp}):
+            root = Path(tmp); state = root / 'state'; state.mkdir()
+            prev_agy = {
+                'usedRatio': .92, 'band': 2, 'bucket': 9, 'source': 'server', 'at': (now - timedelta(hours=2)).isoformat(),
+                'window': '5h', 'resetsAt': expired,
+                'windows': {'5h': {'usedRatio': .92, 'resetsAt': expired}, 'weekly': {'usedRatio': .56, 'resetsAt': unexpired}},
+            }
+            prev_claude = {
+                'usedRatio': .92, 'band': 2, 'bucket': 9, 'source': 'server', 'at': (now - timedelta(hours=2)).isoformat(),
+                'window': '5h', 'resetsAt': expired,
+                'windows': {'5h': {'usedRatio': .92, 'resetsAt': expired}},
+                'estimate': {'usedRatio': .56, 'source': 'estimate', 'at': (now - timedelta(hours=2)).isoformat(), 'resetsAt': None, 'window': 'weekly'},
+            }
+            (state / 'quota-snapshot.json').write_text(json.dumps({'groups': {'antigravity-gemini': prev_agy, 'claude-sub': prev_claude}}))
+            cached = quota.cached_groups()
+            self.assertEqual(cached['antigravity-gemini']['band'], 0)
+            self.assertEqual(cached['claude-sub']['band'], 0)
+
+            fresh = f'Gemini\tFive Hour Limit Remaining\t95%\t{unexpired}\nGemini\tWeekly Limit Remaining\t44%\t{unexpired}'
+            snap_fresh = quota.snapshot(True, root, root, lambda: fresh, now)['groups']['antigravity-gemini']
+            self.assertEqual(snap_fresh['band'], 0)
+
+            (state / 'quota-snapshot.json').write_text(json.dumps({'groups': {'antigravity-gemini': prev_agy}}))
+            snap_failed = quota.snapshot(True, root, root, lambda: '', now)['groups']['antigravity-gemini']
+            self.assertEqual(snap_failed['band'], 0)
+
+            unexpired_prev = {
+                'usedRatio': .92, 'band': 2, 'bucket': 9, 'source': 'server', 'at': (now - timedelta(hours=1)).isoformat(),
+                'window': '5h', 'resetsAt': unexpired,
+                'windows': {'5h': {'usedRatio': .92, 'resetsAt': unexpired}},
+            }
+            (state / 'quota-snapshot.json').write_text(json.dumps({'groups': {'antigravity-gemini': unexpired_prev}}))
+            snap_kept = quota.snapshot(True, root, root, lambda: fresh, now)['groups']['antigravity-gemini']
+            self.assertEqual(snap_kept['band'], 1)
+            (state / 'quota-snapshot.json').write_text(json.dumps({'groups': {'antigravity-gemini': unexpired_prev}}))
+            snap_failed_kept = quota.snapshot(True, root, root, lambda: '', now)['groups']['antigravity-gemini']
+            self.assertEqual(snap_failed_kept['band'], 2)
+
+    def test_older_observed_does_not_beat_newer_server_snapshot(self):
+        from unittest.mock import patch
+        now = datetime.now(timezone.utc)
+        t_1h = (now - timedelta(hours=1)).isoformat()
+        t_2h = (now - timedelta(hours=2)).isoformat()
+        expired = (now - timedelta(minutes=30)).isoformat()
+        unexpired = (now + timedelta(days=2)).isoformat()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'PI_CODING_AGENT_DIR': tmp, 'HOME': tmp}):
+            root = Path(tmp); state = root / 'state'; state.mkdir()
+            (state / 'quota-snapshot.json').write_text(json.dumps({'groups': {
+                'chatgpt-sub': {'usedRatio': .10, 'band': 0, 'bucket': 1, 'source': 'server', 'at': t_1h, 'window': '5h', 'resetsAt': expired, 'windows': {'5h': {'usedRatio': .10, 'resetsAt': expired}}}
+            }}))
+            (state / 'quota-observed-chatgpt-sub.json').write_text(json.dumps({'at': t_2h, 'windows': {'weekly': {'usedRatio': .90, 'resetsAt': unexpired}}}))
+            cached = quota.cached_groups()['chatgpt-sub']
+            self.assertIsNone(cached['usedRatio'])
+
+            (state / 'quota-snapshot.json').write_text(json.dumps({'groups': {
+                'chatgpt-sub': {'usedRatio': .10, 'band': 0, 'bucket': 1, 'source': 'server', 'at': t_1h, 'window': 'weekly', 'resetsAt': unexpired, 'windows': {'weekly': {'usedRatio': .10, 'resetsAt': unexpired}}}
+            }}))
+            with patch('quota.codex_weekly', return_value=None):
+                snap = quota.snapshot(True, root, root, lambda: '', now)['groups']['chatgpt-sub']
+            self.assertEqual(snap['usedRatio'], .10)
+            self.assertTrue(snap.get('stale'))
 
     def test_cached_groups_only_reads_valid_cache(self):
         from unittest.mock import patch

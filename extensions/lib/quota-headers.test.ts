@@ -11,16 +11,21 @@ test("maps both server windows and ignores invalid headers", () => {
  assert.equal(quotaHeaders("other", {}), undefined);
 });
 
-test("observed readings merge and throttle unchanged writes", () => {
+test("observed readings write per-group files, ignore unknown groups, and throttle unchanged writes", () => {
  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "quota-test-"));
  try {
   const reading = {group:"claude-sub", windows:{"5h":{usedRatio:.92,resetsAt:null}}};
   writeObservedQuota(dir, reading, 2000000000000);
   writeObservedQuota(dir, {group:"chatgpt-sub", windows:{weekly:{usedRatio:.4,resetsAt:null}}}, 2000000001000);
   writeObservedQuota(dir, reading, 2000000002000);
-  const data = JSON.parse(fs.readFileSync(path.join(dir,"state","quota-observed.json"), "utf8"));
-  assert.equal(data["claude-sub"].at, new Date(2000000000000).toISOString());
-  assert.equal(data["chatgpt-sub"].windows.weekly.usedRatio, .4);
+  writeObservedQuota(dir, {group:"../evil", windows:{weekly:{usedRatio:.9,resetsAt:null}}}, 2000000003000);
+  assert.equal(fs.existsSync(path.join(dir, "state", "quota-observed.json")), false);
+  assert.equal(fs.existsSync(path.join(dir, "state", "quota-observed-..json")), false);
+  const claude = JSON.parse(fs.readFileSync(path.join(dir,"state","quota-observed-claude-sub.json"), "utf8"));
+  const codex = JSON.parse(fs.readFileSync(path.join(dir,"state","quota-observed-chatgpt-sub.json"), "utf8"));
+  assert.equal(claude.at, new Date(2000000000000).toISOString());
+  assert.equal(claude.windows["5h"]?.usedRatio, .92);
+  assert.equal(codex.windows.weekly.usedRatio, .4);
  } finally { fs.rmSync(dir, {recursive:true, force:true}); }
 });
 
