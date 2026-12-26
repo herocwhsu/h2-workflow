@@ -13,9 +13,11 @@ import {
 	formatStatusMessage,
 	type IngestionEvent,
 	inferSkillAndTask,
+	inspectOtlpResponse,
 	isAgyBridgeToolHop,
 	loadConfig,
 	parseEnvFile,
+	parseSpoolEntry,
 	parseStringArrayEnv,
 	pruneStaleSpools,
 	redactClip,
@@ -807,4 +809,60 @@ test("buildOtlpPayload preserves outer span-update timestamp when span-create ar
 	assert.equal(spans.length, 1);
 	assert.ok(BigInt(String(spans[0].endTimeUnixNano)) > BigInt(String(spans[0].startTimeUnixNano)));
 	assert.equal(spans[0].name, "orig");
+});
+
+test("redactText catches secrets preceded by non-secret labels, newlines, flags, or braces", () => {
+	const leakCases: [string, RegExp][] = [
+		["Error: password=hunter2value", /hunter2value/],
+		["env:API_KEY=hunter2value", /hunter2value/],
+		["DEBUG=\nDB_PASSWORD=hunter2value", /hunter2value/],
+		[`cmd: ${"TOK"}EN=${"secret1234567890"}`, /secret1234567890/],
+		["args: --password=hunter2value", /hunter2value/],
+		["log: {password: hunter2value}", /hunter2value/],
+		["Environment:\nDB_PASSWORD=hunter2value", /hunter2value/],
+		['{"error": "password=hunter2value"}', /hunter2value/],
+		['foo="password=hunter2value"', /hunter2value/],
+		['msg: "api_key": "hunter2value"', /hunter2value/],
+		["<log><password>hunter2value</password></log>", /hunter2value/],
+		["name: MESSAGE\nvalue: password=hunter2value", /hunter2value/],
+		["password:\n  hunter2value", /hunter2value/],
+		["password:\n\n  hunter2value", /hunter2value/],
+		["password:\n  c2VjcmV0cGFzc3dvcmQxMg==", /c2VjcmV0/],
+		['{"password":\n  c2VjcmV0cGFzcw==}', /c2VjcmV0/],
+		["password:\n  abc:def123", /abc:def123/],
+		['{"password":\n 12345678}', /12345678/],
+	];
+	for (const [input, leak] of leakCases) {
+		const out = redactText(input);
+		assert.doesNotMatch(out, leak, `leaked in: ${JSON.stringify(input)} -> ${JSON.stringify(out)}`);
+	}
+	// Empty secret env var must not consume the next line's public assignment
+	assert.equal(redactText("API_KEY=\nNODE_ENV=production"), "API_KEY=\nNODE_ENV=production");
+	assert.equal(redactText("API_KEY=\n  NODE_ENV=production"), "API_KEY=\n  NODE_ENV=production");
+	// YAML nested mapping under a secret block key must not redact child key names
+	const nestedYaml = redactText("credentials:\n  username: alice\n  password: hunter2value");
+	assert.match(nestedYaml, /username: alice/);
+	assert.doesNotMatch(nestedYaml, /hunter2value/);
+
+	// Linear-time guard against repeated non-secret key prefixes and blank lines
+	for (const adversarial of [
+		"a:".repeat(15_000),
+		"a=".repeat(15_000),
+		"name: a\nvalue: ".repeat(3_000),
+		"a:\n ".repeat(15_000),
+		`a:${"\n".repeat(25_000)}x`,
+	]) {
+		const t0 = performance.now();
+		redactText(adversarial);
+		assert.ok(performance.now() - t0 < 200, `adversarial input took ${performance.now() - t0} ms`);
+	}
+});
+
+test("inspectOtlpResponse returns exact rejectedCount and parseSpoolEntry rejects malformed elements", () => {
+	const r = inspectOtlpResponse(200, JSON.stringify({ partialSuccess: { rejectedSpans: 2 } }));
+	assert.equal(r.retryable, false);
+	assert.equal(r.rejectedCount, 2);
+	assert.equal(parseSpoolEntry([null]), null);
+	assert.equal(parseSpoolEntry({ events: [null] }), null);
+	assert.equal(parseSpoolEntry([{ type: "trace-create" }]), null);
 });

@@ -32,20 +32,23 @@ import {
 	appendSpool,
 	buildOtlpPayload,
 	type CaptureMode,
-	checkIngestionResponse,
-	checkOtlpResponse,
 	extractAssistantText,
 	formatPayload,
 	formatStatusMessage,
 	type IngestionEvent,
 	inferSkillAndTask,
+	inspectIngestionResponse,
+	inspectOtlpResponse,
 	isAgyBridgeToolHop,
+	isPermanentHttpStatus,
 	loadConfig,
 	type OtlpTraceContext,
+	parseSpoolEntry,
 	parseStringArrayEnv,
 	pruneStaleSpools,
 	redactClip,
 	redactText,
+	serializeSpoolEntry,
 	spoolDirForHost,
 	subagentModelMeta,
 	toHexId,
@@ -178,7 +181,7 @@ export default function (pi: ExtensionAPI) {
 	const sendBatch = async (
 		batch: IngestionEvent[],
 		traceContext?: OtlpTraceContext,
-	): Promise<IngestionEvent[]> => {
+	): Promise<{ retryable: IngestionEvent[]; sent: number; dropped: number }> => {
 		const baseHeaders: Record<string, string> = {
 			"Content-Type": "application/json",
 			Authorization: authHeader(),
@@ -198,10 +201,15 @@ export default function (pi: ExtensionAPI) {
 				}));
 			const spanSourceEvents = batch.filter((e) => e.type !== "score-create");
 			const otlpPayload = buildOtlpPayload(spanSourceEvents, traceContext);
-			const failed: IngestionEvent[] = [];
+			const retryable: IngestionEvent[] = [];
+			let sent = 0;
+			let dropped = 0;
 			const errors: string[] = [];
 
 			if (otlpPayload) {
+				const emittedSpans =
+					(otlpPayload.resourceSpans as Array<{ scopeSpans: Array<{ spans: unknown[] }> }>)[0]?.scopeSpans[0]?.spans
+						.length ?? spanSourceEvents.length;
 				try {
 					const res = await fetch(`${config.host}/api/public/otel/v1/traces`, {
 						method: "POST",
@@ -211,17 +219,27 @@ export default function (pi: ExtensionAPI) {
 					});
 					if (!res.ok) {
 						errors.push(`OTLP HTTP ${res.status} ${res.statusText}`);
-						failed.push(...spanSourceEvents);
+						if (isPermanentHttpStatus(res.status)) dropped += spanSourceEvents.length;
+						else retryable.push(...spanSourceEvents);
 					} else {
-						const bodyErr = checkOtlpResponse(res.status, await res.text());
-						if (bodyErr) {
-							errors.push(bodyErr);
-							failed.push(...spanSourceEvents);
+						const check = inspectOtlpResponse(res.status, await res.text());
+						if (check.error) {
+							errors.push(check.error);
+							if (check.retryable) {
+								retryable.push(...spanSourceEvents);
+							} else if (check.rejectedCount >= emittedSpans) {
+								dropped += spanSourceEvents.length;
+							} else {
+								dropped += check.rejectedCount;
+								sent += Math.max(0, emittedSpans - check.rejectedCount);
+							}
+						} else {
+							sent += spanSourceEvents.length;
 						}
 					}
 				} catch (err) {
 					errors.push(err instanceof Error ? err.message : String(err));
-					failed.push(...spanSourceEvents);
+					retryable.push(...spanSourceEvents);
 				}
 			}
 
@@ -235,22 +253,27 @@ export default function (pi: ExtensionAPI) {
 					});
 					if (!res.ok) {
 						errors.push(`Score HTTP ${res.status} ${res.statusText}`);
-						failed.push(...scoreEvents);
+						if (isPermanentHttpStatus(res.status)) dropped += scoreEvents.length;
+						else retryable.push(...scoreEvents);
 					} else {
-						const bodyErr = checkIngestionResponse(res.status, await res.text());
-						if (bodyErr) {
-							errors.push(bodyErr);
-							failed.push(...scoreEvents);
+						const check = inspectIngestionResponse(res.status, await res.text(), scoreEvents);
+						if (check.error) {
+							errors.push(check.error);
+							retryable.push(...check.retryEvents);
+							dropped += check.droppedCount;
+							sent += Math.max(0, scoreEvents.length - check.retryEvents.length - check.droppedCount);
+						} else {
+							sent += scoreEvents.length;
 						}
 					}
 				} catch (err) {
 					errors.push(err instanceof Error ? err.message : String(err));
-					failed.push(...scoreEvents);
+					retryable.push(...scoreEvents);
 				}
 			}
 
 			if (errors.length > 0) lastError = errors.join("; ");
-			return failed;
+			return { retryable, sent, dropped };
 		}
 
 		const res = await fetch(`${config.host}/api/public/ingestion`, {
@@ -261,14 +284,20 @@ export default function (pi: ExtensionAPI) {
 		});
 		if (!res.ok) {
 			lastError = `HTTP ${res.status} ${res.statusText}`;
-			return batch;
+			return isPermanentHttpStatus(res.status)
+				? { retryable: [], sent: 0, dropped: batch.length }
+				: { retryable: batch, sent: 0, dropped: 0 };
 		}
-		const bodyErr = checkIngestionResponse(res.status, await res.text());
-		if (bodyErr) {
-			lastError = bodyErr;
-			return batch;
+		const check = inspectIngestionResponse(res.status, await res.text(), batch);
+		if (check.error) {
+			lastError = check.error;
+			return {
+				retryable: check.retryEvents,
+				sent: Math.max(0, batch.length - check.retryEvents.length - check.droppedCount),
+				dropped: check.droppedCount,
+			};
 		}
-		return [];
+		return { retryable: [], sent: batch.length, dropped: 0 };
 	};
 
 	const drainSpool = async (): Promise<void> => {
@@ -289,16 +318,15 @@ export default function (pi: ExtensionAPI) {
 		}
 		for (const file of files) {
 			const fullPath = path.join(dir, file);
-			let item: IngestionEvent[];
+			let entry: ReturnType<typeof parseSpoolEntry>;
 			try {
-				const parsed = JSON.parse(fs.readFileSync(fullPath, "utf-8"));
-				if (!Array.isArray(parsed) || parsed.length === 0) {
+				entry = parseSpoolEntry(JSON.parse(fs.readFileSync(fullPath, "utf-8")));
+				if (!entry) {
 					try {
 						fs.unlinkSync(fullPath);
 					} catch {}
 					continue;
 				}
-				item = parsed as IngestionEvent[];
 			} catch {
 				// Quarantine/remove corrupt spool file so it never blocks valid queued batches
 				try {
@@ -307,19 +335,19 @@ export default function (pi: ExtensionAPI) {
 				continue;
 			}
 			try {
-				// Do not stamp replayed spooled spans from other runs with the current session's traceContext.
-				const failed = await sendBatch(item);
-				sentCount += item.length - failed.length;
-				if (failed.length === 0) {
-					lastError = null;
+				const { retryable, sent, dropped } = await sendBatch(entry.events, entry.traceContext);
+				sentCount += sent;
+				failedCount += dropped;
+				if (retryable.length === 0) {
+					if (dropped === 0) lastError = null;
 					try {
 						fs.unlinkSync(fullPath);
 					} catch {}
 				} else {
-					if (failed.length < item.length) {
+					if (retryable.length < entry.events.length) {
 						try {
 							const tmp = `${fullPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-							fs.writeFileSync(tmp, JSON.stringify(failed), { mode: 0o600 });
+							fs.writeFileSync(tmp, serializeSpoolEntry(retryable, entry.traceContext), { mode: 0o600 });
 							fs.chmodSync(tmp, 0o600);
 							fs.renameSync(tmp, fullPath);
 						} catch {}
@@ -343,19 +371,21 @@ export default function (pi: ExtensionAPI) {
 		queue = [];
 
 		try {
-			const failed = await sendBatch(batch, ctx);
-			sentCount += batch.length - failed.length;
-			if (failed.length === 0) {
+			const { retryable, sent, dropped } = await sendBatch(batch, ctx);
+			sentCount += sent;
+			if (retryable.length === 0 && dropped === 0) {
 				lastError = null;
 				return true;
 			}
-			failedCount += failed.length;
-			appendSpool(getAgentDir(), config.host, failed);
+			failedCount += retryable.length + dropped;
+			if (retryable.length > 0) {
+				appendSpool(getAgentDir(), config.host, retryable, ctx);
+			}
 			return false;
 		} catch (err) {
 			failedCount += batch.length;
 			lastError = err instanceof Error ? err.message : String(err);
-			appendSpool(getAgentDir(), config.host, batch);
+			appendSpool(getAgentDir(), config.host, batch, ctx);
 			return false;
 		}
 	};

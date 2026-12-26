@@ -44,12 +44,15 @@ const NOT_REDACTED = String.raw`(?!(?:\w+\s+)?<REDACTED>(?:$|[\s"',;)}&\]\\]))`;
 interface SecretPattern {
 	re: RegExp;
 	/** Extra check on the match, for patterns a regex alone cannot keep linear. */
-	keep?: (match: string, name?: string) => boolean;
-	/** 1-based capture group holding an identifier that must satisfy SECRET_FIELD. */
-	nameGroup?: number;
+	keep?: (match: string) => boolean;
 }
 
-const isNonSecret = (_m: string, name?: string): boolean => !name || !SECRET_FIELD.test(name);
+interface NameValuePattern {
+	/** Matches key + separator prefix; group 1 holds the identifier name. */
+	head: RegExp;
+	/** Sticky (`y`) value pattern matched at head's end only when SECRET_FIELD matches. */
+	value: RegExp;
+}
 
 const SECRET_PATTERNS: readonly SecretPattern[] = [
 	{ re: /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)/g },
@@ -72,29 +75,117 @@ const SECRET_PATTERNS: readonly SecretPattern[] = [
 	{ re: /(\bBearer\s+)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{12,}/gi },
 	{ re: /(\bmachine[ \t]+\S+[ \t][^\n]{0,256}?\bpassword[ \t]+)\S+/gi },
 	{ re: /(\s(?:-u|--user)\s+["']?[^\s:"']+:)[^\s"']+/g },
-	{ re: /(<([\w.-]+)>)[^<]+(?=<\/\2>)/gi, nameGroup: 2, keep: isNonSecret },
-	{ re: new RegExp(String.raw`(name:[ \t]*["']?(?<![\w.-])([\w.-]+)["']?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?value:[ \t]*)${NOT_REDACTED}\S[^\n]*`, "gi"), nameGroup: 2, keep: isNonSecret },
-	{ re: new RegExp(String.raw`^([ \t]*(?:-[ \t]+)?["']?([\w.-]+)["']?[ \t]*:[ \t]*)(?![|>{\[])${NOT_REDACTED}\S[^\n]*`, "gim"), nameGroup: 2, keep: isNonSecret },
-	{ re: new RegExp(String.raw`((?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*")${NOT_REDACTED}(?:\\.|[^"\\\n])+(?=")`, "gi"), nameGroup: 2, keep: isNonSecret },
-	{ re: new RegExp(String.raw`((?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*')${NOT_REDACTED}(?:\\.|[^'\\\n])+(?=')`, "gi"), nameGroup: 2, keep: isNonSecret },
-	{ re: new RegExp(String.raw`((?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*)${NOT_REDACTED}[^\s"'\`;&,)}\]]+`, "gi"), nameGroup: 2, keep: isNonSecret },
-	{ re: new RegExp(String.raw`((?<!\\)\\+"([\w.-]+)\\+"\s*:\s*\\+")${NOT_REDACTED}[^"\\]+`, "gi"), nameGroup: 2, keep: isNonSecret },
+];
+
+const XML_TAG_HEAD_RE = /<([\w.-]+)>/gi;
+
+// Two-stage scanning: match only key+separator first, then sticky-match the value iff the key is secret.
+// Skipping a non-secret key resumes right after its separator so nested secrets (`Error: password=...`) are never masked,
+// while staying O(n) on repeated non-secret prefixes (`a:a:a:...`).
+const NAME_VALUE_PATTERNS: readonly NameValuePattern[] = [
+	{
+		head: /name:[ \t]*["']?(?<![\w.-])([\w.-]+)["']?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?value:[ \t]*/gi,
+		value: new RegExp(String.raw`${NOT_REDACTED}\S[^\n]*`, "yi"),
+	},
+	{
+		head: /^[ \t]*(?:-[ \t]+)?["']?([\w.-]+)["']?[ \t]*:[ \t]*/gim,
+		value: new RegExp(String.raw`(?![|>{\[])${NOT_REDACTED}\S[^\n]*`, "yi"),
+	},
+	{
+		head: /(?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*"/gi,
+		value: new RegExp(String.raw`${NOT_REDACTED}(?:\\.|[^"\\\n])+(?=")`, "yi"),
+	},
+	{
+		head: /(?<![\w.-])([\w.-]+)["']?\s*[:=](?!=)\s*'/gi,
+		value: new RegExp(String.raw`${NOT_REDACTED}(?:\\.|[^'\\\n])+(?=')`, "yi"),
+	},
+	{
+		head: /(?<![\w.-])([\w.-]+)["']?[ \t]*[:=](?!=)[ \t]*/gi,
+		value: new RegExp(String.raw`${NOT_REDACTED}[^\s"'\`;&,)}\]]+`, "yi"),
+	},
+	{
+		// Indented next-line unquoted scalar (allows blank lines; unindented next lines stay untouched
+		// so empty env vars like `API_KEY=\nNODE_ENV=production` do not swallow the following assignment).
+		// Skip structural child keys (`key: val` or `key=val`), while still redacting base64 `==` and `a:b`.
+		head: /(?<![\w.-])([\w.-]+)["']?[ \t]*[:=](?!=)(?:[ \t]*\r?\n)+[ \t]+/gi,
+		value: new RegExp(
+			String.raw`(?!["']?[\w.-]+["']?[ \t]*(?::(?=\s|$)|=(?![=\s"',;)}\]]|$)))${NOT_REDACTED}[^\s"'\`;&,)}\]]+`,
+			"yi",
+		),
+	},
+	{
+		head: /(?<!\\)\\+"([\w.-]+)\\+"\s*:\s*\\+"/gi,
+		value: new RegExp(String.raw`${NOT_REDACTED}[^"\\]+`, "yi"),
+	},
 ];
 /** Enough slack past a clip limit that a secret starting before the limit is redacted whole. */
 const REDACT_MARGIN = 4096;
 const MAX_DEPTH = 64;
 
+function redactXmlTags(text: string): string {
+	XML_TAG_HEAD_RE.lastIndex = 0;
+	let parts: string[] | null = null;
+	let last = 0;
+	let m: RegExpExecArray | null;
+	while ((m = XML_TAG_HEAD_RE.exec(text)) !== null) {
+		const prefixEnd = XML_TAG_HEAD_RE.lastIndex;
+		const name = m[1];
+		if (SECRET_FIELD.test(name)) {
+			const closeStart = text.indexOf("<", prefixEnd);
+			const closing = `</${name}>`;
+			if (
+				closeStart > prefixEnd &&
+				text.slice(closeStart, closeStart + closing.length).toLowerCase() === closing.toLowerCase()
+			) {
+				if (!parts) parts = [];
+				parts.push(text.slice(last, prefixEnd), "<REDACTED>");
+				last = closeStart;
+				XML_TAG_HEAD_RE.lastIndex = closeStart + closing.length;
+			}
+		}
+	}
+	if (!parts) return text;
+	parts.push(text.slice(last));
+	return parts.join("");
+}
+
+function redactNameValues(text: string, { head, value }: NameValuePattern): string {
+	head.lastIndex = 0;
+	let parts: string[] | null = null;
+	let last = 0;
+	let m: RegExpExecArray | null;
+	while ((m = head.exec(text)) !== null) {
+		const prefixEnd = head.lastIndex;
+		if (SECRET_FIELD.test(m[1])) {
+			value.lastIndex = prefixEnd;
+			const vm = value.exec(text);
+			if (vm) {
+				if (!parts) parts = [];
+				parts.push(text.slice(last, prefixEnd), "<REDACTED>");
+				last = value.lastIndex;
+				head.lastIndex = value.lastIndex;
+			}
+		}
+	}
+	if (!parts) return text;
+	parts.push(text.slice(last));
+	return parts.join("");
+}
+
 export function redactText(text: string): string {
 	let out = text;
-	for (const { re, keep, nameGroup } of SECRET_PATTERNS) {
+	for (const { re, keep } of SECRET_PATTERNS) {
 		out = out.replace(re, (match, ...args) => {
-			const name = nameGroup && typeof args[nameGroup - 1] === "string" ? args[nameGroup - 1] : undefined;
-			if (keep?.(match, name)) return match;
+			if (keep?.(match)) return match;
 			// When a regex has a capture group, args[0] is the captured prefix string;
 			// otherwise args[0] is the numeric match offset.
 			const prefix = typeof args[0] === "string" ? args[0] : "";
 			return `${prefix}<REDACTED>`;
 		});
+	}
+	out = redactXmlTags(out);
+	for (const pat of NAME_VALUE_PATTERNS) {
+		out = redactNameValues(out, pat);
 	}
 	return out;
 }
@@ -315,46 +406,112 @@ export function parseStringArrayEnv(raw: string | undefined): string[] | undefin
 	return undefined;
 }
 
-export function checkIngestionResponse(status: number, bodyText: string): string | null {
-	if (!bodyText.trim()) return null;
+export function isPermanentHttpStatus(status: number): boolean {
+	return status === 400 || status === 404 || status === 413 || status === 422;
+}
+
+export interface IngestionCheckResult {
+	error: string | null;
+	retryEvents: IngestionEvent[];
+	droppedCount: number;
+}
+
+export function inspectIngestionResponse(
+	status: number,
+	bodyText: string,
+	batch: IngestionEvent[],
+): IngestionCheckResult {
+	if (!bodyText.trim()) return { error: null, retryEvents: [], droppedCount: 0 };
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(bodyText);
 	} catch {
-		return `Non-JSON response (HTTP ${status}): ${bodyText.slice(0, 120)}`;
+		return {
+			error: `Non-JSON response (HTTP ${status}): ${bodyText.slice(0, 120)}`,
+			retryEvents: batch,
+			droppedCount: 0,
+		};
 	}
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-		return `Invalid ingestion response object (HTTP ${status}): ${bodyText.slice(0, 120)}`;
+		return {
+			error: `Invalid ingestion response object (HTTP ${status}): ${bodyText.slice(0, 120)}`,
+			retryEvents: batch,
+			droppedCount: 0,
+		};
 	}
 	if ("errors" in parsed) {
 		const errors = (parsed as { errors?: unknown }).errors;
 		if (errors !== undefined && errors !== null) {
 			if (!Array.isArray(errors)) {
-				return `HTTP ${status}: invalid ingestion errors field: ${JSON.stringify(errors).slice(0, 120)}`;
+				return {
+					error: `HTTP ${status}: invalid ingestion errors field: ${JSON.stringify(errors).slice(0, 120)}`,
+					retryEvents: batch,
+					droppedCount: 0,
+				};
 			}
 			if (errors.length > 0) {
-				return `HTTP ${status}: ${errors.length} ingestion error(s): ${JSON.stringify(errors[0]).slice(0, 200)}`;
+				const error = `HTTP ${status}: ${errors.length} ingestion error(s): ${JSON.stringify(errors[0]).slice(0, 200)}`;
+				const byId = new Set(batch.map((e) => e.id));
+				const retryIds = new Set<string>();
+				const permanentIds = new Set<string>();
+				let unmapped = false;
+				let allPermanent = true;
+				for (const item of errors) {
+					const obj = item && typeof item === "object" && !Array.isArray(item)
+						? (item as { id?: unknown; status?: unknown })
+						: null;
+					const itemStatus = typeof obj?.status === "number" ? obj.status : undefined;
+					const perm = itemStatus !== undefined && isPermanentHttpStatus(itemStatus);
+					if (!perm) allPermanent = false;
+					if (typeof obj?.id === "string" && byId.has(obj.id)) {
+						if (perm) permanentIds.add(obj.id);
+						else retryIds.add(obj.id);
+					} else {
+						unmapped = true;
+					}
+				}
+				if (!unmapped) {
+					const retryEvents = batch.filter((e) => retryIds.has(e.id));
+					let droppedCount = 0;
+					for (const id of permanentIds) {
+						if (!retryIds.has(id)) droppedCount += 1;
+					}
+					return { error, retryEvents, droppedCount };
+				}
+				return allPermanent
+					? { error, retryEvents: [], droppedCount: batch.length }
+					: { error, retryEvents: batch, droppedCount: 0 };
 			}
 		}
 	}
-	return null;
+	return { error: null, retryEvents: [], droppedCount: 0 };
 }
 
-export function checkOtlpResponse(status: number, bodyText: string): string | null {
-	if (!bodyText.trim()) return null;
+export function checkIngestionResponse(status: number, bodyText: string): string | null {
+	return inspectIngestionResponse(status, bodyText, []).error;
+}
+
+export interface OtlpCheckResult {
+	error: string | null;
+	retryable: boolean;
+	rejectedCount: number;
+}
+
+export function inspectOtlpResponse(status: number, bodyText: string): OtlpCheckResult {
+	if (!bodyText.trim()) return { error: null, retryable: false, rejectedCount: 0 };
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(bodyText);
 	} catch {
-		return `OTLP non-JSON response (HTTP ${status}): ${bodyText.slice(0, 120)}`;
+		return { error: `OTLP non-JSON response (HTTP ${status}): ${bodyText.slice(0, 120)}`, retryable: true, rejectedCount: 0 };
 	}
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-		return `OTLP invalid response object (HTTP ${status}): ${bodyText.slice(0, 120)}`;
+		return { error: `OTLP invalid response object (HTTP ${status}): ${bodyText.slice(0, 120)}`, retryable: true, rejectedCount: 0 };
 	}
 	if ("partialSuccess" in parsed) {
 		const ps = (parsed as { partialSuccess?: unknown }).partialSuccess;
 		if (ps !== undefined && ps !== null && (typeof ps !== "object" || Array.isArray(ps))) {
-			return `OTLP invalid partialSuccess field: ${JSON.stringify(ps).slice(0, 120)}`;
+			return { error: `OTLP invalid partialSuccess field: ${JSON.stringify(ps).slice(0, 120)}`, retryable: true, rejectedCount: 0 };
 		}
 		if (ps && typeof ps === "object" && !Array.isArray(ps) && "rejectedSpans" in ps) {
 			const raw = (ps as { rejectedSpans?: unknown; errorMessage?: unknown }).rejectedSpans;
@@ -365,20 +522,29 @@ export function checkOtlpResponse(status: number, bodyText: string): string | nu
 				} else if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
 					rejected = Number(raw.trim());
 				} else {
-					return `OTLP invalid rejectedSpans value: ${String(raw)}`;
+					return { error: `OTLP invalid rejectedSpans value: ${String(raw)}`, retryable: true, rejectedCount: 0 };
 				}
 				if (!Number.isInteger(rejected) || rejected < 0) {
-					return `OTLP invalid rejectedSpans value: ${String(raw)}`;
+					return { error: `OTLP invalid rejectedSpans value: ${String(raw)}`, retryable: true, rejectedCount: 0 };
 				}
 				if (rejected > 0) {
 					const errMsg = (ps as { errorMessage?: unknown }).errorMessage;
 					const detail = errMsg ? ` (${String(errMsg)})` : "";
-					return `OTLP partial failure: ${rejected} span(s) rejected${detail}`;
+					// Per OTLP/HTTP spec, partialSuccess MUST NOT be retried.
+					return {
+						error: `OTLP partial failure: ${rejected} span(s) rejected${detail}`,
+						retryable: false,
+						rejectedCount: rejected,
+					};
 				}
 			}
 		}
 	}
-	return null;
+	return { error: null, retryable: false, rejectedCount: 0 };
+}
+
+export function checkOtlpResponse(status: number, bodyText: string): string | null {
+	return inspectOtlpResponse(status, bodyText).error;
 }
 
 function parseIsoNano(iso: unknown): bigint | null {
@@ -678,7 +844,69 @@ export function pruneStaleSpools(agentDir: string, now = Date.now()): void {
 	}
 }
 
-export function appendSpool(agentDir: string, host: string, batch: IngestionEvent[]): void {
+export interface SpoolEntry {
+	events: IngestionEvent[];
+	traceContext?: OtlpTraceContext;
+}
+
+function sanitizeTraceContext(raw: unknown): OtlpTraceContext | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const r = raw as Record<string, unknown>;
+	const name = typeof r.name === "string" && r.name ? r.name : undefined;
+	const sessionId = typeof r.sessionId === "string" && r.sessionId ? r.sessionId : undefined;
+	const tags =
+		Array.isArray(r.tags) && r.tags.length > 0 && r.tags.every((t) => typeof t === "string")
+			? (r.tags as string[])
+			: undefined;
+	if (!name && !sessionId && !tags) return undefined;
+	return {
+		...(name ? { name } : {}),
+		...(sessionId ? { sessionId } : {}),
+		...(tags ? { tags } : {}),
+	};
+}
+
+function isValidIngestionEvent(item: unknown): item is IngestionEvent {
+	if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+	const rec = item as Record<string, unknown>;
+	return (
+		typeof rec.type === "string" &&
+		rec.type.length > 0 &&
+		Boolean(rec.body) &&
+		typeof rec.body === "object" &&
+		!Array.isArray(rec.body)
+	);
+}
+
+export function parseSpoolEntry(parsed: unknown): SpoolEntry | null {
+	if (Array.isArray(parsed)) {
+		return parsed.length > 0 && parsed.every(isValidIngestionEvent)
+			? { events: parsed }
+			: null;
+	}
+	if (parsed && typeof parsed === "object" && Array.isArray((parsed as { events?: unknown }).events)) {
+		const events = (parsed as { events: unknown[] }).events;
+		if (events.length === 0 || !events.every(isValidIngestionEvent)) return null;
+		const traceContext = sanitizeTraceContext((parsed as { traceContext?: unknown }).traceContext);
+		return {
+			events,
+			...(traceContext ? { traceContext } : {}),
+		};
+	}
+	return null;
+}
+
+export function serializeSpoolEntry(batch: IngestionEvent[], traceContext?: OtlpTraceContext): string {
+	const cleanCtx = sanitizeTraceContext(traceContext);
+	return cleanCtx ? JSON.stringify({ events: batch, traceContext: cleanCtx }) : JSON.stringify(batch);
+}
+
+export function appendSpool(
+	agentDir: string,
+	host: string,
+	batch: IngestionEvent[],
+	traceContext?: OtlpTraceContext,
+): void {
 	if (batch.length === 0) return;
 	const dir = spoolDirForHost(agentDir, host);
 	try {
@@ -686,7 +914,7 @@ export function appendSpool(agentDir: string, host: string, batch: IngestionEven
 		const name = `${Date.now()}-${process.pid}-${randomUUID().slice(0, 8)}.json`;
 		const tmp = path.join(dir, `.${name}.tmp`);
 		const dst = path.join(dir, name);
-		fs.writeFileSync(tmp, JSON.stringify(batch), { mode: 0o600 });
+		fs.writeFileSync(tmp, serializeSpoolEntry(batch, traceContext), { mode: 0o600 });
 		fs.chmodSync(tmp, 0o600);
 		fs.renameSync(tmp, dst);
 
