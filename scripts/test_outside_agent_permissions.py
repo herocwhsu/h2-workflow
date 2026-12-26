@@ -60,9 +60,14 @@ class TestNonWritingPurposesAreReadOnly(unittest.TestCase):
             self.assertNotIn("--dangerously-skip-permissions", argv)
 
     def test_agy_review_is_refused_outside_a_trusted_workspace(self):
-        why = oa_runner.precheck("agy:gemini", {}, purpose="review", cwd="/private/var/folders/x/T/untrusted")
-        self.assertIn("trustedWorkspaces", why or "")
-        self.assertIsNone(oa_runner.precheck("agy:gemini", {}, purpose="investigate", cwd="/private/var/folders/x/T/untrusted"))
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_bin = pathlib.Path(tmp) / "agy"
+            agy_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            agy_bin.chmod(0o755)
+            env = {"PATH": tmp}
+            why = oa_runner.precheck("agy:gemini", env, purpose="review", cwd="/private/var/folders/x/T/untrusted")
+            self.assertIn("trustedWorkspaces", why or "")
+            self.assertIsNone(oa_runner.precheck("agy:gemini", env, purpose="investigate", cwd="/private/var/folders/x/T/untrusted"))
 
     def test_edits_still_get_write_capable_flags_when_asked(self):
         self.assertIn("--dangerously-skip-permissions", oa_argv.build_argv("kiro-gw:claude", "p", "delegate", True)[-1])

@@ -81,6 +81,8 @@ Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts`
 
 `python3 scripts/sync-host.py --doctor` lists the optional tools the hooks and agents use (gitleaks, osv-scanner, semgrep, shellcheck, node 24+, tsc, the macOS sandbox), what each one is needed for, and exits 1 if any is missing.
 
+Run the full test suite locally with `python3 scripts/run-tests.py --strict` (or `H2_STRICT_TESTS=1`), which fails if `tsc` or Pi's `node_modules` are missing while still allowing platform-specific skips. CI runs the same strict suite on `macos-latest` via `.github/workflows/test.yml`.
+
 ## Documentation
 
 - [Host setup, credentials and uninstall](docs/host-setup.md)

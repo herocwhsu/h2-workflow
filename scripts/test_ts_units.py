@@ -50,6 +50,8 @@ class TestAgainstInstalledPi(unittest.TestCase):
     def _mirror(self, tmp: str) -> pathlib.Path:
         nm = _pi_node_modules()
         if not nm:
+            if os.environ.get("H2_REQUIRE_PI") == "1" or os.environ.get("H2_STRICT_TESTS") == "1":
+                self.fail("the Pi install's node_modules not found (H2_REQUIRE_PI=1)")
             self.skipTest("the Pi install's node_modules not found")
         root = pathlib.Path(tmp)
         (root / "extensions").symlink_to(EXTENSIONS)
@@ -62,7 +64,7 @@ class TestAgainstInstalledPi(unittest.TestCase):
     def test_extensions_typecheck_against_installed_pi(self) -> None:
         tsc = _tsc()
         if not tsc:
-            if os.environ.get("H2_REQUIRE_TSC") == "1":
+            if os.environ.get("H2_REQUIRE_TSC") == "1" or os.environ.get("H2_STRICT_TESTS") == "1":
                 self.fail("tsc not found (H2_REQUIRE_TSC=1)")
             self.skipTest("tsc not found")
         with tempfile.TemporaryDirectory() as tmp:
