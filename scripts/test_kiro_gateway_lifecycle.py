@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Lifecycle tests for scripts/kiro-gateway/kiro-gateway.sh with docker and git stubbed out."""
 
+import importlib.util
+import json
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 import textwrap
+import time
+import types
 import unittest
 
 SCRIPT = pathlib.Path(__file__).with_name("kiro-gateway") / "kiro-gateway.sh"
@@ -336,6 +341,7 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
                 "def canonicalize_model_name(model: str) -> str:\n    return model\n"
                 "def _langfuse_response_ok(resp, use_otel):\n    return True\n"
                 "def _redact_error_window(text, limit):\n    return text\n"
+                "def _redact_error_name_values(text, head, value):\n    return text\n"
             )
         elif partial_telemetry:
             telemetry_text = "def canonicalize_model_name(model: str) -> str:\n    return model\n"
@@ -396,6 +402,7 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
                 printf 'def canonicalize_model_name(model: str) -> str:\\n    return model\\n' >> "{repo}/kiro/telemetry.py"
                 printf 'def _langfuse_response_ok(resp, use_otel):\\n    return True\\n' >> "{repo}/kiro/telemetry.py"
                 printf 'def _redact_error_window(text, limit):\\n    return text\\n' >> "{repo}/kiro/telemetry.py"
+                printf 'def _redact_error_name_values(text, head, value):\\n    return text\\n' >> "{repo}/kiro/telemetry.py"
                 return 0
               fi
               return 1
@@ -427,6 +434,7 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
               if [[ "$*" == *"{telemetry_patch}"* ]]; then
                 printf 'def _langfuse_response_ok(resp, use_otel):\\n    return True\\n' >> "{repo}/kiro/telemetry.py"
                 printf 'def _redact_error_window(text, limit):\\n    return text\\n' >> "{repo}/kiro/telemetry.py"
+                printf 'def _redact_error_name_values(text, head, value):\\n    return text\\n' >> "{repo}/kiro/telemetry.py"
                 return 0
               fi
               return 1
@@ -472,7 +480,9 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         env_empty = (self.home / ".env.kiro-gateway").read_text()
         self.assertIn("LANGFUSE_SKIP_CLIENTS=\n", env_empty)
 
-        # Newline injection in LANGFUSE_SKIP_CLIENTS must abort loudly.
+        # Newline injection in LANGFUSE_SKIP_CLIENTS must abort loudly without corrupting existing env file.
+        prior_env = (self.home / ".env.kiro-gateway").read_text()
+        self.assertIn("LANGFUSE_HOST=", prior_env)
         r_nl = self.run_bash(
             """
             read_proxy_key() { echo testkey; }
@@ -483,6 +493,11 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         )
         self.assertNotEqual(r_nl.returncode, 0)
         self.assertIn("newlines", r_nl.stderr)
+        self.assertEqual(
+            (self.home / ".env.kiro-gateway").read_text(),
+            prior_env,
+            "failed render_env_file must not truncate or corrupt existing .env.kiro-gateway",
+        )
 
     def test_fix_guard_fails_when_telemetry_patch_missing_or_marker_still_absent(self):
         self._prepare_fake_repo(with_telemetry_marker=False, with_pricing_marker=True)
@@ -516,6 +531,424 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         )
         self.assertNotEqual(r_absent.returncode, 0)
         self.assertIn("still absent after patch", r_absent.stderr)
+
+    def test_tracked_pricing_and_telemetry_patches_apply_and_execute_correctly(self):
+        """Apply both tracked patches via real git apply against pinned pre-patch fixtures and run the patched code."""
+        repo = self.root / "upstream-fixture"
+        kiro_dir = repo / "kiro"
+        kiro_dir.mkdir(parents=True)
+        (kiro_dir / "__init__.py").write_text("")
+
+        # Pinned pre-patch kiro/pricing.py matching upstream hunks
+        (kiro_dir / "pricing.py").write_text(
+            textwrap.dedent(
+                """\
+                # pinned upstream pre-patch fixture (lines 1-13)
+                # 2
+                # 3
+                # 4
+                # 5
+                # 6
+                # 7
+                # 8
+                # 9
+                # 10
+                # 11
+                import json
+                import os
+                import pathlib
+                import re
+                from typing import Any, Optional
+
+                _EFFORT_SUFFIX_RE = re.compile(r"(?:-(?:l|m|h|xh|low|medium|high|xhigh)|:(?:low|medium|high|xhigh))$")
+
+                DEFAULT_PRICING_RULES: tuple[dict[str, Any], ...] = (
+                    {"match": "opus-5.5|opus-5-5", "matchType": "substring", "input": 4.0, "output": 20.0, "cacheRead": 0.2, "cacheWrite": 5.0},
+                    {"match": "opus-5|opus-4-6|opus-4.6", "matchType": "substring", "input": 4.0, "output": 20.0, "cacheRead": 0.2, "cacheWrite": 5.0},
+                    {"match": "sonnet", "matchType": "substring", "input": 3.0, "output": 15.0, "cacheRead": 0.3, "cacheWrite": 3.75},
+                    {"match": "haiku", "matchType": "substring", "input": 0.8, "output": 4.0, "cacheRead": 0.08, "cacheWrite": 1.0},
+                    {"match": "gpt-5|gpt-6", "matchType": "substring", "input": 2.0, "output": 10.0, "cacheRead": 0.2, "cacheWrite": 0.0},
+                    {"match": "^gemini-4-hydrogen$", "matchType": "baseRegex", "input": 1.5, "output": 7.5, "cacheRead": 0.075, "cacheWrite": 0.0},
+                    {"match": "^gemini-4-(?:argon|carbon|neon)$|^gemini-pro-orchestrator(?:$|[-@])", "matchType": "baseRegex", "input": 2.0, "output": 10.0, "cacheRead": 0.1, "cacheWrite": 0.0},
+                    {"match": "^gemini-3\\\\.(?:8|7|6)-flash$", "matchType": "baseRegex", "input": 0.75, "output": 3.75, "cacheRead": 0.075, "cacheWrite": 0.75},
+                    {"match": "^gemini-3\\\\.5-flash$", "matchType": "baseRegex", "input": 1.5, "output": 9.0, "cacheRead": 0.15, "cacheWrite": 1.5},
+                    {"match": "^gemini-3\\\\.1-pro", "matchType": "baseRegex", "input": 2.0, "output": 12.0, "cacheRead": 0.2, "cacheWrite": 2.0},
+                )
+
+
+                def load_pricing_rules(catalog_file: Optional[str] = None) -> tuple[dict[str, Any], ...]:
+                    p = catalog_file or os.getenv("PRICING_CATALOG_FILE")
+                    if p and pathlib.Path(p).is_file():
+                        data = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+                        if isinstance(data.get("pricing"), list):
+                            return tuple(data["pricing"])
+                    return DEFAULT_PRICING_RULES
+                """
+            )
+            + "\n" * 44
+            + textwrap.dedent(
+                """\
+                def estimate_cost_usd(
+                    model: str,
+                    input_tokens: int,
+                    output_tokens: int,
+                    cache_read: int = 0,
+                    cache_write: int = 0,
+                    catalog_file: Optional[str] = None,
+                ) -> float:
+                    if not (input_tokens or output_tokens or cache_read or cache_write):
+                        return 0.0
+
+                    m = (model or "").lower()
+                    base = _EFFORT_SUFFIX_RE.sub("", m.rsplit("/", 1)[-1])
+
+                    for rule in load_pricing_rules(catalog_file):
+                        pattern = str(rule.get("match") or "")
+                        mtype = rule.get("matchType", "substring")
+                        hit = bool(re.search(pattern, base)) if mtype == "baseRegex" else any(p in m for p in pattern.split("|"))
+                        if hit:
+                            return round(
+                                (input_tokens * float(rule.get("input", 0.0))
+                                 + output_tokens * float(rule.get("output", 0.0))
+                                 + cache_read * float(rule.get("cacheRead", 0.0))
+                                 + cache_write * float(rule.get("cacheWrite", 0.0))) / 1_000_000.0,
+                                8,
+                            )
+                    return 0.0
+                """
+            )
+        )
+
+        # Pinned pre-patch kiro/telemetry.py matching upstream hunks
+        (kiro_dir / "telemetry.py").write_text(
+            textwrap.dedent(
+                """\
+                \"\"\"Telemetry fixture matching upstream kiro/telemetry.py lines.
+                2
+                3
+                4
+                5
+                6
+                7
+                8
+                duration, stop reason, errors, client) to:
+                \"\"\"
+                import asyncio
+                import base64
+                import json
+                import os
+                import threading
+                import uuid
+                from dataclasses import asdict, dataclass, field
+                from datetime import datetime, timedelta, timezone
+                from pathlib import Path
+                from typing import Any, Dict, Mapping, Optional, Set
+
+                import httpx
+                from loguru import logger
+
+                from kiro.pricing import estimate_cost_usd
+
+                _FILE_LOCK = threading.Lock()
+                _PENDING_TASKS: Set[asyncio.Task] = set()
+                _WRITE_WARNED: Set[str] = set()
+
+
+                def _utc_now_iso() -> str:
+                    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+                @dataclass
+                class UsageEvent:
+                    endpoint: str = "messages"
+                    model: str = "claude-sonnet-5-5"
+                    client: str = "other"
+                    input_tokens: int = 0
+                    output_tokens: int = 0
+                    total_tokens: int = 0
+                    duration_ms: float = 0.0
+                    ttft_ms: Optional[float] = None
+                    status_code: int = 200
+                    stop_reason: Optional[str] = "end_turn"
+                    truncated: bool = False
+                    tool_calls_count: int = 0
+                    account_id: Optional[str] = None
+                    error: Optional[str] = None
+                    timestamp: str = field(default_factory=lambda: _utc_now_iso())
+
+
+                def _iso_from_dt(dt: datetime) -> str:
+                    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+                def build_langfuse_batch(event: UsageEvent) -> list[Dict[str, Any]]:
+                    trace_id = str(uuid.uuid4())
+                    gen_id = str(uuid.uuid4())
+                    end_dt = datetime.now(timezone.utc)
+                    start_dt = end_dt - timedelta(milliseconds=max(0.0, float(event.duration_ms or 0.0)))
+                    start_ts = _iso_from_dt(start_dt)
+                    end_ts = _iso_from_dt(end_dt)
+                    completion_start_ts = None
+                    if event.ttft_ms is not None:
+                        ttft_clamped = min(float(event.ttft_ms), max(0.0, float(event.duration_ms or 0.0)))
+                        completion_start_ts = _iso_from_dt(start_dt + timedelta(milliseconds=ttft_clamped))
+
+                    model_name = f"kiro/{event.model}" if event.model and not event.model.startswith("kiro/") else (event.model or "kiro/unknown")
+                    level = "ERROR" if event.status_code >= 400 or event.error else "DEFAULT"
+
+                    tags = [
+                        "kiro-gateway",
+                        f"harness:{event.client}",
+                        f"client:{event.client}",
+                        f"endpoint:{event.endpoint}",
+                        f"model:{event.model}",
+                    ]
+                    if event.truncated:
+                        tags.append("truncated")
+
+                    total_tokens = event.total_tokens or (event.input_tokens + event.output_tokens)
+                    cost_usd = estimate_cost_usd(event.model, event.input_tokens, event.output_tokens)
+                    metadata: Dict[str, Any] = {
+                        "source": "kiro-gateway",
+                        "endpoint": event.endpoint,
+                        "client": event.client,
+                        "status_code": event.status_code,
+                    }
+                    if event.account_id:
+                        metadata["account_id"] = event.account_id
+                    if event.error:
+                        metadata["error"] = event.error
+
+                    usage_body: Dict[str, Any] = {
+                        "input": event.input_tokens,
+                        "output": event.output_tokens,
+                        "total": total_tokens,
+                    }
+                    gen_body: Dict[str, Any] = {
+                        "id": gen_id,
+                        "traceId": trace_id,
+                        "name": f"kiro:{event.endpoint}",
+                        "model": model_name,
+                        "startTime": start_ts,
+                        "endTime": end_ts,
+                        "level": level,
+                        "usage": usage_body,
+                        "metadata": metadata,
+                    }
+                    if completion_start_ts is not None:
+                        gen_body["completionStartTime"] = completion_start_ts
+                    if event.error:
+                        gen_body["statusMessage"] = event.error[:500]
+
+                    trace_body: Dict[str, Any] = {
+                        "id": trace_id,
+                        "timestamp": start_ts,
+                        "name": f"kiro-gateway:{event.client}",
+                        "tags": tags,
+                        "metadata": metadata,
+                    }
+
+                    return [
+                        {"id": str(uuid.uuid4()), "type": "trace-create", "timestamp": start_ts, "body": trace_body},
+                        {"id": str(uuid.uuid4()), "type": "generation-create", "timestamp": end_ts, "body": gen_body},
+                    ]
+
+
+                def build_langfuse_otlp(event: UsageEvent) -> Dict[str, Any]:
+                    \"\"\"Build an OTLP/HTTP JSON payload for Langfuse v4 /api/public/otel/v1/traces.\"\"\"
+                    trace_id = uuid.uuid4().hex
+                    span_id = uuid.uuid4().hex[:16]
+                    end_ns = int(datetime.now(timezone.utc).timestamp() * 1_000_000_000)
+                    dur_ns = int(max(0.0, event.duration_ms) * 1_000_000)
+                    start_ns = max(0, end_ns - dur_ns)
+                    model_name = (
+                        f"kiro/{event.model}"
+                        if event.model and not event.model.startswith("kiro/")
+                        else (event.model or "kiro/unknown")
+                    )
+                    level = "ERROR" if event.status_code >= 400 or event.error else "DEFAULT"
+                    cost_usd = estimate_cost_usd(event.model, event.input_tokens, event.output_tokens)
+                    tags = [
+                        "kiro-gateway",
+                        f"harness:{event.client}",
+                        f"client:{event.client}",
+                        f"endpoint:{event.endpoint}",
+                        f"model:{event.model}",
+                    ]
+                    if event.truncated:
+                        tags.append("truncated")
+                    attrs: list[Dict[str, Any]] = [
+                        {"key": "langfuse.observation.type", "value": {"stringValue": "generation"}},
+                        {"key": "langfuse.trace.name", "value": {"stringValue": f"kiro-gateway:{event.client}"}},
+                        {"key": "langfuse.trace.tags", "value": {"arrayValue": {"values": [{"stringValue": t} for t in tags]}}},
+                        {"key": "langfuse.observation.model.name", "value": {"stringValue": model_name}},
+                        {"key": "langfuse.observation.level", "value": {"stringValue": level}},
+                        {
+                            "key": "langfuse.observation.usage_details",
+                            "value": {"stringValue": json.dumps({"input": event.input_tokens, "output": event.output_tokens})},
+                        },
+                        {"key": "langfuse.observation.metadata.source", "value": {"stringValue": "kiro-gateway"}},
+                        {"key": "langfuse.observation.metadata.endpoint", "value": {"stringValue": event.endpoint}},
+                    ]
+                    if cost_usd > 0:
+                        attrs.append({
+                            "key": "langfuse.observation.cost_details",
+                            "value": {"stringValue": json.dumps({"total": cost_usd})},
+                        })
+                    if event.error:
+                        attrs.append({"key": "langfuse.observation.metadata.error", "value": {"stringValue": event.error[:500]}})
+
+                    return {
+                        "resourceSpans": [{
+                            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "kiro-gateway"}}]},
+                            "scopeSpans": [{
+                                "scope": {"name": "kiro-gateway/telemetry"},
+                                "spans": [{
+                                    "traceId": trace_id,
+                                    "spanId": span_id,
+                                    "name": f"kiro:{event.endpoint}",
+                                    "kind": 1,
+                                    "startTimeUnixNano": str(start_ns),
+                                    "endTimeUnixNano": str(end_ns),
+                                    "attributes": attrs,
+                                }],
+                            }],
+                        }]
+                    }
+
+
+                async def emit_langfuse(
+                    event: UsageEvent,
+                    skip_clients: Optional[Set[str]] = None,
+                ) -> bool:
+                    host = os.getenv("LANGFUSE_HOST", "").rstrip("/")
+                    if not host:
+                        return False
+
+                    if skip_clients is None:
+                        raw_skip = os.getenv("LANGFUSE_SKIP_CLIENTS", "pi,claude-cli,codex")
+                        skip_clients = {item.strip().lower() for item in raw_skip.split(",") if item.strip()}
+
+                    if event.client.lower() in skip_clients:
+                        return False
+
+                    use_otel = os.getenv("LANGFUSE_API_MODE", "").lower() in ("otel", "v4")
+                    url = f"{host}/api/public/otel/v1/traces" if use_otel else f"{host}/api/public/ingestion"
+                    payload = build_langfuse_otlp(event) if use_otel else {"batch": build_langfuse_batch(event)}
+                    try:
+                        async with httpx.AsyncClient(timeout=5.0) as client:
+                            resp = await client.post(
+                                url,
+                                json=payload,
+                            )
+                            if resp.status_code < 300:
+                                return True
+                            logger.debug(f"[Telemetry] Langfuse ingestion HTTP {resp.status_code}")
+                            return False
+                    except Exception as exc:
+                        logger.debug(f"[Telemetry] failed: {exc}")
+                        return False
+                """
+            )
+        )
+
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        pricing_patch = SCRIPT.parent / "patches" / "kiro-gateway-pricing.patch"
+        telemetry_patch = SCRIPT.parent / "patches" / "kiro-gateway-telemetry.patch"
+        for patch in (pricing_patch, telemetry_patch):
+            res = subprocess.run(
+                ["git", "-C", str(repo), "apply", "--check", str(patch)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"git apply --check failed for {patch.name}: {res.stderr}")
+            subprocess.run(["git", "-C", str(repo), "apply", str(patch)], check=True)
+
+        # Import the real patched modules with lightweight httpx/loguru stubs
+        fake_httpx = types.ModuleType("httpx")
+        fake_loguru = types.ModuleType("loguru")
+        fake_loguru.logger = types.SimpleNamespace(debug=lambda *_a, **_kw: None)
+        saved_modules = {k: sys.modules.get(k) for k in ("httpx", "loguru", "kiro", "kiro.pricing", "kiro.telemetry")}
+        sys.path.insert(0, str(repo))
+        try:
+            sys.modules["httpx"] = fake_httpx
+            sys.modules["loguru"] = fake_loguru
+            for mod_name in ("kiro", "kiro.pricing", "kiro.telemetry"):
+                sys.modules.pop(mod_name, None)
+            pricing_mod = importlib.import_module("kiro.pricing")
+            telemetry_mod = importlib.import_module("kiro.telemetry")
+
+            # Verify pricing suffix stripping & helium rule against real catalog.json
+            self.assertEqual(pricing_mod._strip_effort_suffixes("gemini-4-helium-xhigh"), "gemini-4-helium")
+            self.assertEqual(pricing_mod._strip_effort_suffixes("claude-sonnet-5.5:thinking-max"), "claude-sonnet-5.5")
+            catalog_path = SCRIPT.parent.parent.parent / "catalog.json"
+            self.assertEqual(
+                pricing_mod.estimate_cost_usd("kiro/gemini-4-helium-xhigh", 1_000_000, 1_000_000, catalog_file=str(catalog_path)),
+                12.0,
+            )
+
+            # Verify canonical model normalization
+            self.assertEqual(telemetry_mod.canonicalize_model_name("claude-sonnet-5-5"), "claude-sonnet-5.5")
+
+            # Verify redaction catches nested/prefixed secrets and stays linear
+            for raw, secret in (
+                ("Error: password=hunter2value", "hunter2value"),
+                ("env:API_KEY=hunter2value", "hunter2value"),
+                ("DEBUG=\nDB_PASSWORD=hunter2value", "hunter2value"),
+                ("cmd: TOK" + "EN=" + "sec" + "ret1234567890", "sec" + "ret1234567890"),
+                ("args: --password=hunter2value", "hunter2value"),
+                ("log: {password: hunter2value}", "hunter2value"),
+                ("Environment:\nDB_PASSWORD=hunter2value", "hunter2value"),
+                ('upstream error: password="hunter2value"', "hunter2value"),
+                ("password:\n  hunter2value", "hunter2value"),
+                ("password:\n\n  hunter2value", "hunter2value"),
+                ("password:\n  c2VjcmV0cGFzc3dvcmQxMg==", "c2VjcmV0"),
+                ("password:\n  abc:def123", "abc:def123"),
+                ('{"password":\n 12345678}', "12345678"),
+            ):
+                redacted = telemetry_mod._redact_error_text(raw, 500)
+                self.assertNotIn(secret, redacted, f"kiro patch leaked in {raw!r} -> {redacted!r}")
+
+            for adv in ("a:" * 15_000, "a=" * 15_000):
+                t0 = time.monotonic()
+                telemetry_mod._redact_error_text(adv, 500)
+                self.assertLess((time.monotonic() - t0) * 1000, 500)
+
+            # Verify response validation rejects malformed/falsy errors and partialSuccess rejections
+            mk_resp = lambda body: types.SimpleNamespace(text=body)
+            self.assertTrue(telemetry_mod._langfuse_response_ok(mk_resp(""), False))
+            self.assertTrue(telemetry_mod._langfuse_response_ok(mk_resp('{"errors": []}'), False))
+            self.assertFalse(telemetry_mod._langfuse_response_ok(mk_resp('{"errors": {}}'), False))
+            self.assertFalse(telemetry_mod._langfuse_response_ok(mk_resp('{"errors": false}'), False))
+            self.assertFalse(telemetry_mod._langfuse_response_ok(mk_resp('{"errors": [{"id": "1"}]}'), False))
+            self.assertTrue(telemetry_mod._langfuse_response_ok(mk_resp('{"partialSuccess": {"rejectedSpans": 0}}'), True))
+            self.assertFalse(telemetry_mod._langfuse_response_ok(mk_resp('{"partialSuccess": {"rejectedSpans": 1}}'), True))
+            self.assertFalse(telemetry_mod._langfuse_response_ok(mk_resp('{"partialSuccess": {"rejectedSpans": true}}'), True))
+
+            # Verify OTLP payload redacts error and normalizes model
+            ev = telemetry_mod.UsageEvent(
+                model="kiro/claude-sonnet-5-5",
+                input_tokens=100,
+                output_tokens=50,
+                status_code=500,
+                error="Error: password=hunter2value",
+                timestamp="2026-12-25T00:00:10Z",
+                duration_ms=500.0,
+            )
+            otlp = telemetry_mod.build_langfuse_otlp(ev)
+            span = otlp["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+            attrs = {a["key"]: a["value"] for a in span["attributes"]}
+            self.assertEqual(attrs["langfuse.observation.model.name"]["stringValue"], "kiro/claude-sonnet-5.5")
+            self.assertNotIn("hunter2value", attrs["langfuse.observation.status_message"]["stringValue"])
+            self.assertNotIn("hunter2value", attrs["langfuse.trace.output"]["stringValue"])
+            self.assertEqual(span["status"]["code"], 2)
+        finally:
+            sys.path.remove(str(repo))
+            for k, old in saved_modules.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
 
 
 if __name__ == "__main__":

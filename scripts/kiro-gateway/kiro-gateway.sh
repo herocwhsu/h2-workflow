@@ -291,7 +291,8 @@ fix_guard() {
     '^def canonicalize_model_name\(' \
     "$PATCH_FILE_TELEMETRY" \
     '^def _langfuse_response_ok\(' \
-    '^def _redact_error_window\('
+    '^def _redact_error_window\(' \
+    '^def _redact_error_name_values\('
 }
 
 # Expand a leading ~ to $HOME and make absolute.
@@ -446,9 +447,11 @@ render_env_file() {
   # gateway passes on as an empty 200 reply. Upstream default is enabled.
   # umask scoped to a subshell so it doesn't leak to the rest of the script.
   ( umask 077
-    printf 'PROXY_API_KEY=%s\nKIRO_CLI_DB_FILE=%s\nFIRST_TOKEN_TIMEOUT=240\nSTREAMING_READ_TIMEOUT=600\nSQLITE_READONLY=true\nFAKE_REASONING=false\nWEB_SEARCH_ENABLED=false\nDEFAULT_MAX_INPUT_TOKENS=1000000\n' "$key" "$db" > "$envf"
+    tmpf=$(mktemp "${envf}.XXXXXX")
+    trap 'rm -f "${tmpf:-}"' EXIT
+    printf 'PROXY_API_KEY=%s\nKIRO_CLI_DB_FILE=%s\nFIRST_TOKEN_TIMEOUT=240\nSTREAMING_READ_TIMEOUT=600\nSQLITE_READONLY=true\nFAKE_REASONING=false\nWEB_SEARCH_ENABLED=false\nDEFAULT_MAX_INPUT_TOKENS=1000000\n' "$key" "$db" > "$tmpf"
     if [[ -f "$CATALOG_FILE" ]]; then
-      printf 'PRICING_CATALOG_FILE=/app/catalog.json\n' >> "$envf"
+      printf 'PRICING_CATALOG_FILE=/app/catalog.json\n' >> "$tmpf"
     fi
     local lf_env="${LANGFUSE_ENV_FILE:-$HOME/.pi/agent/langfuse.env}"
     if [[ -f "$lf_env" ]]; then
@@ -473,15 +476,16 @@ render_env_file() {
         lf_host="${lf_host/localhost/host.docker.internal}"
         lf_host="${lf_host/127.0.0.1/host.docker.internal}"
         printf 'LANGFUSE_HOST=%s\nLANGFUSE_PUBLIC_KEY=%s\nLANGFUSE_SECRET_KEY=%s\nLANGFUSE_SKIP_CLIENTS=%s\n' \
-          "$lf_host" "$lf_pk" "$lf_sk" "$lf_skip" >> "$envf"
+          "$lf_host" "$lf_pk" "$lf_sk" "$lf_skip" >> "$tmpf"
         if [[ -n "$lf_cf_id" && -n "$lf_cf_secret" ]]; then
-          printf 'CF_ACCESS_CLIENT_ID=%s\nCF_ACCESS_CLIENT_SECRET=%s\n' "$lf_cf_id" "$lf_cf_secret" >> "$envf"
+          printf 'CF_ACCESS_CLIENT_ID=%s\nCF_ACCESS_CLIENT_SECRET=%s\n' "$lf_cf_id" "$lf_cf_secret" >> "$tmpf"
         fi
         if [[ -n "$lf_mode" ]]; then
-          printf 'LANGFUSE_API_MODE=%s\n' "$lf_mode" >> "$envf"
+          printf 'LANGFUSE_API_MODE=%s\n' "$lf_mode" >> "$tmpf"
         fi
       fi
-    fi )
+    fi
+    mv -f "$tmpf" "$envf" )
   chmod 600 "$envf"
   echo "Rendered $envf (chmod 600)"
   sync_hermes_env_key "$key"
