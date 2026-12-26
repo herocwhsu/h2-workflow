@@ -43,6 +43,19 @@ def _codex_output_is_error(output: Any) -> bool:
     return False
 
 
+def _rate_limit_summary(payload: dict) -> dict:
+    limits = payload.get("rate_limits")
+    summary = {}
+    if isinstance(limits, dict):
+        for name in ("primary", "secondary"):
+            window = limits.get(name)
+            if isinstance(window, dict):
+                fields = {key: window[key] for key in ("used_percent", "window_minutes", "resets_at", "resets_in_seconds") if key in window}
+                if fields:
+                    summary[name] = fields
+    return summary
+
+
 def latest_rate_limits(lines_or_path: Any) -> dict | None:
     return latest_rate_limits_with_timestamp(lines_or_path)[0]
 
@@ -62,18 +75,10 @@ def latest_rate_limits_with_timestamp(lines_or_path: Any) -> tuple[dict | None, 
         payload = row.get("payload")
         if not isinstance(payload, dict) or payload.get("type") != "token_count":
             continue
-        limits = payload.get("rate_limits")
-        if isinstance(limits, dict):
-            summary = {}
-            for name in ("primary", "secondary"):
-                window = limits.get(name)
-                if isinstance(window, dict):
-                    fields = {key: window[key] for key in ("used_percent", "window_minutes", "resets_at", "resets_in_seconds") if key in window}
-                    if fields:
-                        summary[name] = fields
-            if summary:
-                latest = summary
-                timestamp = row.get("timestamp")
+        summary = _rate_limit_summary(payload)
+        if summary:
+            latest = summary
+            timestamp = row.get("timestamp")
     return latest, timestamp
 
 
@@ -89,6 +94,7 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
 
     turns: dict[str, dict] = {}
     turn_order: list[str] = []
+    rate_limits_by_turn: dict[str, dict] = {}
     active_turn_id = "turn-0"
 
     def ensure_turn(tid: str, ts: str) -> dict:
@@ -135,6 +141,10 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
                     current_model = str(ts_cfg["model"])
                     if active_turn_id in turns and not turns[active_turn_id]["model"]:
                         turns[active_turn_id]["model"] = current_model
+            elif et == "token_count":
+                summary = _rate_limit_summary(payload)
+                if summary:
+                    rate_limits_by_turn[str(payload.get("turn_id") or active_turn_id)] = summary
             elif et == "task_started":
                 attr = payload.get("turn_attribution") or {}
                 active_turn_id = str(attr.get("turn_id") or payload.get("turn_id") or f"turn-{len(turn_order) + 1}")
@@ -204,7 +214,6 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
                     "total": int(u.get("total_tokens") or 0),
                 })
 
-    rate_limits = latest_rate_limits(rows)
     agent_tag = "codex-kiro" if model_provider == "kiro" else "codex"
     project = pathlib.Path(cwd).name if cwd else "workspace"
     events: list[dict] = []
@@ -305,6 +314,7 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
                 "body": span_body,
             })
 
+        rate_limits = rate_limits_by_turn.get(tid)
         tags = ["cli-sync", "harness:codex", f"agent:{agent_tag}", f"project:{project}", f"provider:{model_provider}"]
         events.append({
             "id": det_uuid(f"ev:codex:trace:{session_id}:{tid}"),

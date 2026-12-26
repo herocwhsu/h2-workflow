@@ -94,6 +94,43 @@ class TestSyncCliSessions(unittest.TestCase):
             self.assertIsNone(latest_rate_limits([{"type": "event_msg", "payload": {"type": "token_count", "rate_limits": "bad"}}]))
             self.assertIsNone(latest_rate_limits([]))
 
+    def test_otel_sync_does_not_resend_completed_codex_turn_when_quota_changes(self):
+        def turn(n, used_percent):
+            timestamp = f"2026-12-25T10:00:0{n}Z"
+            return [
+                {"timestamp": timestamp, "type": "turn_context", "payload": {"turn_id": f"t{n}", "model": "gpt-5"}},
+                {"timestamp": timestamp, "type": "response_item", "payload": {"type": "message", "role": "user", "content": f"turn {n}"}},
+                {"timestamp": timestamp, "type": "event_msg", "payload": {"type": "token_count", "rate_limits": {"primary": {"used_percent": used_percent}}}},
+                {"timestamp": timestamp, "type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "done"}},
+            ]
+
+        def post(events, cfg, *, on_batch_sent, **kwargs):
+            on_batch_sent([event["id"] for event in events])
+            return len(events), 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "rollout-test.jsonl"
+            state = path.with_name("state.json")
+            args = unittest.mock.MagicMock(
+                agent="codex", file=str(path), since_hours=0, force=False, dry_run=False,
+                capture="sanitized", quiet=True, prune_days=0.0, include_tmp=False,
+            )
+            cfg = {"host": "http://localhost:3000", "api_mode": "otel", "capture": "sanitized"}
+            with unittest.mock.patch.object(self.mod, "post_events", side_effect=post) as send:
+                write_jsonl(path, turn(1, 10))
+                self.assertEqual(self.mod._run_sync(args, cfg, state), 0)
+                write_jsonl(path, turn(1, 10) + turn(2, 20))
+                os.utime(path, (time.time() + 10, time.time() + 10))
+                self.assertEqual(self.mod._run_sync(args, cfg, state), 0)
+
+            self.assertEqual(send.call_count, 2)
+            first, second = ([e for e in call.args[0] if e["type"] == "trace-create"] for call in send.call_args_list)
+            self.assertEqual(len(first), 1)
+            self.assertEqual(len(second), 1)
+            self.assertNotEqual(first[0]["id"], second[0]["id"])
+            self.assertEqual(first[0]["body"]["metadata"]["codex_rate_limits"], {"primary": {"used_percent": 10}})
+            self.assertEqual(second[0]["body"]["metadata"]["codex_rate_limits"], {"primary": {"used_percent": 20}})
+
     def test_kiro_and_agy_family_mappings(self):
         from cli_sync.parsers.agy import _infer_agy_provider
         from cli_sync.parsers.kiro import parse_kiro_session
