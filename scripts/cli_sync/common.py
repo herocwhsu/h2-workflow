@@ -55,40 +55,71 @@ SECRET_FIELD = _SecretFieldMatcher()
 NOT_REDACTED = r"(?!(?:\w+\s+)?<REDACTED>(?:$|[\s\"',;)}&\]\\]))"
 _SK_CONTIGUOUS_RE = re.compile(r"[A-Za-z0-9_]{16}")
 
-SecretPattern = tuple[re.Pattern[str], Optional[Callable[[str], bool]], int]
+SecretPattern = tuple[re.Pattern[str], Optional[Callable[[str], bool]]]
 
 _keep_sk: Callable[[str], bool] = lambda m: not _SK_CONTIGUOUS_RE.search(m[3:])
-_keep_non_secret: Callable[[str], bool] = lambda name: not _is_secret_field(name)
 
 SECRET_PATTERNS: tuple[SecretPattern, ...] = (
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)"), None, 0),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), None, 0),
-    (re.compile(r"\b(?:sk|pk)-lf-[A-Za-z0-9_-]{8,}"), None, 0),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), _keep_sk, 0),
-    (re.compile(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}"), None, 0),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), None, 0),
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), None, 0),
-    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), None, 0),
-    (re.compile(r"\bnpm_[A-Za-z0-9]{30,}"), None, 0),
-    (re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]{10,}"), None, 0),
-    (re.compile(r"\bxapp-[A-Za-z0-9-]{10,}"), None, 0),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"), None, 0),
-    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), None, 0),
-    (re.compile(r"((?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s@/]+(?=@)", re.IGNORECASE), None, 0),
-    (re.compile(r"([?&](?:key|api[_-]?key|token|access[_-]?token|auth|sig|signature|secret|client[_-]?secret|password)=)[^&\s#\"']+", re.IGNORECASE), None, 0),
-    (re.compile(r"((?:Proxy-)?Authorization[\"']?\s*:\s*[\"']?(?:(?:Bearer|Basic|Token|Digest)\s+)?)[^\s\"']+", re.IGNORECASE), None, 0),
-    (re.compile(r"((?:Set-)?Cookie[\"']?\s*:\s*[\"']?)[^\r\n\"']+", re.IGNORECASE), None, 0),
-    (re.compile(r"(\bBearer\s+)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE), None, 0),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)"), None),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), None),
+    (re.compile(r"\b(?:sk|pk)-lf-[A-Za-z0-9_-]{8,}"), None),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), _keep_sk),
+    (re.compile(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}"), None),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), None),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), None),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), None),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{30,}"), None),
+    (re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]{10,}"), None),
+    (re.compile(r"\bxapp-[A-Za-z0-9-]{10,}"), None),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"), None),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), None),
+    (re.compile(r"((?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s@/]+(?=@)", re.IGNORECASE), None),
+    (re.compile(r"([?&](?:key|api[_-]?key|token|access[_-]?token|auth|sig|signature|secret|client[_-]?secret|password)=)[^&\s#\"']+", re.IGNORECASE), None),
+    (re.compile(r"((?:Proxy-)?Authorization[\"']?\s*:\s*[\"']?(?:(?:Bearer|Basic|Token|Digest)\s+)?)[^\s\"']+", re.IGNORECASE), None),
+    (re.compile(r"((?:Set-)?Cookie[\"']?\s*:\s*[\"']?)[^\r\n\"']+", re.IGNORECASE), None),
+    (re.compile(r"(\bBearer\s+)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE), None),
     # [ \t] and bounded line gap keep non-matching long inputs O(n) in Python re.
-    (re.compile(r"(\bmachine[ \t]+\S+[ \t][^\n]{0,256}?\bpassword[ \t]+)\S+", re.IGNORECASE), None, 0),
-    (re.compile(r"(\s(?:-u|--user)\s+[\"']?[^\s:\"'`]+:)[^\s\"']+"), None, 0),
-    (re.compile(r"(<([\w.-]+)>)[^<]+(?=</\2>)", re.IGNORECASE), _keep_non_secret, 2),
-    (re.compile(rf"(name:[ \t]*[\"']?(?<![\w.-])([\w.-]+)[\"']?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?value:[ \t]*){NOT_REDACTED}\S[^\n]*", re.IGNORECASE), _keep_non_secret, 2),
-    (re.compile(rf"^([ \t]*(?:-[ \t]+)?[\"']?([\w.-]+)[\"']?[ \t]*:[ \t]*)(?![|>\{{\[]){NOT_REDACTED}\S[^\n]*", re.IGNORECASE | re.MULTILINE), _keep_non_secret, 2),
-    (re.compile(rf'((?<![\w.-])([\w.-]+)["\']?\s*[:=](?!=)\s*"){NOT_REDACTED}(?:\\.|[^"\\\n])+(?=")', re.IGNORECASE), _keep_non_secret, 2),
-    (re.compile(rf"((?<![\w.-])([\w.-]+)[\"']?\s*[:=](?!=)\s*'){NOT_REDACTED}(?:\\.|[^'\\\n])+(?=')", re.IGNORECASE), _keep_non_secret, 2),
-    (re.compile(rf"((?<![\w.-])([\w.-]+)[\"']?\s*[:=](?!=)\s*){NOT_REDACTED}[^\s\"'`;&,)}}\]]+", re.IGNORECASE), _keep_non_secret, 2),
-    (re.compile(rf'((?<!\\)\\+"([\w.-]+)\\+"\s*:\s*\\+"){NOT_REDACTED}[^"\\]+', re.IGNORECASE), _keep_non_secret, 2),
+    (re.compile(r"(\bmachine[ \t]+\S+[ \t][^\n]{0,256}?\bpassword[ \t]+)\S+", re.IGNORECASE), None),
+    (re.compile(r"(\s(?:-u|--user)\s+[\"']?[^\s:\"'`]+:)[^\s\"']+"), None),
+)
+
+_XML_TAG_HEAD_RE = re.compile(r"<([\w.-]+)>", re.IGNORECASE)
+
+# Two-stage scanning: match only key+separator first, then anchored-match the value iff the key is secret.
+NAME_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        re.compile(r"name:[ \t]*[\"']?(?<![\w.-])([\w.-]+)[\"']?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?value:[ \t]*", re.IGNORECASE),
+        re.compile(rf"{NOT_REDACTED}\S[^\n]*", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"^[ \t]*(?:-[ \t]+)?[\"']?([\w.-]+)[\"']?[ \t]*:[ \t]*", re.IGNORECASE | re.MULTILINE),
+        re.compile(rf"(?![|>\{{\[]){NOT_REDACTED}\S[^\n]*", re.IGNORECASE),
+    ),
+    (
+        re.compile(r'(?<![\w.-])([\w.-]+)["\']?\s*[:=](?!=)\s*"', re.IGNORECASE),
+        re.compile(rf'{NOT_REDACTED}(?:\\.|[^"\\\n])+(?=")', re.IGNORECASE),
+    ),
+    (
+        re.compile(r"(?<![\w.-])([\w.-]+)[\"']?\s*[:=](?!=)\s*'", re.IGNORECASE),
+        re.compile(rf"{NOT_REDACTED}(?:\\.|[^'\\\n])+(?=')", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"(?<![\w.-])([\w.-]+)[\"']?[ \t]*[:=](?!=)[ \t]*", re.IGNORECASE),
+        re.compile(rf"{NOT_REDACTED}[^\s\"'`;&,)}}\]]+", re.IGNORECASE),
+    ),
+    # Indented next-line unquoted scalar (allows blank lines; unindented next lines stay untouched
+    # so empty env vars like `API_KEY=\nNODE_ENV=production` do not swallow the following assignment).
+    (
+        re.compile(r"(?<![\w.-])([\w.-]+)[\"']?[ \t]*[:=](?!=)(?:[ \t]*\r?\n)+[ \t]+", re.IGNORECASE),
+        re.compile(
+            rf"(?![\"']?[\w.-]+[\"']?[ \t]*(?::(?=\s|$)|=(?![=\s\"',;)}}\]]|$))){NOT_REDACTED}[^\s\"'`;&,)}}\]]+",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        re.compile(r'(?<!\\)\\+"([\w.-]+)\\+"\s*:\s*\\+"', re.IGNORECASE),
+        re.compile(rf'{NOT_REDACTED}[^"\\]+', re.IGNORECASE),
+    ),
 )
 
 _TMP_ROOTS = (
@@ -105,25 +136,75 @@ def det_uuid(key: str) -> str:
     return str(uuid.uuid5(NAMESPACE, key))
 
 
+def _redact_xml_tags(text: str) -> str:
+    parts: list[str] = []
+    last = 0
+    pos = 0
+    while True:
+        m = _XML_TAG_HEAD_RE.search(text, pos)
+        if m is None:
+            break
+        prefix_end = m.end()
+        name = m.group(1)
+        if _is_secret_field(name):
+            close_start = text.find("<", prefix_end)
+            closing = f"</{name}>"
+            if close_start > prefix_end and text[close_start : close_start + len(closing)].lower() == closing.lower():
+                parts.append(text[last:prefix_end])
+                parts.append("<REDACTED>")
+                last = close_start
+                pos = close_start + len(closing)
+                continue
+        pos = prefix_end
+    if not parts:
+        return text
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+def _redact_name_values(text: str, head: re.Pattern[str], value: re.Pattern[str]) -> str:
+    parts: list[str] = []
+    last = 0
+    pos = 0
+    while True:
+        m = head.search(text, pos)
+        if m is None:
+            break
+        prefix_end = m.end()
+        if _is_secret_field(m.group(1)):
+            vm = value.match(text, prefix_end)
+            if vm is not None:
+                parts.append(text[last:prefix_end])
+                parts.append("<REDACTED>")
+                last = vm.end()
+                pos = vm.end()
+                continue
+        pos = prefix_end
+    if not parts:
+        return text
+    parts.append(text[last:])
+    return "".join(parts)
+
+
 def redact_text(text: str) -> str:
     out = text
-    for pat, keep, name_group in SECRET_PATTERNS:
+    for pat, keep in SECRET_PATTERNS:
         has_group = bool(pat.groups)
 
         def _replace(
             m: re.Match[str],
             _keep: Optional[Callable[[str], bool]] = keep,
             _has_group: bool = has_group,
-            _name_group: int = name_group,
         ) -> str:
             matched = m.group(0)
-            if _keep is not None:
-                arg = m.group(_name_group) if _name_group else matched
-                if _keep(arg):
-                    return matched
+            if _keep is not None and _keep(matched):
+                return matched
             return f"{m.group(1)}<REDACTED>" if _has_group else "<REDACTED>"
 
         out = pat.sub(_replace, out)
+    out = _redact_xml_tags(out)
+    for head, value in NAME_VALUE_PATTERNS:
+        out = _redact_name_values(out, head, value)
     return out
 
 

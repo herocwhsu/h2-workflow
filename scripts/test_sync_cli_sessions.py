@@ -1364,7 +1364,7 @@ class TestSyncCliSessions(unittest.TestCase):
             self.assertTrue(self.mod.needs_sync(jsonl2, saved_after))
 
     def test_hardened_redaction_26_patterns_and_adversarial_latency(self):
-        self.assertGreaterEqual(len(self.mod.SECRET_PATTERNS), 26)
+        self.assertGreaterEqual(len(self.mod.SECRET_PATTERNS) + len(self.mod.NAME_VALUE_PATTERNS) + 1, 27)
         samples = [
             ("pem", "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END " + "RSA PRIVATE KEY-----", "MIIEowIBAAK"),
             ("jwt", "tok " + "eyJ" + "hbGciOiJIUzI1NiJ9" + ".eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0" + ".dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U end", "dozjgNryP4"),
@@ -1849,6 +1849,197 @@ class TestSyncCliSessions(unittest.TestCase):
             evs = self.mod.parse_codex_session(p)
             score_names = {e["body"]["name"] for e in evs if e["type"] == "score-create"}
             self.assertNotIn("cache_hit_rate", score_names)
+
+    def test_redact_text_catches_secrets_after_non_secret_prefixes_and_stays_linear(self):
+        cases = [
+            ("Error: password=hunter2value", "hunter2value"),
+            ("env:API_KEY=hunter2value", "hunter2value"),
+            ("DEBUG=\nDB_PASSWORD=hunter2value", "hunter2value"),
+            ("cmd: TOK" + "EN=" + "sec" + "ret1234567890", "sec" + "ret1234567890"),
+            ("args: --password=hunter2value", "hunter2value"),
+            ("log: {password: hunter2value}", "hunter2value"),
+            ("Environment:\nDB_PASSWORD=hunter2value", "hunter2value"),
+            ('{"error": "password=hunter2value"}', "hunter2value"),
+            ('foo="password=hunter2value"', "hunter2value"),
+            ('msg: "api_key": "hunter2value"', "hunter2value"),
+            ("<log><password>hunter2value</password></log>", "hunter2value"),
+            ("name: MESSAGE\nvalue: password=hunter2value", "hunter2value"),
+            ("password:\n  hunter2value", "hunter2value"),
+            ("password:\n\n  hunter2value", "hunter2value"),
+            ("password:\n  c2VjcmV0cGFzc3dvcmQxMg==", "c2VjcmV0"),
+            ('{"password":\n  c2VjcmV0cGFzcw==}', "c2VjcmV0"),
+            ("password:\n  abc:def123", "abc:def123"),
+            ('{"password":\n 12345678}', "12345678"),
+        ]
+        for raw, secret in cases:
+            out = self.mod.redact_text(raw)
+            self.assertNotIn(secret, out, f"leaked in {raw!r} -> {out!r}")
+        self.assertEqual(
+            self.mod.redact_text("API_KEY=\nNODE_ENV=production"),
+            "API_KEY=\nNODE_ENV=production",
+        )
+        self.assertEqual(
+            self.mod.redact_text("API_KEY=\n  NODE_ENV=production"),
+            "API_KEY=\n  NODE_ENV=production",
+        )
+        nested = self.mod.redact_text("credentials:\n  username: alice\n  password: hunter2value")
+        self.assertIn("username: alice", nested)
+        self.assertNotIn("hunter2value", nested)
+        for adv in ("a:" * 15_000, "a=" * 15_000, "name: a\nvalue: " * 3_000, "a:\n " * 15_000, "a:" + "\n" * 25_000 + "x"):
+            t0 = time.monotonic()
+            self.mod.redact_text(adv)
+            elapsed_ms = (time.monotonic() - t0) * 1000
+            self.assertLess(elapsed_ms, 500, f"adversarial redaction took {elapsed_ms:.1f}ms")
+
+    def test_otel_dedup_updates_in_progress_turn_when_tool_finishes_and_turn_completes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            sess_id = "sess-inprogress-otel"
+            jsonl = root / f"{sess_id}.jsonl"
+            state_path = root / "state.json"
+
+            # First snapshot: turn 1 is mid-tool (tool_use emitted, no tool_result or final answer yet)
+            rows = [
+                {
+                    "type": "user", "uuid": "u-1", "sessionId": sess_id, "cwd": "/work/myproj",
+                    "timestamp": "2026-12-25T10:00:00Z",
+                    "message": {"role": "user", "content": "run checks"},
+                },
+                {
+                    "type": "assistant", "uuid": "a-1", "sessionId": sess_id,
+                    "timestamp": "2026-12-25T10:00:01Z",
+                    "message": {
+                        "id": "m-1", "model": "claude-sonnet-5.5", "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "tu-1", "name": "Bash", "input": {"command": "pytest"}}],
+                        "usage": {"input_tokens": 100, "output_tokens": 20},
+                    },
+                },
+            ]
+            write_jsonl(jsonl, rows)
+
+            posted: list[list[dict]] = []
+
+            def fake_post(events, cfg, opener=None, trace_meta_override=None, on_batch_sent=None):
+                posted.append(list(events))
+                if on_batch_sent:
+                    on_batch_sent([e["id"] for e in events if e.get("id")])
+                return len(events), 0
+
+            cfg = {"host": "http://localhost:3000", "public_key": "pk-lf-1", "secret_key": "sk-lf-1", "api_mode": "otel", "capture": "sanitized"}
+            args = unittest.mock.MagicMock(
+                agent="claude", file=str(jsonl), since_hours=0, force=False, dry_run=False,
+                capture="sanitized", quiet=True, prune_days=0.0, include_tmp=False,
+            )
+
+            with unittest.mock.patch.object(self.mod, "post_events", side_effect=fake_post):
+                self.assertEqual(self.mod._run_sync(args, cfg, state_path), 0)
+            self.assertEqual(len(posted), 1)
+            gen1_id = next(e["id"] for e in posted[0] if e["type"] == "generation-create")
+
+            # Turn 1 finishes: tool fails, assistant emits final reply
+            rows.extend([
+                {
+                    "type": "user", "uuid": "u-tr-1", "sessionId": sess_id, "cwd": "/work/myproj",
+                    "timestamp": "2026-12-25T10:00:05Z",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "tu-1", "is_error": True, "content": "pytest failed: 1 error"}],
+                    },
+                },
+                {
+                    "type": "assistant", "uuid": "a-2", "sessionId": sess_id,
+                    "timestamp": "2026-12-25T10:00:08Z",
+                    "message": {
+                        "id": "m-2", "model": "claude-sonnet-5.5", "role": "assistant",
+                        "content": [{"type": "text", "text": "Tests failed with 1 error."}],
+                        "usage": {"input_tokens": 150, "output_tokens": 30},
+                    },
+                },
+            ])
+            write_jsonl(jsonl, rows)
+            os.utime(jsonl, (time.time() + 10, time.time() + 10))
+
+            with unittest.mock.patch.object(self.mod, "post_events", side_effect=fake_post):
+                self.assertEqual(self.mod._run_sync(args, cfg, state_path), 0)
+            self.assertEqual(len(posted), 2)
+            second = posted[1]
+            # Unchanged gen-1 must NOT be re-sent
+            self.assertNotIn(gen1_id, [e["id"] for e in second])
+            # Updated trace-create MUST be re-sent with final output and endTime
+            traces = [e for e in second if e["type"] == "trace-create"]
+            self.assertEqual(len(traces), 1)
+            self.assertIn("Tests failed with 1 error.", str(traces[0]["body"]["output"]))
+            self.assertEqual(traces[0]["body"]["endTime"], "2026-12-25T10:00:08Z")
+            # Updated tool span MUST be re-sent with ERROR level and output
+            spans = [e for e in second if e["type"] == "span-create"]
+            self.assertEqual(len(spans), 1)
+            self.assertEqual(spans[0]["body"]["level"], "ERROR")
+            self.assertIn("pytest failed", str(spans[0]["body"]["output"]))
+            # New gen-2 and updated tool_success_rate=0.0 score MUST be sent
+            self.assertEqual(len([e for e in second if e["type"] == "generation-create"]), 1)
+            tool_scores = [e for e in second if e["type"] == "score-create" and e["body"]["name"] == "tool_success_rate"]
+            self.assertEqual(len(tool_scores), 1)
+            self.assertEqual(tool_scores[0]["body"]["value"], 0.0)
+
+            # Third sync after adding turn 2 must NOT re-send any completed turn 1 event
+            turn1_trace_id = traces[0]["id"]
+            rows.extend([
+                {
+                    "type": "user", "uuid": "u-2", "sessionId": sess_id, "cwd": "/work/myproj",
+                    "timestamp": "2026-12-25T10:01:00Z",
+                    "message": {"role": "user", "content": "thanks"},
+                },
+                {
+                    "type": "assistant", "uuid": "a-3", "sessionId": sess_id,
+                    "timestamp": "2026-12-25T10:01:02Z",
+                    "message": {
+                        "id": "m-3", "model": "claude-sonnet-5.5", "role": "assistant",
+                        "content": [{"type": "text", "text": "welcome"}],
+                        "usage": {"input_tokens": 50, "output_tokens": 10},
+                    },
+                },
+            ])
+            write_jsonl(jsonl, rows)
+            os.utime(jsonl, (time.time() + 20, time.time() + 20))
+            with unittest.mock.patch.object(self.mod, "post_events", side_effect=fake_post):
+                self.assertEqual(self.mod._run_sync(args, cfg, state_path), 0)
+            self.assertEqual(len(posted), 3)
+            self.assertNotIn(turn1_trace_id, [e["id"] for e in posted[2]])
+
+    def test_post_json_batch_rejects_falsy_non_list_ingestion_errors(self):
+        from cli_sync.otlp import _post_json_batch
+
+        def make_opener(body_str: str):
+            class FakeResp:
+                status = 200
+                def read(self): return body_str.encode("utf-8")
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+            class FakeOpener:
+                def open(self, req, timeout=10): return FakeResp()
+            return FakeOpener()
+
+        for bad_body in ('{"errors": {}}', '{"errors": false}', '{"errors": 0}', '{"errors": ""}'):
+            sent, failed = _post_json_batch(
+                "http://localhost:3000/api/public/ingestion",
+                {"batch": []},
+                {"Content-Type": "application/json"},
+                3,
+                "ingestion",
+                opener=make_opener(bad_body),
+            )
+            self.assertEqual((sent, failed), (0, 3), f"expected failure for {bad_body}")
+
+        for ok_body in ('{"errors": []}', '{"errors": null}', "{}"):
+            sent, failed = _post_json_batch(
+                "http://localhost:3000/api/public/ingestion",
+                {"batch": []},
+                {"Content-Type": "application/json"},
+                3,
+                "ingestion",
+                opener=make_opener(ok_body),
+            )
+            self.assertEqual((sent, failed), (3, 0), f"expected success for {ok_body}")
 
 
 if __name__ == "__main__":

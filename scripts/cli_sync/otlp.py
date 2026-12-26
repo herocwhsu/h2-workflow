@@ -404,7 +404,7 @@ def _post_json_batch(
                         if errs:
                             n_err = min(len(errs), batch_len)
                             return batch_len - n_err, n_err
-                    elif errs:
+                    else:
                         return 0, batch_len
             elif kind == "otlp":
                 partial = data.get("partialSuccess")

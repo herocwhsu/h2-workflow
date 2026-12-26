@@ -33,6 +33,7 @@ from cli_sync.common import (  # noqa: E402,F401
     BATCH_SIZE,
     HTTP_TIMEOUT_S,
     MAX_CHARS,
+    NAME_VALUE_PATTERNS,
     NAMESPACE,
     SECRET_FIELD,
     SECRET_PATTERNS,
@@ -321,19 +322,14 @@ def _run_sync(args: argparse.Namespace, cfg: dict[str, str], state_path: pathlib
 
         ev_hashes = {str(e["id"]): event_content_hash(e) for e in events if e.get("id")}
         existing_sent = {} if args.force else get_sent_hashes(path, state)
-        is_otel = cfg.get("api_mode") == "otel"
         pending: list[dict[str, Any]] = []
         for ev in events:
             eid = str(ev.get("id") or "")
             if not eid:
                 pending.append(ev)
                 continue
-            if is_otel and ev.get("type") != "score-create":
-                if eid in existing_sent:
-                    continue
-            else:
-                if existing_sent.get(eid) == ev_hashes.get(eid):
-                    continue
+            if existing_sent.get(eid) == ev_hashes.get(eid):
+                continue
             pending.append(ev)
 
         if not pending:
