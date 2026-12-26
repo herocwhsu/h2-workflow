@@ -4,12 +4,14 @@
 
 export interface OutsideCapabilities {
 	agents: string[];
+	families?: string[];
 }
 
 export interface UsedAgent {
 	agent: string;
 	tier?: string;
 	model?: string;
+	source?: string;
 }
 
 export function parseUsedLine(stderr: string): UsedAgent | undefined {
@@ -22,11 +24,12 @@ export function parseUsedLine(stderr: string): UsedAgent | undefined {
 	const field = (key: string) => line.match(new RegExp(`(?:^|\\s)${key}=(\\S+)`))?.[1];
 	const agent = field("used");
 	if (!agent) return undefined;
-	return { agent, tier: field("tier"), model: field("model") };
+	const source = agent === "direct:pi" ? line.match(/(?:^|\s)source=(.*?)\s+skipped=/)?.[1] : undefined;
+	return { agent, tier: field("tier"), model: field("model"), ...(source ? { source } : {}) };
 }
 
 export function usedHeader(used: UsedAgent): string {
-	const detail = [used.model, used.tier].filter(Boolean).join(", ");
+	const detail = [used.model, used.tier === "-" && used.agent === "direct:pi" ? undefined : used.tier, used.source ? `source: ${used.source}` : undefined].filter(Boolean).join(", ");
 	return `[outside_agent used ${used.agent}${detail ? ` (${detail})` : ""}]`;
 }
 
@@ -36,6 +39,6 @@ export function describeOutsideAgents(caps: OutsideCapabilities | undefined): st
 	if (!caps || caps.agents.length === 0) {
 		return "No outside agents are enabled on this host (see `outside-agent.sh status`).";
 	}
-	const families = [...new Set(caps.agents.map((a) => FAMILY_LABEL[a.split(":")[1]] ?? a.split(":")[1]))].sort();
+	const families = [...new Set(caps.families ?? caps.agents.map((a) => FAMILY_LABEL[a.split(":")[1]] ?? a.split(":")[1]))].sort();
 	return `Enabled on this host: ${caps.agents.join(", ")} (families: ${families.join(", ")}).`;
 }

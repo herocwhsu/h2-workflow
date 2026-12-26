@@ -56,10 +56,10 @@ def outside_agents() -> list | None:
     return value["outsideAgents"]
 
 
-def kiro_mode() -> str:
-    gateway = load().get("kiroGateway")
+def kiro_mode(agent_dir: Path | None = None) -> str:
+    gateway = load(agent_dir / 'host-local.json' if agent_dir is not None else None).get("kiroGateway")
     mode = gateway.get("mode") if isinstance(gateway, dict) else None
     if mode in ("none", "local"):
         return mode
-    state = Path(os.environ.get('KIRO_GATEWAY_STATE_FILE') or agentfs.agent_dir() / 'kiro-gateway.state')
+    state = Path(os.environ.get('KIRO_GATEWAY_STATE_FILE') or (agent_dir or agentfs.agent_dir()) / 'kiro-gateway.state')
     return "local" if state.exists() else "none"

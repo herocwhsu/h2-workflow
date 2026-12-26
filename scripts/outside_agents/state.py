@@ -9,7 +9,7 @@ import agentfs
 import host_local
 import limits as qlimits
 
-from .catalog import DEFAULT_ORDER, KINDS, resolve_agent
+from .catalog import DEFAULT_ORDER, KINDS, pi_model, resolve_agent
 from .common import _now
 
 AUTH_DEMOTE = timedelta(days=7)
@@ -203,18 +203,27 @@ def record_auth(name: str, until: datetime) -> None:
     save_state(fresh)
 
 
-def _blocked(conf: list[str]) -> dict[str, str]:
-    hits = qlimits.check([f"agent:{n}" for n in conf])
-    return {src[len("agent:"):]: v["until"] for src, v in hits.items()}
+def limit_source(name: str, model: str | None = None) -> str:
+    if name == 'direct:pi':
+        model = model or pi_model()[0]
+        if model:
+            return f'model:{model}'
+    return f'agent:{name}'
+
+
+def _blocked(conf: list[str], model: str | None = None) -> dict[str, str]:
+    sources = {n: limit_source(n, model) for n in conf}
+    hits = qlimits.check(list(sources.values()))
+    return {n: hits[src]['until'] for n, src in sources.items() if src in hits}
 
 
 UNPARSED_LIMIT = timedelta(minutes=15)
 
 
-def _record_limit(name: str, out: str) -> dict:
+def _record_limit(name: str, out: str, model: str | None = None) -> dict:
     """Store a usage limit for `name`. One the shared parser cannot read blocks only this agent,
     briefly: a vague "limit reached" must not take a whole quota group (and Pi's models) out."""
-    source = f"agent:{name}"
+    source = limit_source(name, model)
     res = qlimits.record_text(source, out, by=name)
     if res["limited"]:
         return res
@@ -223,5 +232,5 @@ def _record_limit(name: str, out: str) -> dict:
     return {"limited": True, "key": source, **entry}
 
 
-def _earliest_reset(conf: list[str]) -> str | None:
-    return min(_blocked(conf).values(), key=datetime.fromisoformat, default=None)
+def _earliest_reset(conf: list[str], model: str | None = None) -> str | None:
+    return min(_blocked(conf, model).values(), key=datetime.fromisoformat, default=None)

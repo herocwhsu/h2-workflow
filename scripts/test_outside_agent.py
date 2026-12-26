@@ -315,11 +315,13 @@ class TestDirectPi(unittest.TestCase):
         self.assertEqual(oa_catalog.resolve_agent('pi'), 'direct:pi')
         for purpose in ('review', 'delegate', 'investigate'):
             argv = oa_argv.build_argv('direct:pi', 'hello', purpose, False, model='anthropic/claude-test')
-            self.assertEqual(argv[0], 'pi')
+            self.assertEqual(argv, ['pi', '-p', '--no-session', '--no-mcp', '--no-extensions', '--no-skills', '--no-prompt-templates', '--model', 'anthropic/claude-test', '--tools', 'read,grep,find,ls', '--', 'hello'])
             self.assertIn('read,grep,find,ls', argv)
             self.assertNotIn('bash', ','.join(argv))
         argv = oa_argv.build_argv('direct:pi', 'hello', 'review', False, model='anthropic/claude-test', allow_exec=True)
-        self.assertIn('read,grep,find,ls,bash', argv)
+        self.assertEqual(argv, ['pi', '-p', '--no-session', '--no-mcp', '--no-extensions', '--no-skills', '--no-prompt-templates', '--model', 'anthropic/claude-test', '--tools', 'read,grep,find,ls,bash', '--', 'hello'])
+        for prompt in ('/workflow-sync apply', ' \n /workflow-sync apply'):
+            self.assertEqual(oa_argv.build_argv('direct:pi', prompt, 'review', False, model='anthropic/claude-test')[-1], 'Task:\n' + prompt)
         with self.assertRaises(ValueError):
             oa_argv.build_argv('direct:pi', 'hello', 'delegate', True, model='anthropic/claude-test')
 
@@ -371,6 +373,54 @@ class TestDirectPi(unittest.TestCase):
                 self.assertEqual(oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', '--agent', 'pi', '--allow-edits', 'hello']), 2)
             self.assertIn('read-only', err.getvalue())
 
+    def test_pi_model_validation(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {'HOME': tmp, 'PI_CODING_AGENT_DIR': tmp, 'OUTSIDE_AGENT_DIR': tmp}):
+            with (unittest.mock.patch.object(oa_state, 'read_conf', return_value=['direct:pi']),
+                  unittest.mock.patch.object(oa_runner, 'precheck', return_value=None),
+                  unittest.mock.patch.object(oa_runner, 'run_one', return_value=('ok', 'OK'))):
+                for model in ('minimax/MiniMax-M3', 'openrouter/moonshotai/kimi-k2.7-code'):
+                    with self.subTest(model=model):
+                        self.assertEqual(oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', '--agent', 'pi', '--model', model, 'hello']), 0)
+                for model in ('-x/y', 'a/-bad', 'a/b c', 'a/../b'):
+                    with self.subTest(model=model):
+                        self.assertEqual(oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', '--agent', 'pi', '--model=' + model, 'hello']), 2)
+
+    def test_pi_resolved_family_filter_and_status(self):
+        import contextlib, io, json, os, tempfile
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {'HOME': tmp, 'PI_CODING_AGENT_DIR': tmp, 'OUTSIDE_AGENT_DIR': tmp}):
+            pathlib.Path(tmp, 'settings.json').write_text(json.dumps({'defaultProvider': 'anthropic', 'defaultModel': 'claude-test'}))
+            pathlib.Path(tmp, 'outside-agents.conf').write_text('pi\n')
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(oa_commands.main(['status', '--json']), 0)
+            self.assertEqual(json.loads(out.getvalue())['families'], ['claude'])
+            with unittest.mock.patch.object(oa_runner, 'precheck', return_value=None), unittest.mock.patch.object(oa_runner, 'run_one', return_value=('ok', 'OK')):
+                self.assertEqual(oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', '--family', 'claude', 'hello']), 0)
+            pathlib.Path(tmp, 'settings.json').unlink()
+            self.assertEqual(oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', '--family', 'claude', 'hello']), 2)
+
+    def test_pi_shared_hard_limits(self):
+        import json, os, tempfile, limits
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {'HOME': tmp, 'PI_CODING_AGENT_DIR': tmp, 'OUTSIDE_AGENT_DIR': tmp, 'H2_LIMITS_FILE': tmp + '/limits.json'}):
+            pathlib.Path(tmp, 'settings.json').write_text(json.dumps({'defaultProvider': 'anthropic', 'defaultModel': 'claude-test'}))
+            pathlib.Path(tmp, 'auth.json').write_text(json.dumps({'anthropic': {'type': 'oauth'}}))
+            with (unittest.mock.patch.object(oa_state, 'read_conf', return_value=['direct:pi', 'direct:claude']),
+                  unittest.mock.patch.object(oa_runner, 'precheck', return_value=None),
+                  unittest.mock.patch.object(oa_runner, 'run_one', return_value=('rate_limit', 'usage limit reached, resets in 2 days')) as run):
+                limits.record_text('agent:direct:claude', 'usage limit reached, resets in 2 days', by='test')
+                self.assertEqual(oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', 'hello']), 2)
+                run.assert_not_called()
+                limits.clear(limits.default_path())
+                self.assertEqual(oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', 'hello']), 2)
+                self.assertEqual([c.args[0] for c in run.call_args_list], ['direct:pi'])
+                self.assertIn('group:claude-sub', json.loads(pathlib.Path(tmp, 'limits.json').read_text())['limits'])
+                self.assertEqual(oa_commands.main(['reset', 'pi']), 0)
+                self.assertNotIn('group:claude-sub', json.loads(pathlib.Path(tmp, 'limits.json').read_text())['limits'])
+                limits.record_text('model:anthropic/claude-test', 'rate limit, retry in 5 minutes', by='test')
+                self.assertEqual(oa_commands.main(['reset']), 0)
+                self.assertNotIn('model:anthropic/claude-test', json.loads(pathlib.Path(tmp, 'limits.json').read_text())['limits'])
+
     def test_pi_missing_default_precheck(self):
         import os, tempfile
         with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {'HOME': tmp, 'PI_CODING_AGENT_DIR': tmp}):
@@ -411,7 +461,7 @@ class TestStatusJson(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             if conf_text is not None:
                 pathlib.Path(td, "outside-agents.conf").write_text(conf_text, encoding="utf-8")
-            env = {**os.environ, "OUTSIDE_AGENT_DIR": td}
+            env = {**os.environ, "OUTSIDE_AGENT_DIR": td, "PI_CODING_AGENT_DIR": td}
             res = subprocess.run(["python3", str(SCRIPT_PATH), "status", "--json"],
                                  text=True, capture_output=True, env=env, timeout=30)
             self.assertEqual(res.returncode, 0, res.stderr)

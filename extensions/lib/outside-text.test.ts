@@ -9,6 +9,12 @@ test("parseUsedLine reads the agent, tier and model the script used", () => {
 	assert.equal(parseUsedLine("nothing here"), undefined);
 });
 
+test("direct pi header preserves the full model source", () => {
+	const used = parseUsedLine('used=direct:pi tier=- model=anthropic/claude-opus-5-5 source=settings.json defaultModel (mtime 2026-01-01 10:00) skipped=-');
+	assert.ok(used);
+	assert.equal(usedHeader(used), '[outside_agent used direct:pi (anthropic/claude-opus-5-5, source: settings.json defaultModel (mtime 2026-01-01 10:00))]');
+});
+
 test("usedHeader shows what actually ran", () => {
 	assert.equal(
 		usedHeader({ agent: "agy:gemini", tier: "better", model: "gemini-4-neon-medium" }),
@@ -23,6 +29,10 @@ test("describeOutsideAgents lists only what this host can run", () => {
 	assert.match(text, /direct:claude/);
 	assert.match(text, /families: claude, gemini/);
 	assert.doesNotMatch(text, /codex|kiro|gpt/);
+});
+
+test("describeOutsideAgents uses resolved status families for direct pi", () => {
+	assert.match(describeOutsideAgents({ agents: ["direct:pi"], families: ["claude"] }), /families: claude/);
 });
 
 test("describeOutsideAgents without host info says so instead of listing everything", () => {

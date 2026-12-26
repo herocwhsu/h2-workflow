@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 import agentfs
+import host_local
 
 from .packages import installed_workflow_roots
 
@@ -105,10 +106,7 @@ def diagnose(
     if config_check.ok and isinstance(harnesses, dict) and any(not isinstance(v, bool) for v in harnesses.values()):
         config_check = Check('host-local', True, 'host-local.json', 'harnesses contains non-boolean values; ignored', 'WARN')
     source = 'host-local.json' if 'outsideAgents' in config else 'outside-agents.conf (legacy)'
-    gateway = config.get('kiroGateway')
-    mode = gateway.get('mode') if isinstance(gateway, dict) else None
-    if mode not in ('local', 'none'):
-        mode = 'local' if (agent_dir / 'kiro-gateway.state').exists() else 'none'
+    mode = host_local.kiro_mode(agent_dir)
     roots = installed_workflow_roots(agent_dir)
     duplicate = len(roots) > 1
     extra = [config_check, Check('outsideAgents', True, '', source), Check('kiro mode', True, '', mode),

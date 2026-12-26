@@ -134,7 +134,9 @@ def build_argv(
     chosen = ["--model", effective, *(["--effort", effort] if effort else [])]
     if name == 'direct:pi':
         tools = 'read,grep,find,ls' + (',bash' if purpose == 'review' and allow_exec else '')
-        argv = ['pi', '-p', '--no-session', '--no-mcp', '--model', effective, '--tools', tools, '--', prompt]
+        if prompt.lstrip().startswith('/'):
+            prompt = 'Task:\n' + prompt
+        argv = ['pi', '-p', '--no-session', '--no-mcp', '--no-extensions', '--no-skills', '--no-prompt-templates', '--model', effective, '--tools', tools, '--', prompt]
     elif KINDS[name].runner == "kiro-cli":
         if exec_ok:
             trust = "fs_read,grep,glob,execute_bash"

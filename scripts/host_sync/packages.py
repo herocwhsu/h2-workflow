@@ -39,7 +39,7 @@ def installed_workflow_roots(agent_dir: pathlib.Path, home: pathlib.Path | None 
         spec = item if isinstance(item, str) else item.get('source') if isinstance(item, dict) else None
         if not isinstance(spec, str):
             continue
-        if re.fullmatch(r'(?:git:github\.com/|https://github\.com/|git@github\.com:|ssh://git@github\.com/)herocwhsu/h2-workflow(?:\.git)?(?:@[^/]+)?', spec):
+        if re.fullmatch(r'(?:git:)?(?:(?:https?://|ssh://)(?:[^/@]+@)?github\.com/|(?:[^/@]+@)?github\.com[:/])herocwhsu/h2-workflow(?:\.git)?(?:@.+)?', spec):
             root = agent_dir / 'git/github.com/herocwhsu/h2-workflow'
             if root.is_dir():
                 roots.append(root.resolve())

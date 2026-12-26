@@ -38,6 +38,27 @@ class TestDoctor(unittest.TestCase):
         root.rmdir()
         self.assertEqual(installed_workflow_roots(self.agent), [local.resolve()])
 
+    def test_git_sources_with_schemes_and_slash_refs(self):
+        from host_sync.packages import installed_workflow_roots
+        root = self.agent / 'git/github.com/herocwhsu/h2-workflow'
+        root.mkdir(parents=True)
+        for prefix in ('git:github.com/', 'https://github.com/', 'git@github.com:', 'ssh://git@github.com/', 'git:https://github.com/', 'git:ssh://git@github.com/'):
+            for suffix in ('', '.git', '@feature/review', '.git@feature/review'):
+                spec = prefix + 'herocwhsu/h2-workflow' + suffix
+                with self.subTest(spec=spec):
+                    (self.agent / 'settings.json').write_text(json.dumps({'packages': [spec]}))
+                    self.assertEqual(installed_workflow_roots(self.agent), [root.resolve()])
+
+    def test_kiro_mode_honors_state_file_override(self):
+        state = pathlib.Path(self.tmp.name) / 'gateway.state'
+        state.touch()
+        with patch.dict(os.environ, {'KIRO_GATEWAY_STATE_FILE': str(state)}):
+            checks = diagnose(which=lambda name: '/bin/' + name, platform='darwin', node_version=lambda: (24, 0, 0), agent_dir=self.agent)
+            self.assertEqual(next(c.detail for c in checks if c.name == 'kiro mode'), 'local')
+            (self.agent / 'host-local.json').write_text(json.dumps({'kiroGateway': {'mode': 'none'}}))
+            checks = diagnose(which=lambda name: '/bin/' + name, platform='darwin', node_version=lambda: (24, 0, 0), agent_dir=self.agent)
+            self.assertEqual(next(c.detail for c in checks if c.name == 'kiro mode'), 'none')
+
     def test_host_configuration_and_package_diagnostics(self):
         local = pathlib.Path(self.tmp.name) / 'local'
         local.mkdir()

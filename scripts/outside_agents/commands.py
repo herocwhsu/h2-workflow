@@ -60,7 +60,10 @@ def cmd_run(a: argparse.Namespace) -> int:
     if tier and a.model:
         _say("--tier cannot be used with --model")
         return 2
-    if a.model is not None and not (MODEL_RE.fullmatch(a.model) or re.fullmatch(r'[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9._-]*', a.model)):
+    pi_target = resolve_agent(getattr(a, 'agent', '') or '') == 'direct:pi' or getattr(a, 'runner', None) == 'pi'
+    pi_valid = (a.model is not None and re.fullmatch(r'[a-z0-9][a-z0-9-]*/[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,127}', a.model)
+                and '..' not in a.model.split('/'))
+    if a.model is not None and not (pi_valid if pi_target else MODEL_RE.fullmatch(a.model)):
         _say(f"--model {a.model!r}: use a name from `agy models` (a-z, 0-9, '.', '-')")
         return 2
     a.timeout = resolve_timeout(a.timeout, a.purpose)
@@ -90,8 +93,10 @@ def cmd_run(a: argparse.Namespace) -> int:
             _say(f"--runner {runner} has no enabled candidates in {state.conf_path()}")
             return 2
         conf = pool
+    model = a.model
+    pi_resolved, pi_source = (model, '--model') if model else pi_model()
     if family:
-        pool = [c for c in conf if KINDS[c].family == family]
+        pool = [c for c in conf if (model_family(pi_resolved or '') if c == 'direct:pi' else KINDS[c].family) == family]
         if not pool:
             _say(f"--family {family_raw} has no matching candidates")
             return 2
@@ -102,8 +107,6 @@ def cmd_run(a: argparse.Namespace) -> int:
             _say(f"--model needs agy:gemini in {state.conf_path()} (or pass --runner)")
             return 2
         conf = ["agy:gemini"]
-    model = a.model
-    pi_resolved, pi_source = (model, '--model') if model else pi_model()
     if not model:
         try:
             load_models()
@@ -117,16 +120,16 @@ def cmd_run(a: argparse.Namespace) -> int:
     groups = quota.cached_groups()
     quotas = {}
     def group_for(name: str) -> str:
-        source = f'model:{pi_resolved}' if name == 'direct:pi' and pi_resolved else f'agent:{name}'
+        source = state.limit_source(name, pi_resolved)
         return qlimits.quota_group(source, catalog, qlimits._source_auth(source, None))
     for name in conf:
         entry = groups.get(group_for(name))
         if isinstance(entry, dict) and type(entry.get('band')) is int and entry['band'] in (0, 1, 2) and type(entry.get('bucket')) is int and 0 <= entry['bucket'] <= 9:
             quotas[name] = (entry['band'], entry['bucket'])
-    order, skipped = order_candidates(conf, loaded, now, a.purpose, a.from_, blocked=state._blocked(conf), quota=quotas, families={'direct:pi': model_family(pi_resolved or '')})
+    order, skipped = order_candidates(conf, loaded, now, a.purpose, a.from_, blocked=state._blocked(conf, pi_resolved), quota=quotas, families={'direct:pi': model_family(pi_resolved or '')})
     notes = [f"{n}({why})" for n, why in capability_skipped + skipped]
     if not order:
-        reset = state._earliest_reset(conf) or "n/a"
+        reset = state._earliest_reset(conf, pi_resolved) or "n/a"
         _say(f"no candidate available; skipped={','.join(notes)}; earliest reset {reset}")
         return 2
     bad = exec_flag_error(a)
@@ -238,7 +241,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             f"{name}(timeout after {a.timeout}s)" if cls == "transient" else f"{name}({cls})"
         )
         if cls == "rate_limit":
-            limit = state._record_limit(name, out)
+            limit = state._record_limit(name, out, pi_resolved)
             limited.add(limit["key"])
             notes[-1] = f"{name}(rate_limit until {datetime.fromisoformat(limit['until']).astimezone():%Y-%m-%d %H:%M})"
         elif cls == "auth":
@@ -252,7 +255,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             else:
                 _say(f"{name} failed with an unclassified error, stopping:\n{out}")
             return 2
-    earliest = state._earliest_reset(conf)
+    earliest = state._earliest_reset(conf, pi_resolved)
     tail = f"; earliest reset {earliest}" if earliest else ""
     _say(f"no candidate succeeded; tried={','.join(notes)}{tail}")
     return 2
@@ -390,7 +393,9 @@ def _status_json() -> int:
         listed, out = [], {"agents": [], "error": str(e)}
     out["source"] = state.source()
     fam = {"openai": "gpt"}
-    out["families"] = sorted({fam.get(KINDS[n].family, KINDS[n].family) for n in listed})
+    pi_family = model_family(pi_model()[0] or '')
+    families = [pi_family if n == 'direct:pi' else KINDS[n].family for n in listed]
+    out["families"] = sorted({fam.get(f, f) for f in families})
     out["runners"] = sorted({KINDS[n].runner for n in listed})
     out["limited"] = state._blocked(listed)
     print(json.dumps(out))
@@ -441,7 +446,8 @@ def cmd_reset(a: argparse.Namespace) -> int:
     groups = catalog.get("quotaGroups") or {}
     if target in KINDS:
         st["auth"].pop(target, None)
-        qlimits.clear(path, [f"agent:{target}", f"group:{qlimits.quota_group(f'agent:{target}', catalog)}"])
+        source = state.limit_source(target)
+        qlimits.clear(path, [source, f"group:{qlimits.quota_group(source, catalog, qlimits._source_auth(source, None))}"])
     elif target:
         group = state._OLD_GROUPS.get(target, target)
         members = (groups.get(group) or {}).get("outside") or []
@@ -449,7 +455,9 @@ def cmd_reset(a: argparse.Namespace) -> int:
     else:
         # Outside agents only: Pi-only groups and model limits belong to subagents.
         st["auth"] = {}
-        keys = [f"agent:{n}" for n in KINDS] + [f"group:{g}" for g, spec in groups.items() if spec.get("outside")]
+        keys = [state.limit_source(n) for n in KINDS] + [f"group:{g}" for g, spec in groups.items() if spec.get("outside")]
+        pi_source = state.limit_source('direct:pi')
+        keys.append(f"group:{qlimits.quota_group(pi_source, catalog, qlimits._source_auth(pi_source, None))}")
         qlimits.clear(path, keys)
     state.save_state(st)
     return 0
