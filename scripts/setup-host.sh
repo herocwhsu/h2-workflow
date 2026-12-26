@@ -55,8 +55,9 @@ if [[ "$CHECK_ONLY" -eq 1 || "$UNINSTALL" -eq 1 ]]; then
   exit 0
 fi
 
-if [[ ! -f "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/outside-agents.conf" ]]; then
-  echo "[setup-host] No outside-agents.conf yet. Detect usable outside agents with: bash $REPO_DIR/scripts/outside-agent.sh init"
+if [[ ! -f "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/outside-agents.conf" ]] &&
+   ! PYTHONPATH="$REPO_DIR/scripts${PYTHONPATH:+:$PYTHONPATH}" python3 -c 'import host_local; raise SystemExit(0 if "outsideAgents" in host_local.load() else 1)'; then
+  echo "[setup-host] No outside agents configured yet. Detect usable outside agents with: bash $REPO_DIR/scripts/outside-agent.sh init"
 fi
 
 if ! command -v pi >/dev/null 2>&1; then

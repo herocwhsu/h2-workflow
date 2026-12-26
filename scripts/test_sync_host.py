@@ -684,6 +684,57 @@ class TestSyncHost(unittest.TestCase):
             expected = f"python3 {(REPO_DIR / 'scripts' / 'sync-cli-sessions.py').resolve()} --hook-bg agy"
             self.assertEqual(data["langfuse-sync"]["Stop"][0]["command"], expected)
 
+    def test_catalog_import_does_not_eagerly_load_other_host_sync_modules(self):
+        env = dict(os.environ, PYTHONPATH=str(REPO_DIR / "scripts"))
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; import host_sync.catalog; "
+                "loaded = sorted(m for m in sys.modules if m.startswith('host_sync.')); "
+                "assert loaded == ['host_sync.catalog'], loaded",
+            ],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_host_sync_lazy_exports_resolve_all_symbols(self):
+        import host_sync
+        for name in host_sync.__all__:
+            self.assertTrue(hasattr(host_sync, name), name)
+            self.assertIn(name, dir(host_sync))
+
+    def test_setup_host_suggests_init_only_without_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            agent = home / ".pi" / "agent"
+            fake_bin = pathlib.Path(tmp) / "bin"
+            fake_bin.mkdir()
+            pi_stub = fake_bin / "pi"
+            pi_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            pi_stub.chmod(0o755)
+            env = dict(os.environ, HOME=str(home), PI_CODING_AGENT_DIR=str(agent),
+                       PATH=f"{fake_bin}:{os.environ['PATH']}", H2_WORKFLOW_SKIP_RUNTIME_VENV="1")
+            cmd = ["/bin/bash", str(REPO_DIR / "scripts" / "setup-host.sh"), "--skip-models", "--skip-env", "--skip-shell-rc", "--skip-hooks", "--skip-packages"]
+            for config, legacy, expected in [
+                (None, False, True),
+                ({"profiles": ["work"]}, False, True),
+                ({"outsideAgents": []}, False, False),
+                ({}, True, False),
+            ]:
+                with self.subTest(config=config, legacy=legacy):
+                    local = agent / "host-local.json"
+                    conf = agent / "outside-agents.conf"
+                    local.unlink(missing_ok=True)
+                    conf.unlink(missing_ok=True)
+                    if config is not None:
+                        local.write_text(json.dumps(config))
+                    if legacy:
+                        conf.write_text("agy\n")
+                    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual("outside-agent.sh init" in proc.stdout, expected, proc.stdout)
+
     def test_setup_host_sh_runs_with_no_args_under_system_bash(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = self._make_fake_home(tmp)

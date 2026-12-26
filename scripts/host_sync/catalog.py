@@ -142,15 +142,3 @@ def detect_key_expr(mode: str = "auto", agent_dir: Optional[pathlib.Path] = None
     if resolved_mode == "env":
         return "$KIRO_PROXY_KEY"
     raise ValueError(f"Invalid key_mode: {mode} (expected auto|keychain|secret-tool|env)")
-
-
-def get_outside_agent_models(catalog_path: Optional[pathlib.Path] = None) -> dict[str, dict[str, str]]:
-    catalog = load_catalog(catalog_path)
-    raw = catalog.get("outsideAgents")
-    return raw if isinstance(raw, dict) else {}
-
-
-def get_provider_configs(catalog_path: Optional[pathlib.Path] = None) -> dict[str, Any]:
-    catalog = load_catalog(catalog_path)
-    raw = catalog.get("providers")
-    return raw if isinstance(raw, dict) else {}

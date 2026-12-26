@@ -61,7 +61,7 @@ interface HostOutsideAgents {
 	runners: string[];
 }
 
-/** Agents enabled in this host's outside-agents.conf; read once at load (`/reload` after editing it). */
+/** Agents enabled by host-local.json (or legacy outside-agents.conf); read once at load (`/reload` after editing). */
 function readHostOutsideAgents(): HostOutsideAgents | undefined {
 	try {
 		const out = execFileSync("bash", [scriptPath(), "status", "--json"], {
