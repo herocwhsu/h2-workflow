@@ -150,5 +150,4 @@ Phase 5b — done: gateway mode gating, installed-package sync guard, and host c
 ## Open questions
 
 - Quota thresholds: demote at 60%, last resort at 85%.
-- Whether a non-interactive Claude usage source exists.
 - Whether the main session should later switch model automatically, after a week of warnings.

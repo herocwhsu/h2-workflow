@@ -13,7 +13,7 @@ A portable **Pi package** (no Pi fork required) that brings a lean, model-agnost
   - `subagent/` — Multi-model subagents (`single`, `parallel`, `chain`) with bundled roles, user/project overrides, and `/agents` inspection. Models are allocated from what this host can run (see [Subagent models and usage limits](docs/subagents.md#subagent-models-and-usage-limits)).
   - `goal-loop.ts` — Provider-agnostic autonomous loop (`/loop [--max N] [--verify "cmd"] <task>`) that works across `kiro-claude`, `antigravity`, and any other Pi provider, auto-scoring `--verify` pass/fail into Langfuse.
   - `harness-gates.ts` — Mechanically runs `agent-harness.json` `verify` commands and shell syntax checks on `agent_before_settle` (`/gates [status|on|off|run]`), auto-scoring gate pass/fail into Langfuse.
-  - `outside-agent.ts` — `outside_agent` tool + `/outside [status|delegate|review|investigate <prompt>]`. Runs outside agents through bundled `scripts/outside-agent.sh` (models from `catalog.json` `outsideAgents`; override the script with `OUTSIDE_AGENT_SH`). Agents are named `<runner>:<family>`; see [Outside agents](docs/outside-agents.md). No OAuth reuse, so no Antigravity ToS risk. Disable with `H2_WORKFLOW_DISABLE_OUTSIDE=1`.
+  - `outside-agent.ts` — `outside_agent` tool + `/outside [status|delegate|review|investigate <prompt>]`. Runs outside agents through bundled `scripts/outside-agent.sh` (models derived from `catalog.json` `subagentTiers` with optional `outsideAgents` pins; override the script with `OUTSIDE_AGENT_SH`). Agents are named `<runner>:<family>`; see [Outside agents](docs/outside-agents.md). No OAuth reuse, so no Antigravity ToS risk. Disable with `H2_WORKFLOW_DISABLE_OUTSIDE=1`.
   - `langfuse-trace.ts` — Zero-dependency Langfuse exporter (every trace tagged `harness:pi`, plus `work_id`, `work_source`, `phase`, per-turn token/cache usage, tool spans, nested subagents, automatic gate scores, and deterministic efficiency scores: `turns_per_trace`, `tool_calls_per_trace`, `tool_success_rate`, `cache_hit_rate`; `/langfuse [status|ping|reload|on|off|capture|switch|score]`; opt-in `LANGFUSE_API_MODE=otel` sends OTLP/HTTP to `/api/public/otel/v1/traces`, and failed batches are spooled to `~/.pi/agent/langfuse-spool/<host>/` and re-sent on the next flush). Works identically with local Langfuse v2 (`http://localhost:3000`) and remote Langfuse v3 (`https://langfuse.example.com`).
 - **Lean 4-Step Workflow Prompts (`prompts/`)**
   1. `/intake <ref, URL, or topic>` — `scout` subagent gathers context from any source (Slack, Jira, GitHub, Confluence, Apidog, or pasted spec) + repo scan into a compact brief.
@@ -34,54 +34,56 @@ A portable **Pi package** (no Pi fork required) that brings a lean, model-agnost
 
 Node 24 or newer is required (default it with `volta install node@24`, `nvm alias default 24` or your package manager): the extensions use regex modifiers that Node 22 rejects, and `langfuse-trace.ts` fails to load there.
 
+Recommended git-package install (works identically on every host):
+
 ```bash
 # 1. Install Pi (if not installed)
 curl -fsSL https://pi.dev/install.sh | sh
 
-# 2. Local development install (or use git:github.com/<user>/h2-workflow after pushing)
-bash scripts/setup-host.sh
+# 2. Install h2-workflow as a Pi git package
+pi install git:github.com/herocwhsu/h2-workflow
 
-# Optional: also symlink templates/AGENTS.md (lean Pi-native engineering rules) -> ~/.pi/agent/AGENTS.md
-bash scripts/setup-host.sh --with-rules
+# 3. Sync host files, CLI hooks, runtime venv, declared packages, and optional skill profiles
+W="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/git/github.com/herocwhsu/h2-workflow"
+python3 "$W/scripts/sync-host.py" --apply          # add --profile work,private,infra and/or --with-rules as needed
+
+# 4. Detect usable outside agents (writes host-local.json) and check optional tools
+bash "$W/scripts/outside-agent.sh" init
+python3 "$W/scripts/sync-host.py" --doctor
 ```
 
-Or without `kiro-gateway` models:
-```bash
-pi install git:github.com/<user>/h2-workflow
-```
+Open a new shell (or source your shell rc), start `pi` (or run `/reload`), and verify with `/model` and `/agents`.
 
-To remove h2-workflow's host changes, and for where credentials and runtime state live, see [Host setup](docs/host-setup.md).
+If you are intentionally installing from a local git clone instead of the git package, run `bash scripts/setup-host.sh` (add `--profile ...` or `--with-rules` as needed), then `bash scripts/outside-agent.sh init`.
+
+For per-host options (`kiroGateway.mode`, Pi `"transport": "sse"` for Codex quota headers), credentials, migration, and uninstall, see [Host setup](docs/host-setup.md).
 
 ## Update
 
-Update on any host anytime (just sync + restart Pi or `/reload` — no manual re-config):
-```bash
-# If installed via `pi install git:...`:
-pi update --extensions
+Run updates from the **installed** h2-workflow copy, not from a separate development checkout (implicit `sync-host.py --apply` exits 2 from a non-installed checkout):
 
-# If installed from a local git clone:
-git pull && python3 scripts/sync-host.py --apply
-
-# Or from inside Pi:
-/workflow-sync pull
-```
-One command for everything (pull, host sync, Pi packages, and kiro-gateway / kiro-acp when installed):
 ```bash
-bash scripts/update-all.sh                   # each step runs even if one fails; exit 1 if any failed
-bash scripts/update-all.sh --bump-external   # first move pinned external skills to upstream HEAD (edits host-config.json; review the diff)
-bash scripts/update-all.sh --pi              # also update pi itself and model catalogs
-bash scripts/update-all.sh --clis            # also run `update` on claude, codex, agy and kiro-cli, then re-run the permission tests
-bash scripts/update-all.sh --check           # preview only: host-sync changes plus a current vs latest version table for pi, its npm packages, claude, codex, agy and kiro-cli
+W="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/git/github.com/herocwhsu/h2-workflow"
+
+# One command for everything (pull, host sync, Pi packages, and kiro-gateway / kiro-acp when enabled):
+bash "$W/scripts/update-all.sh"                   # each step runs even if one fails; exit 1 if any failed
+bash "$W/scripts/update-all.sh" --bump-external   # first move pinned external skills to upstream HEAD (edits host-config.json; review the diff)
+bash "$W/scripts/update-all.sh" --pi              # also update pi itself and model catalogs
+bash "$W/scripts/update-all.sh" --clis            # also run `update` on claude, codex, agy and kiro-cli, then re-run the permission tests
+bash "$W/scripts/update-all.sh" --check           # preview only: host-sync changes plus a current vs latest version table for pi, its npm packages, claude, codex, agy and kiro-cli
 ```
+
+After updating, run `/reload` inside Pi (or restart `pi`). Older hosts still using `outside-agents.conf` can migrate once without re-probing via `bash "$W/scripts/outside-agent.sh" init --migrate`. You can also pull and sync from inside Pi with `/workflow-sync pull`.
+
 The CLIs are only upgraded with `--clis`, because the outside-agent permission and sandbox behavior was verified against specific versions; the run ends with `test_outside_agent_permissions` and `test_outside_agent_sandbox`, and their failure makes the run exit 1. The permission tests detect which of `claude`, `codex`, `agy` and `kiro-cli` are installed on the host, check that each one's `--help` still lists every flag h2-workflow passes it, and skip the CLIs that are absent. They need no extra Python packages.
 
 External skills stay pinned to a commit, so a plain update never pulls unreviewed upstream changes; `--bump-external` is the explicit opt-in. Pi packages declared in `host-config.json` are only installed by `sync-host.py` when missing; upgrades come from `pi update --extensions`, which `update-all.sh` runs.
 
 Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts` also auto-applies updates on the next Pi startup.
 
-`python3 scripts/sync-host.py --doctor` lists the optional tools the hooks and agents use (gitleaks, osv-scanner, semgrep, shellcheck, node 24+, tsc, the macOS sandbox), what each one is needed for, and exits 1 if any is missing.
+`python3 "$W/scripts/sync-host.py" --doctor` lists the optional tools the hooks and agents use (gitleaks, osv-scanner, semgrep, shellcheck, node 24+, tsc, the macOS sandbox), what each one is needed for, and exits 1 if any is missing.
 
-Run the full test suite locally with `python3 scripts/run-tests.py --strict` (or `H2_STRICT_TESTS=1`), which fails if `tsc` or Pi's `node_modules` are missing while still allowing platform-specific skips. CI runs the same strict suite on `macos-latest` via `.github/workflows/test.yml`.
+Run the full test suite locally with `python3 scripts/run-tests.py --strict` (or `H2_STRICT_TESTS=1`), which fails if `node`, `tsc`, or Pi's `node_modules` are missing while still allowing platform-specific skips. CI runs the same strict suite on `macos-latest` (with `gitleaks`, `semgrep`, `typescript`, and Pi installed) via `.github/workflows/test.yml`.
 
 ## Documentation
 
