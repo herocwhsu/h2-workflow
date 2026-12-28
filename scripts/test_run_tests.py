@@ -32,8 +32,9 @@ class TestRunTests(unittest.TestCase):
         err = io.StringIO()
         old_env = os.environ.copy()
         try:
-            for k in ("H2_STRICT_TESTS", "H2_REQUIRE_TSC", "H2_REQUIRE_PI"):
+            for k in ("H2_STRICT_TESTS", "H2_REQUIRE_TSC", "H2_REQUIRE_PI", "H2_TEST_WORKERS", "H2_TEST_NICE", "CI"):
                 os.environ.pop(k, None)
+            os.environ["PI_CODING_AGENT_DIR"] = str(tmpdir / ".agent")
             if env_override:
                 os.environ.update(env_override)
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -285,6 +286,93 @@ class T(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertNotRegex(out, r"ok\s+test_node")
             self.assertIn("node not installed", err)
+
+    def test_resolve_workers_and_nice_precedence(self) -> None:
+        runner = _load_runner()
+        # Local defaults: reserve 2 cores on 6-core host, clamp min 2, nice 10
+        w, src, warns = runner.resolve_workers(20, env={}, host_config={}, cpu_count=6)
+        self.assertEqual((w, src, warns), (4, "default", []))
+        w2, _, _ = runner.resolve_workers(20, env={}, host_config={}, cpu_count=2)
+        self.assertEqual(w2, 2)
+        n, nwarns = runner.resolve_nice(env={}, host_config={})
+        self.assertEqual((n, nwarns), (10, []))
+
+        # CI defaults: full cpu_count (including 1-CPU hosts) and nice 0
+        w_ci, src_ci, _ = runner.resolve_workers(20, env={"CI": "true"}, host_config={}, cpu_count=6)
+        self.assertEqual((w_ci, src_ci), (6, "ci"))
+        w_ci1, _, _ = runner.resolve_workers(20, env={"CI": "true"}, host_config={}, cpu_count=1)
+        self.assertEqual(w_ci1, 1)
+        n_ci, _ = runner.resolve_nice(env={"CI": "true"}, host_config={})
+        self.assertEqual(n_ci, 0)
+
+        # host-local.json overrides defaults per host
+        cfg = {"tests": {"maxWorkers": 3, "nice": 12}}
+        w_hl, src_hl, warns_hl = runner.resolve_workers(20, env={}, host_config=cfg, cpu_count=6)
+        self.assertEqual((w_hl, src_hl, warns_hl), (3, "host-local.json", []))
+        n_hl, nwarns_hl = runner.resolve_nice(env={}, host_config=cfg)
+        self.assertEqual((n_hl, nwarns_hl), (12, []))
+
+        # Env vars override host-local.json, and workers are clamped to module count
+        w_env, src_env, _ = runner.resolve_workers(2, env={"H2_TEST_WORKERS": "5"}, host_config=cfg, cpu_count=6)
+        self.assertEqual((w_env, src_env), (2, "env"))
+        w_seq, src_seq, _ = runner.resolve_workers(10, env={"H2_TEST_WORKERS": "1"}, host_config=cfg, cpu_count=6)
+        self.assertEqual((w_seq, src_seq), (1, "env"))
+        n_env, _ = runner.resolve_nice(env={"H2_TEST_NICE": "0"}, host_config=cfg)
+        self.assertEqual(n_env, 0)
+
+        # Malformed host-local.json values warn and fall back cleanly (bool and null included)
+        bad_cfg = {"tests": {"maxWorkers": True, "nice": 99}}
+        w_bad, src_bad, warns_bad = runner.resolve_workers(10, env={}, host_config=bad_cfg, cpu_count=6)
+        self.assertEqual((w_bad, src_bad), (4, "default"))
+        self.assertTrue(warns_bad)
+        n_bad, nwarns_bad = runner.resolve_nice(env={}, host_config=bad_cfg)
+        self.assertEqual(n_bad, 10)
+        self.assertTrue(nwarns_bad)
+        _, _, warns_null = runner.resolve_workers(10, env={}, host_config={"tests": None}, cpu_count=6)
+        self.assertTrue(warns_null)
+
+    def test_invalid_env_overrides_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp)
+            self._write_module(d, "test_ok", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")
+            for bad_env in (
+                {"H2_TEST_WORKERS": "0"},
+                {"H2_TEST_WORKERS": "-2"},
+                {"H2_TEST_WORKERS": " "},
+                {"H2_TEST_WORKERS": "abc"},
+                {"H2_TEST_NICE": "-1"},
+                {"H2_TEST_NICE": "20"},
+                {"H2_TEST_NICE": " "},
+                {"H2_TEST_NICE": "nope"},
+            ):
+                code, _out, err = self._run_with_dir(d, [], env_override=bad_env)
+                self.assertEqual(code, 2, f"expected exit 2 for {bad_env}, got {code}, err={err}")
+
+    def test_host_local_config_applied_and_child_process_inherits_nice_without_mutating_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp)
+            agent = d / ".agent"
+            agent.mkdir()
+            (agent / "host-local.json").write_text('{"tests": {"maxWorkers": 3, "nice": 11}}\n', encoding="utf-8")
+            self._write_module(
+                d,
+                "test_nice_check",
+                """
+import os, unittest
+class T(unittest.TestCase):
+    def test_nice(self):
+        if hasattr(os, "nice"):
+            self.assertGreaterEqual(os.nice(0), 11)
+""",
+            )
+            parent_before = os.nice(0) if hasattr(os, "nice") else 0
+            code, out, err = self._run_with_dir(d, [])
+            parent_after = os.nice(0) if hasattr(os, "nice") else 0
+            self.assertEqual(code, 0, err)
+            self.assertEqual(parent_after, parent_before, "parent process nice must not be mutated")
+            self.assertIn("workers=1", out)
+            self.assertIn("nice=11", out)
+            self.assertIn("source=host-local.json", out)
 
 
 if __name__ == "__main__":

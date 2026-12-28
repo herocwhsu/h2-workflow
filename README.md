@@ -83,7 +83,7 @@ Whenever `host-config.json` or `catalog.json` changes, `extensions/host-sync.ts`
 
 `python3 "$W/scripts/sync-host.py" --doctor` lists the optional tools the hooks and agents use (gitleaks, osv-scanner, semgrep, shellcheck, node 24+, tsc, the macOS sandbox), what each one is needed for, and exits 1 if any is missing.
 
-Run the full test suite locally with `python3 scripts/run-tests.py --strict` (or `H2_STRICT_TESTS=1`), which fails if `node`, `tsc`, or Pi's `node_modules` are missing while still allowing platform-specific skips. CI runs the full strict suite on `ubuntu-latest` (with `gitleaks`, `semgrep`, `typescript`, and Pi installed) plus macOS Seatbelt sandbox and `/bin/bash` 3.2 tests on `macos-15-intel` via `.github/workflows/test.yml` (skipping docs-only changes).
+Run the full test suite locally with `python3 scripts/run-tests.py --strict` (or `H2_STRICT_TESTS=1`), which fails if `node`, `tsc`, or Pi's `node_modules` are missing while still allowing platform-specific skips. Locally it defaults to `max(2, cpu_count - 2)` workers at `nice 10` so co-hosted VMs/editors keep CPU headroom (CI defaults to full `cpu_count` at `nice 0`). Each host can set its own cap in `~/.pi/agent/host-local.json` under `"tests": {"maxWorkers": 3, "nice": 10}` or override one-off runs with `H2_TEST_WORKERS` / `H2_TEST_NICE`. CI runs the full strict suite on `ubuntu-latest` (with `gitleaks`, `semgrep`, `typescript`, and Pi installed) plus macOS Seatbelt sandbox and `/bin/bash` 3.2 tests on `macos-15-intel` via `.github/workflows/test.yml` (skipping docs-only changes).
 
 ## Documentation
 
