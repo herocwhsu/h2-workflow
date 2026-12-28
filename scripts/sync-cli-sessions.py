@@ -78,6 +78,7 @@ from cli_sync.state import (  # noqa: E402,F401
     BACKOFF_MAX_SECS,
     _file_signature,
     backoff_delay_secs,
+    file_signature,
     get_file_entry,
     get_sent_hashes,
     is_backoff_active,
@@ -272,6 +273,10 @@ def _run_sync(args: argparse.Namespace, cfg: dict[str, str], state_path: pathlib
         if not args.force and not needs_sync(path, state):
             continue
         try:
+            pre_sig = file_signature(path)
+        except OSError:
+            continue
+        try:
             events = ADAPTERS[agent].parse(path, cfg["capture"])
         except AgySessionUnreadable as exc:
             total_failed += 1
@@ -307,7 +312,7 @@ def _run_sync(args: argparse.Namespace, cfg: dict[str, str], state_path: pathlib
             continue
 
         if not events:
-            mark_synced(path, state)
+            mark_synced(path, state, sig=pre_sig)
             if str(path) in state:
                 synced[str(path)] = state[str(path)]
             continue
@@ -333,7 +338,7 @@ def _run_sync(args: argparse.Namespace, cfg: dict[str, str], state_path: pathlib
             pending.append(ev)
 
         if not pending:
-            mark_synced(path, state, sent_hashes=existing_sent)
+            mark_synced(path, state, sent_hashes=existing_sent, sig=pre_sig)
             if str(path) in state:
                 synced[str(path)] = state[str(path)]
             continue
@@ -355,7 +360,7 @@ def _run_sync(args: argparse.Namespace, cfg: dict[str, str], state_path: pathlib
         total_failed += failed
         upload_failed += failed
         if failed == 0:
-            mark_synced(path, state, sent_hashes=sent_hashes)
+            mark_synced(path, state, sent_hashes=sent_hashes, sig=pre_sig)
             if str(path) in state:
                 synced[str(path)] = state[str(path)]
         else:

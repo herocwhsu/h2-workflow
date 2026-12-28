@@ -20,6 +20,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,11 +44,111 @@ function runCommand(
 	return runShellCommand(cmd, { cwd, timeoutMs, signal, maxOutputChars: MAX_OUTPUT_CHARS });
 }
 
+type RepoSnapshot =
+	| { kind: "not_git" }
+	| { kind: "ok"; digest: string }
+	| { kind: "error"; reason: string };
+
+function hashStat(hash: crypto.Hash, target: string): void {
+	try {
+		const st = fs.lstatSync(target, { bigint: true });
+		hash.update(`${st.mode}:${st.size}:${st.mtimeNs}:${st.ino}\0`);
+	} catch {
+		hash.update("missing\0");
+	}
+}
+
+function hashGitWorktree(hash: crypto.Hash, root: string, prefix: string, depth: number): void {
+	let head = "";
+	try {
+		head = execFileSync("git", ["-C", root, "rev-parse", "--verify", "-q", "HEAD"], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 5000,
+		}).trim();
+	} catch {
+		head = "__UNBORN__";
+	}
+	hash.update(`${prefix}HEAD:${head}\0`);
+
+	try {
+		const gitDir = execFileSync("git", ["-C", root, "rev-parse", "--git-dir"], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 5000,
+		}).trim();
+		if (gitDir) {
+			hash.update(`${prefix}INDEX:`);
+			hashStat(hash, path.resolve(root, gitDir, "index"));
+		}
+	} catch {
+		// best effort; status output still captures index state below
+	}
+
+	const status = execFileSync(
+		"git",
+		["--no-optional-locks", "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+		{
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			maxBuffer: 16 * 1024 * 1024,
+			timeout: 5000,
+		},
+	);
+	const tokens = status.split("\0");
+	for (let i = 0; i < tokens.length; i += 1) {
+		const entry = tokens[i];
+		if (!entry) continue;
+		const xy = entry.slice(0, 2);
+		const rel = entry.slice(3);
+		hash.update(`${prefix}S:${xy}:${rel}:`);
+		const abs = path.join(root, rel);
+		hashStat(hash, abs);
+		if (depth < 2 && fs.existsSync(path.join(abs, ".git"))) {
+			hashGitWorktree(hash, abs, `${prefix}SUB[${rel}]:`, depth + 1);
+		}
+		// Renames/copies emit an extra NUL-terminated source path immediately following.
+		if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") {
+			i += 1;
+			if (tokens[i]) hash.update(`${prefix}FROM:${tokens[i]}\0`);
+		}
+	}
+}
+
+function captureRepoSnapshot(dir: string): RepoSnapshot {
+	let root: string;
+	try {
+		root = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 5000,
+		}).trim();
+	} catch {
+		return { kind: "not_git" };
+	}
+	if (!root) return { kind: "not_git" };
+	try {
+		const hash = crypto.createHash("sha256");
+		hashGitWorktree(hash, root, "", 0);
+		return { kind: "ok", digest: hash.digest("hex") };
+	} catch (err) {
+		return { kind: "error", reason: err instanceof Error ? err.message : String(err) };
+	}
+}
+
 async function runVerifySuite(
 	harness: RepoHarness,
 	signal?: AbortSignal,
-): Promise<{ ok: boolean; failedCmd?: string; exitCode?: number; output?: string; warnings?: string[] }> {
+): Promise<{
+	ok: boolean;
+	failedCmd?: string;
+	exitCode?: number;
+	output?: string;
+	warnings?: string[];
+	notScanned?: string[];
+}> {
 	const warnings: string[] = [];
+	const notScanned: string[] = [];
 	// Trusted verify list (from merge-base when available) determines whether bundled security scans are already covered.
 	const trustedVerify = Array.isArray(harness.config.verify) ? harness.config.verify.filter(Boolean) : [];
 	let commands = trustedVerify;
@@ -87,9 +188,13 @@ async function runVerifySuite(
 			// Exit 1 is a semgrep tool failure (offline registry), not a finding: retrying the turn
 			// cannot fix it. A time-out is said as such: the scan is not skipped, it is too slow.
 			if (res.timedOut) {
-				warnings.push("semgrep timed out after 90 s and was stopped: the changed files were NOT scanned");
+				const msg = "semgrep timed out after 90 s and was stopped: the changed files were NOT scanned";
+				warnings.push(msg);
+				notScanned.push(msg);
 			} else if (!res.ok && res.exitCode === 1) {
-				warnings.push(`semgrep did not run: ${res.output.slice(0, 200)}`);
+				const msg = `semgrep did not run: ${res.output.slice(0, 200)}`;
+				warnings.push(msg);
+				notScanned.push(msg);
 			} else if (!res.ok) {
 				return { ok: false, failedCmd: bundledSemgrep, exitCode: res.exitCode, output: res.output };
 			}
@@ -127,16 +232,51 @@ async function runVerifySuite(
 		}
 	}
 
-	return { ok: true, warnings };
+	return { ok: true, warnings, notScanned };
+}
+
+function makeVerifyGateEvent(
+	harness: RepoHarness,
+	result: { ok: boolean; failedCmd?: string; exitCode?: number; output?: string; notScanned?: string[] },
+): GateResultEvent {
+	if (!result.ok) {
+		return {
+			gate: "harness_verify",
+			passed: false,
+			status: "failed",
+			exitCode: result.exitCode,
+			command: result.failedCmd,
+			detail: result.output,
+		};
+	}
+	if (result.notScanned && result.notScanned.length > 0) {
+		return {
+			gate: "harness_verify",
+			passed: false,
+			status: "not_scanned",
+			exitCode: 0,
+			command: harness.config.verify?.join(" && "),
+			detail: result.notScanned.join("; "),
+		};
+	}
+	return {
+		gate: "harness_verify",
+		passed: true,
+		status: "passed",
+		exitCode: 0,
+		command: harness.config.verify?.join(" && "),
+	};
 }
 
 export default function (pi: ExtensionAPI) {
 	let enabledOverride: boolean | null =
 		process.env.H2_WORKFLOW_DISABLE_GATES === "1" ? false : null;
 	let editedThisRun = false;
+	let runStartSnapshot: RepoSnapshot | null = null;
 	let editedShellFiles = new Set<string>();
 	let pendingPlaceholderFailures = new Map<string, { exitCode: number; output: string; diffBase: string }>();
-	let retriesThisRun = 0;
+	let preflightRetriesThisRun = 0;
+	let verifyRetriesThisRun = 0;
 
 	const captureDiffBase = (dir: string): string => {
 		try {
@@ -175,12 +315,22 @@ export default function (pi: ExtensionAPI) {
 		editedThisRun = false;
 		editedShellFiles = new Set<string>();
 		pendingPlaceholderFailures = new Map<string, { exitCode: number; output: string; diffBase: string }>();
-		retriesThisRun = 0;
+		preflightRetriesThisRun = 0;
+		verifyRetriesThisRun = 0;
+		runStartSnapshot = null;
 	};
 
 	pi.on("session_start", (_event, ctx) => {
 		resetRunState();
 		updateStatus(ctx);
+	});
+
+	pi.on("agent_start", (_event, ctx) => {
+		// Pi fires agent_start again on mid-run continuations (auto-retry, compaction, queued messages);
+		// keep the original run baseline so earlier bash/outside-agent edits are not erased.
+		if (runStartSnapshot === null) {
+			runStartSnapshot = captureRepoSnapshot(ctx.cwd);
+		}
 	});
 
 	pi.on("agent_settled", () => {
@@ -250,10 +400,26 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_before_settle", async (event, ctx) => {
 		if (event.outcome !== "completed" || !event.context.canContinue) return;
+		if (!editedThisRun && runStartSnapshot !== null && runStartSnapshot.kind !== "not_git") {
+			if (runStartSnapshot.kind === "error") {
+				editedThisRun = true;
+				if (ctx.hasUI) ctx.ui.notify(`Harness gate snapshot failed at run start (${runStartSnapshot.reason}); running verification`, "warning");
+			} else {
+				const currentSnapshot = captureRepoSnapshot(ctx.cwd);
+				if (currentSnapshot.kind === "error") {
+					editedThisRun = true;
+					if (ctx.hasUI) ctx.ui.notify(`Harness gate snapshot failed (${currentSnapshot.reason}); running verification`, "warning");
+				} else if (currentSnapshot.kind === "ok" && currentSnapshot.digest !== runStartSnapshot.digest) {
+					editedThisRun = true;
+				}
+			}
+		}
 		if (!editedThisRun) return;
 
 		const resolution = resolveRepoHarness(ctx.cwd);
 		if (!isEnabledFor(resolution)) return;
+
+		const exhaustedNotices: string[] = [];
 
 		// Fast syntax check for any modified shell scripts
 		for (const shFile of editedShellFiles) {
@@ -268,6 +434,7 @@ export default function (pi: ExtensionAPI) {
 				pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
 					gate: "shell_syntax",
 					passed: false,
+					status: "failed",
 					exitCode: syntax.exitCode,
 					command: `bash -n ${path.basename(shFile)}`,
 					detail: syntax.output,
@@ -276,30 +443,34 @@ export default function (pi: ExtensionAPI) {
 				pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
 					gate: "shell_syntax",
 					passed: true,
+					status: "passed",
 					exitCode: 0,
 					command: `bash -n ${path.basename(shFile)}`,
 				} satisfies GateResultEvent);
 			}
-			if (!syntax.ok && retriesThisRun < MAX_GATE_RETRIES) {
-				retriesThisRun += 1;
-				return {
-					entries: [
-						...event.entries,
-						{
-							type: "custom_message",
-							customType: "harness-gate-failed",
-							content: [
-								`[Harness Gate] Shell syntax check failed for ${shFile}:`,
-								"```",
-								syntax.output,
-								"```",
-								"Fix the shell syntax error before finishing.",
-							].join("\n"),
-							display: true,
-						},
-					],
-					continue: true,
-				};
+			if (!syntax.ok) {
+				if (preflightRetriesThisRun < MAX_GATE_RETRIES) {
+					preflightRetriesThisRun += 1;
+					return {
+						entries: [
+							...event.entries,
+							{
+								type: "custom_message",
+								customType: "harness-gate-failed",
+								content: [
+									`[Harness Gate] Shell syntax check failed for ${shFile}:`,
+									"```",
+									syntax.output,
+									"```",
+									"Fix the shell syntax error before finishing.",
+								].join("\n"),
+								display: true,
+							},
+						],
+						continue: true,
+					};
+				}
+				exhaustedNotices.push(`Shell syntax check still failing for ${shFile}:\n${syntax.output}`);
 			}
 		}
 
@@ -328,6 +499,7 @@ export default function (pi: ExtensionAPI) {
 						pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
 							gate: "placeholder_guard",
 							passed: true,
+							status: "passed",
 							exitCode: 0,
 							command: `placeholder-guard.sh ${path.basename(failedYaml)}`,
 						} satisfies GateResultEvent);
@@ -343,57 +515,88 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		// Block settling if any YAML edit still fails placeholder-guard.sh.
-		if (pendingPlaceholderFailures.size > 0 && retriesThisRun < MAX_GATE_RETRIES) {
-			const [failedYaml, failure] = pendingPlaceholderFailures.entries().next().value!;
-			retriesThisRun += 1;
+		if (pendingPlaceholderFailures.size > 0) {
+			if (preflightRetriesThisRun < MAX_GATE_RETRIES) {
+				const [failedYaml, failure] = pendingPlaceholderFailures.entries().next().value!;
+				preflightRetriesThisRun += 1;
+				return {
+					entries: [
+						...event.entries,
+						{
+							type: "custom_message",
+							customType: "harness-gate-failed",
+							content: [
+								`[Harness Gate] Placeholder guard failed for ${failedYaml} (exit ${failure.exitCode}):`,
+								"```",
+								failure.output || "(no output)",
+								"```",
+								"Fix the placeholder-guard failure before finishing.",
+							].join("\n"),
+							display: true,
+						},
+					],
+					continue: true,
+				};
+			}
+			for (const [failedYaml, failure] of pendingPlaceholderFailures.entries()) {
+				exhaustedNotices.push(
+					`Placeholder guard still failing for ${failedYaml} (exit ${failure.exitCode}):\n${failure.output || "(no output)"}`,
+				);
+			}
+		}
+
+		const settleExhausted = (notices: string[]) => {
+			const summary = `[Harness Gate] Exhausted retry budget (${MAX_GATE_RETRIES}/${MAX_GATE_RETRIES}); checks are still failing:\n\n${notices.join("\n\n")}`;
+			if (ctx.hasUI) {
+				ctx.ui.notify(`Harness gate exhausted (${MAX_GATE_RETRIES}/${MAX_GATE_RETRIES}): verification still failing`, "warning");
+			}
 			return {
 				entries: [
 					...event.entries,
 					{
-						type: "custom_message",
-						customType: "harness-gate-failed",
-						content: [
-							`[Harness Gate] Placeholder guard failed for ${failedYaml} (exit ${failure.exitCode}):`,
-							"```",
-							failure.output || "(no output)",
-							"```",
-							"Fix the placeholder-guard failure before finishing.",
-						].join("\n"),
+						type: "custom_message" as const,
+						customType: "harness-gate-exhausted",
+						content: summary,
 						display: true,
 					},
 				],
-				continue: true,
 			};
-		}
+		};
 
-		if (resolution.status === "none") return;
-		if (retriesThisRun >= MAX_GATE_RETRIES) return;
+		if (resolution.status === "none") {
+			return exhaustedNotices.length > 0 ? settleExhausted(exhaustedNotices) : undefined;
+		}
 
 		if (resolution.status === "error") {
 			pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
 				gate: "harness_verify",
 				passed: false,
+				status: "failed",
 				exitCode: 2,
 				command: "agent-harness.json",
 				detail: resolution.reason,
 			} satisfies GateResultEvent);
-			retriesThisRun += 1;
-			return {
-				entries: [
-					...event.entries,
-					{
-						type: "custom_message",
-						customType: "harness-gate-failed",
-						content: [
-							"[Harness Gate] Failed to load agent-harness.json:",
-							resolution.reason,
-							"Fix the harness configuration error before finishing.",
-						].join("\n"),
-						display: true,
-					},
-				],
-				continue: true,
-			};
+			if (verifyRetriesThisRun < MAX_GATE_RETRIES) {
+				verifyRetriesThisRun += 1;
+				return {
+					entries: [
+						...event.entries,
+						{
+							type: "custom_message",
+							customType: "harness-gate-failed",
+							content: [
+								"[Harness Gate] Failed to load agent-harness.json:",
+								resolution.reason,
+								"Fix the harness configuration error before finishing.",
+							].join("\n"),
+							display: true,
+						},
+					],
+					continue: true,
+				};
+			}
+			exhaustedNotices.push(`Failed to load agent-harness.json: ${resolution.reason}`);
+			return settleExhausted(exhaustedNotices);
 		}
 
 		const harness = resolution.harness;
@@ -406,40 +609,42 @@ export default function (pi: ExtensionAPI) {
 
 		const result = await runVerifySuite(harness, ctx.signal);
 		if (ctx.hasUI) for (const w of result.warnings ?? []) ctx.ui.notify(w, "warning");
-		pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
-			gate: "harness_verify",
-			passed: result.ok,
-			exitCode: result.ok ? 0 : result.exitCode,
-			command: result.ok ? harness.config.verify?.join(" && ") : result.failedCmd,
-			detail: result.ok ? undefined : result.output,
-		} satisfies GateResultEvent);
+		pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, makeVerifyGateEvent(harness, result));
 		if (result.ok) {
 			editedThisRun = false;
 			editedShellFiles.clear();
 			pendingPlaceholderFailures.clear();
-			return;
+			runStartSnapshot = captureRepoSnapshot(ctx.cwd);
+			return exhaustedNotices.length > 0 ? settleExhausted(exhaustedNotices) : undefined;
 		}
 
-		retriesThisRun += 1;
-		return {
-			entries: [
-				...event.entries,
-				{
-					type: "custom_message",
-					customType: "harness-gate-failed",
-					content: [
-						`[Harness Gate ${retriesThisRun}/${MAX_GATE_RETRIES}] Verification failed (exit ${result.exitCode}):`,
-						`Command: ${result.failedCmd}`,
-						"```",
-						result.output || "(no output)",
-						"```",
-						"Fix the failure and re-verify before completing.",
-					].join("\n"),
-					display: true,
-				},
-			],
-			continue: true,
-		};
+		if (verifyRetriesThisRun < MAX_GATE_RETRIES) {
+			verifyRetriesThisRun += 1;
+			return {
+				entries: [
+					...event.entries,
+					{
+						type: "custom_message",
+						customType: "harness-gate-failed",
+						content: [
+							`[Harness Gate ${verifyRetriesThisRun}/${MAX_GATE_RETRIES}] Verification failed (exit ${result.exitCode}):`,
+							`Command: ${result.failedCmd}`,
+							"```",
+							result.output || "(no output)",
+							"```",
+							"Fix the failure and re-verify before completing.",
+						].join("\n"),
+						display: true,
+					},
+				],
+				continue: true,
+			};
+		}
+
+		exhaustedNotices.push(
+			`Verification still failing (exit ${result.exitCode}, command: ${result.failedCmd}):\n${result.output || "(no output)"}`,
+		);
+		return settleExhausted(exhaustedNotices);
 	});
 
 	pi.registerCommand("gates", {
@@ -474,15 +679,11 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify(`Running verify suite in ${harness.rootDir}...`, "info");
 				const res = await runVerifySuite(harness);
 				for (const w of res.warnings ?? []) ctx.ui.notify(w, "warning");
-				pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, {
-					gate: "harness_verify",
-					passed: res.ok,
-					exitCode: res.ok ? 0 : res.exitCode,
-					command: res.ok ? harness.config.verify?.join(" && ") : res.failedCmd,
-					detail: res.ok ? undefined : res.output,
-				} satisfies GateResultEvent);
-				if (res.ok) {
+				pi.events.emit(WORKFLOW_EVENTS.GATE_RESULT, makeVerifyGateEvent(harness, res));
+				if (res.ok && (!res.notScanned || res.notScanned.length === 0)) {
 					ctx.ui.notify("All harness gates passed.", "info");
+				} else if (res.ok) {
+					ctx.ui.notify("Harness verify ran, but some scans did not run (see warnings).", "warning");
 				} else {
 					ctx.ui.notify(`Gate failed (${res.failedCmd}, exit ${res.exitCode}): ${(res.output ?? "").slice(0, 200)}`, "error");
 				}

@@ -2078,6 +2078,66 @@ class TestSyncCliSessions(unittest.TestCase):
             )
             self.assertEqual((sent, failed), (3, 0), f"expected success for {ok_body}")
 
+    def test_append_during_upload_keeps_file_eligible_for_next_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            jsonl = root / "sess-race.jsonl"
+            row1 = {
+                "type": "user",
+                "uuid": "u-race-1",
+                "timestamp": "2026-12-28T01:00:00Z",
+                "cwd": "/Users/dev/project",
+                "message": {"role": "user", "content": "turn 1"},
+            }
+            row2 = {
+                "type": "assistant",
+                "uuid": "a-race-1",
+                "parentUuid": "u-race-1",
+                "timestamp": "2026-12-28T01:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "reply 1"}],
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            }
+            row3 = {
+                "type": "user",
+                "uuid": "u-race-2",
+                "timestamp": "2026-12-28T01:00:10Z",
+                "cwd": "/Users/dev/project",
+                "message": {"role": "user", "content": "turn 2 appended mid-upload"},
+            }
+            write_jsonl(jsonl, [row1, row2])
+            state_path = root / "state.json"
+            cfg = {"host": "http://localhost:3000", "public_key": "pk", "secret_key": "sk", "capture": "summary"}
+            import types
+            args = types.SimpleNamespace(
+                file=str(jsonl), agent="claude", since_hours=24, force=False, dry_run=False, quiet=True,
+                hook_bg=None, prune_days=0, include_tmp=True,
+            )
+
+            posted_calls = []
+
+            def fake_post(events, _cfg, trace_meta_override=None, on_batch_sent=None):
+                posted_calls.append(events)
+                if on_batch_sent:
+                    on_batch_sent([str(e["id"]) for e in events if e.get("id")])
+                # Simulate the CLI appending a new turn while upload is in flight.
+                if len(posted_calls) == 1:
+                    write_jsonl(jsonl, [row1, row2, row3])
+                    os.utime(jsonl, (time.time() + 10, time.time() + 10))
+                return len(events), 0
+
+            with unittest.mock.patch.object(self.mod, "post_events", side_effect=fake_post):
+                self.assertEqual(self.mod._run_sync(args, cfg, state_path), 0)
+
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(
+                self.mod.needs_sync(jsonl, saved_state),
+                "file modified during upload must remain dirty so appended events are exported on the next sweep",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

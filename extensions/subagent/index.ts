@@ -52,6 +52,7 @@ import {
 	type ProcessOutcome,
 	type SingleResult,
 	type SubagentDetails,
+	substitutePrevious,
 	truncateParallelOutput,
 } from "./results.ts";
 import { renderSubagentResult, resultLabel } from "./render.ts";
@@ -622,15 +623,17 @@ async function runSingleAgentOnce(
 				return;
 			}
 
-			proc.stdout?.on("data", (data) => {
+			proc.stdout?.setEncoding("utf8");
+			proc.stderr?.setEncoding("utf8");
+			proc.stdout?.on("data", (data: string) => {
 				// Split only the new text, so a long line arriving in many chunks is not rescanned per chunk.
-				const lines = data.toString().split("\n");
+				const lines = data.split("\n");
 				lines[0] = buffer + lines[0];
 				buffer = lines.pop() || "";
 				for (const line of lines) processLine(line);
 			});
-			proc.stderr?.on("data", (data) => {
-				currentResult.stderr += data.toString();
+			proc.stderr?.on("data", (data: string) => {
+				currentResult.stderr += data;
 			});
 			proc.on("exit", () => {
 				exited = true;
@@ -850,7 +853,7 @@ export default function (pi: ExtensionAPI) {
 
 				for (let i = 0; i < params.chain.length; i++) {
 					const step = params.chain[i];
-					const taskWithContext = step.task.replace(/\{previous\}/g, previousOutput);
+					const taskWithContext = substitutePrevious(step.task, previousOutput);
 
 					// Create update callback that includes all previous results
 					const chainUpdate: OnUpdateCallback | undefined = onUpdate

@@ -816,6 +816,50 @@ class TestGlobalHookBudget(unittest.TestCase):
             )
             self.assertEqual(res_get.returncode, 2, res_get.stdout + res_get.stderr)
 
+    def test_scoped_paths_fails_closed_when_git_diff_or_ls_files_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(td, {"hooks": {"verify": {}}}, {"a.py": "x = 1\n"})
+            for fail_subcmd in ("diff", "ls-files"):
+                with self.subTest(fail_subcmd=fail_subcmd):
+                    fake_bin = pathlib.Path(td) / f"bin-{fail_subcmd}"
+                    fake_bin.mkdir()
+                    real_git = shutil.which("git")
+                    wrapper = fake_bin / "git"
+                    wrapper.write_text(
+                        f"#!/bin/sh\n"
+                        f'for arg in "$@"; do\n'
+                        f'  if [ "$arg" = "{fail_subcmd}" ]; then echo "fatal: simulated {fail_subcmd} error" >&2; exit 128; fi\n'
+                        f"done\n"
+                        f'exec "{real_git}" "$@"\n',
+                        encoding="utf-8",
+                    )
+                    wrapper.chmod(0o755)
+                    env = {**ENV, "PATH": f"{fake_bin}:{ENV.get('PATH', '')}", "REPO_ROOT": str(repo)}
+                    res = subprocess.run(
+                        ["/bin/bash", "-c", f'source "{HOOKS / "hook-lib.sh"}" && scoped_paths verify'],
+                        text=True, capture_output=True, env=env,
+                    )
+                    self.assertEqual(res.returncode, 2, f"{fail_subcmd}: rc={res.returncode} out={res.stdout} err={res.stderr}")
+                    self.assertIn("could not list", res.stderr)
+
+    def test_scoped_paths_lists_staged_and_untracked_files_in_unborn_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "unborn"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, env=ENV)
+            (repo / "agent-harness.json").write_text(json.dumps({"hooks": {"verify": {}}}), encoding="utf-8")
+            (repo / "staged.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "untracked.py").write_text("y = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "staged.py"], check=True, env=ENV)
+            env = {**ENV, "REPO_ROOT": str(repo)}
+            res = subprocess.run(
+                ["/bin/bash", "-c", f'source "{HOOKS / "hook-lib.sh"}" && scoped_paths verify && printf "%s\\n" "$SCOPED"'],
+                text=True, capture_output=True, env=env,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("staged.py", res.stdout)
+            self.assertIn("untracked.py", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

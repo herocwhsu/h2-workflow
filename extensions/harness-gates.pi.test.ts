@@ -206,3 +206,203 @@ test("committing an unfixed YAML file does NOT clear pendingPlaceholderFailures 
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}
 });
+
+test("exhausted verify retries still run final verification and surface a visible failure warning", async () => {
+	const { tmp, repo } = makePushedRepo({
+		verify: ["test -f ok.flag"],
+	});
+	try {
+		const stub = createStubPi();
+		harnessGatesExtension(stub.api);
+		const warnings: string[] = [];
+		const ctx = { cwd: repo, hasUI: true, ui: { notify: (msg: string, level?: string) => { if (level === "warning") warnings.push(msg); } } };
+
+		await stub.emit("agent_start", {}, ctx);
+		fs.writeFileSync(path.join(repo, "app.txt"), "v1\n", "utf8");
+		await stub.emit("tool_execution_start", { toolCallId: "tc-e1", toolName: "write", args: { path: "app.txt" } }, ctx);
+		await stub.emit("tool_execution_end", { toolCallId: "tc-e1", toolName: "write", isError: false }, ctx);
+
+		// Retries 1 and 2 fail and continue
+		const r1 = (await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { continue?: boolean } | undefined;
+		assert.equal(r1?.continue, true);
+		const r2 = (await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { continue?: boolean } | undefined;
+		assert.equal(r2?.continue, true);
+
+		// 3rd settle still failing: must still run verify, emit passed: false, and surface exhausted warning (not silent return)
+		const beforeCount = stub.gateEvents.length;
+		const r3 = (await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { continue?: boolean; entries?: Array<{ customType?: string; content?: string }> } | undefined;
+		assert.equal(r3?.continue, undefined, "exhausted retry budget must not infinite-loop");
+		assert.equal(stub.gateEvents.length, beforeCount + 1, "final verify must still run and emit GATE_RESULT");
+		const lastEvent = stub.gateEvents.at(-1) as { gate?: string; passed?: boolean };
+		assert.equal(lastEvent.gate, "harness_verify");
+		assert.equal(lastEvent.passed, false);
+		assert.ok(r3?.entries?.some((e) => e.customType === "harness-gate-exhausted"), "must append visible exhausted message");
+		assert.ok(warnings.some((w) => /exhausted|still failing/i.test(w)));
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("syntax retries do not starve verify suite from running and blocking", async () => {
+	const { tmp, repo } = makePushedRepo({
+		verify: ["test -f ok.flag"],
+	});
+	try {
+		const stub = createStubPi();
+		harnessGatesExtension(stub.api);
+		const ctx = { cwd: repo, ui: { notify: () => {} } };
+
+		await stub.emit("agent_start", {}, ctx);
+		const shFile = path.join(repo, "bad.sh");
+		fs.writeFileSync(shFile, "if then\n", "utf8");
+		await stub.emit("tool_execution_start", { toolCallId: "tc-s1", toolName: "write", args: { path: "bad.sh" } }, ctx);
+		await stub.emit("tool_execution_end", { toolCallId: "tc-s1", toolName: "write", isError: false }, ctx);
+
+		// 2 syntax failures consume preflight budget
+		assert.equal(((await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { continue?: boolean } | undefined)?.continue, true);
+		assert.equal(((await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { continue?: boolean } | undefined)?.continue, true);
+
+		// Fix syntax, but verify still fails (no ok.flag) -> verify MUST still run and block with continue: true!
+		fs.writeFileSync(shFile, "echo ok\n", "utf8");
+		const rVerify = (await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { continue?: boolean; entries?: Array<{ content?: string }> } | undefined;
+		assert.equal(rVerify?.continue, true, "verify suite must still get its retry budget after syntax retries");
+		assert.match(rVerify?.entries?.at(-1)?.content ?? "", /Verification failed/i);
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("semgrep tool error (rc=1) emits not_scanned rather than passed: true", async () => {
+	const { tmp, repo } = makePushedRepo({
+		stack: ["python"],
+		verify: ["true"],
+		semgrep: { extraConfig: "broken.yml" },
+	});
+	try {
+		const fakeBin = path.join(tmp, "bin");
+		fs.mkdirSync(fakeBin);
+		const fakeSemgrep = path.join(fakeBin, "semgrep");
+		fs.writeFileSync(fakeSemgrep, "#!/bin/sh\necho 'simulated offline registry error' >&2\nexit 2\n", { mode: 0o755 });
+		const prevPath = process.env.PATH;
+		process.env.PATH = `${fakeBin}${path.delimiter}${prevPath ?? ""}`;
+		try {
+			fs.writeFileSync(path.join(repo, "app.py"), "x = 1\n", "utf8");
+			const stub = createStubPi();
+			harnessGatesExtension(stub.api);
+			const ctx = { cwd: repo, ui: { notify: () => {} } };
+
+			await stub.emit("agent_start", {}, ctx);
+			await stub.emit("tool_execution_start", { toolCallId: "tc-sg1", toolName: "write", args: { path: "app.py" } }, ctx);
+			await stub.emit("tool_execution_end", { toolCallId: "tc-sg1", toolName: "write", isError: false }, ctx);
+
+			await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx);
+			const ev = stub.gateEvents.find((e) => (e as { gate?: string }).gate === "harness_verify") as
+				| { passed?: boolean; status?: string; detail?: string }
+				| undefined;
+			assert.ok(ev, "harness_verify event must be emitted");
+			assert.equal(ev.passed, false, "semgrep tool failure must NOT emit passed: true");
+			assert.equal(ev.status, "not_scanned");
+		} finally {
+			process.env.PATH = prevPath;
+		}
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("bash/outside-agent file edits trigger verify while read-only turns on a dirty repo do not", async () => {
+	const { tmp, repo } = makePushedRepo({
+		verify: ["test -f ok.flag"],
+	});
+	try {
+		// Make repo already dirty BEFORE agent_start
+		fs.writeFileSync(path.join(repo, "preexisting.txt"), "dirty\n", "utf8");
+		const stub = createStubPi();
+		harnessGatesExtension(stub.api);
+		const ctx = { cwd: repo, ui: { notify: () => {} } };
+
+		// Read-only turn on already-dirty repo: must NOT trigger verify
+		await stub.emit("agent_start", {}, ctx);
+		const readOnlySettle = (await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { continue?: boolean } | undefined;
+		assert.equal(readOnlySettle?.continue, undefined, "read-only turn in an already-dirty repo must not trigger verify");
+		await stub.emit("agent_settled", {}, ctx);
+
+		// Mutate a file via bash, then simulate mid-run agent_start continuation (e.g. auto-retry/compaction):
+		// earlier edit must still be detected at settle!
+		await stub.emit("agent_start", {}, ctx);
+		fs.writeFileSync(path.join(repo, "bash_edited.txt"), "changed\n", "utf8");
+		await stub.emit("agent_start", {}, ctx);
+		const bashEditSettle = (await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { continue?: boolean; entries?: Array<{ content?: string }> } | undefined;
+		assert.equal(bashEditSettle?.continue, true, "file edit outside edit/write tools must trigger harness verify even after mid-run agent_start continuation");
+		assert.match(bashEditSettle?.entries?.at(-1)?.content ?? "", /Verification failed/i);
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("already-dirty tracked binary file modified via bash triggers verification", async () => {
+	const { tmp, repo } = makePushedRepo({
+		verify: ["test -f ok.flag"],
+	});
+	try {
+		const binFile = path.join(repo, "data.bin");
+		fs.writeFileSync(binFile, Buffer.from([0x00, 0x01, 0x02, 0xff]));
+		git(repo, "add", "data.bin");
+		git(repo, "commit", "-q", "-m", "add binary");
+		git(repo, "push", "-q");
+		// Make tracked binary dirty BEFORE agent_start
+		fs.writeFileSync(binFile, Buffer.from([0x00, 0x01, 0x02, 0xfe]));
+
+		const stub = createStubPi();
+		harnessGatesExtension(stub.api);
+		const ctx = { cwd: repo, ui: { notify: () => {} } };
+
+		await stub.emit("agent_start", {}, ctx);
+		// Modify the already-dirty binary file again during the run via bash
+		await new Promise((r) => setTimeout(r, 20));
+		fs.writeFileSync(binFile, Buffer.from([0x00, 0x01, 0x02, 0xfd, 0xaa]));
+
+		const settle = (await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { continue?: boolean; entries?: Array<{ content?: string }> } | undefined;
+		assert.equal(settle?.continue, true, "modifying an already-dirty tracked binary file must trigger verify");
+		assert.match(settle?.entries?.at(-1)?.content ?? "", /Verification failed/i);
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("multiple failing YAML files are all listed when placeholder retries are exhausted", async () => {
+	const { tmp, repo } = makePushedRepo({
+		verify: ["true"],
+		hooks: { placeholder: {} },
+	});
+	try {
+		const aYaml = path.join(repo, "svc/a.yaml");
+		const bYaml = path.join(repo, "svc/b.yaml");
+		fs.mkdirSync(path.dirname(aYaml), { recursive: true });
+		fs.writeFileSync(aYaml, "host: 10.1.1.1\n", "utf8");
+		fs.writeFileSync(bYaml, "host: 10.2.2.2\n", "utf8");
+
+		const stub = createStubPi();
+		harnessGatesExtension(stub.api);
+		const ctx = { cwd: repo, ui: { notify: () => {} } };
+
+		await stub.emit("agent_start", {}, ctx);
+		await stub.emit("tool_execution_start", { toolCallId: "y-a", toolName: "write", args: { path: "svc/a.yaml" } }, ctx);
+		await stub.emit("tool_execution_end", { toolCallId: "y-a", toolName: "write", isError: false }, ctx);
+		await stub.emit("tool_execution_start", { toolCallId: "y-b", toolName: "write", args: { path: "svc/b.yaml" } }, ctx);
+		await stub.emit("tool_execution_end", { toolCallId: "y-b", toolName: "write", isError: false }, ctx);
+
+		// Exhaust 2 preflight retries
+		assert.equal(((await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { continue?: boolean } | undefined)?.continue, true);
+		assert.equal(((await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { continue?: boolean } | undefined)?.continue, true);
+
+		// 3rd settle: verify passes, exhausted notice MUST list BOTH a.yaml and b.yaml
+		const r3 = (await stub.emit("agent_before_settle", { outcome: "completed", context: { canContinue: true }, entries: [] }, ctx)) as { entries?: Array<{ customType?: string; content?: string }> } | undefined;
+		const exhausted = r3?.entries?.find((e) => e.customType === "harness-gate-exhausted");
+		assert.ok(exhausted, "must emit harness-gate-exhausted");
+		assert.match(exhausted.content ?? "", /a\.yaml/);
+		assert.match(exhausted.content ?? "", /b\.yaml/);
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});

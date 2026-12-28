@@ -11,6 +11,7 @@ import {
 	getResultOutput,
 	madeToolCalls,
 	type SingleResult,
+	substitutePrevious,
 	truncateParallelOutput,
 } from "./results.ts";
 
@@ -117,4 +118,12 @@ test("classifyExit treats zero-exit with empty final output as failed with diagn
 		"ok",
 	);
 	assert.equal(withOutput.status, "completed");
+});
+
+test("substitutePrevious preserves JS replacement special sequences literally", () => {
+	const raw = "cost=$$ match=$& before=$` after=$' group=$1";
+	assert.equal(
+		substitutePrevious("Review: {previous} | again: {previous}", raw),
+		`Review: ${raw} | again: ${raw}`,
+	);
 });

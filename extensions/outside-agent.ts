@@ -145,8 +145,10 @@ function runScript(argv: string[], timeoutS: number, signal?: AbortSignal): Prom
 		signal?.addEventListener("abort", onAbort, { once: true });
 		// The script enforces --timeout per agent; this is only a backstop.
 		const killer = setTimeout(kill, timeoutS * 1000 * 3 + KILL_GRACE_MS);
-		proc.stdout.on("data", (d) => (stdout += d));
-		proc.stderr.on("data", (d) => (stderr += d));
+		proc.stdout.setEncoding("utf8");
+		proc.stderr.setEncoding("utf8");
+		proc.stdout.on("data", (d: string) => (stdout += d));
+		proc.stderr.on("data", (d: string) => (stderr += d));
 		proc.on("error", (e) => finish({ code: null, stdout, stderr: `${stderr}\n${e.message}` }));
 		proc.on("close", (code) => finish({ code, stdout, stderr }));
 	});

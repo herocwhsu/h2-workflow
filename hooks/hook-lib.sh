@@ -25,11 +25,15 @@ changed_paths() {
   set -o pipefail
   local base
   base=$(python3 "$HOOK_LIB_DIR/hookcfg.py" base "$REPO_ROOT") || return 1
-  [[ -n "$base" ]] || base=HEAD
-  {
-    git -c core.quotePath=false -C "$REPO_ROOT" diff -z --name-only "$base" -- 2>/dev/null || true
-    git -c core.quotePath=false -C "$REPO_ROOT" ls-files -z --others --exclude-standard 2>/dev/null || true
-  } | python3 "$HOOK_LIB_DIR/hookcfg.py" match -z "$1" "$REPO_ROOT"
+  if [[ -n "$base" ]]; then
+    {
+      git -c core.quotePath=false -C "$REPO_ROOT" diff -z --name-only "$base" -- &&
+      git -c core.quotePath=false -C "$REPO_ROOT" ls-files -z --others --exclude-standard
+    } | python3 "$HOOK_LIB_DIR/hookcfg.py" match -z "$1" "$REPO_ROOT"
+  else
+    git -c core.quotePath=false -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard \
+      | python3 "$HOOK_LIB_DIR/hookcfg.py" match -z "$1" "$REPO_ROOT"
+  fi
 }
 
 # scoped_paths <name>: SCOPED = changed_paths; a failure to list them blocks instead of reading as "nothing changed".

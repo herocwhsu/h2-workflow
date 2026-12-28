@@ -20,7 +20,7 @@ def state_path_for_host(agent_dir: pathlib.Path, host: str) -> pathlib.Path:
     return agent_dir / f"cli-sync-state.{slug}.json"
 
 
-def _file_signature(path: pathlib.Path) -> list[int]:
+def file_signature(path: pathlib.Path) -> list[int]:
     st = path.stat()
     sig = [st.st_mtime_ns, st.st_size]
     wal = path.with_name(path.name + "-wal")
@@ -38,6 +38,9 @@ def _file_signature(path: pathlib.Path) -> list[int]:
         sig.append(len(sub_files))
         sig.append(max((f.stat().st_mtime_ns for f in sub_files), default=0))
     return sig
+
+
+_file_signature = file_signature
 
 
 def get_file_entry(path: pathlib.Path, state: dict[str, Any]) -> tuple[list[int] | None, dict[str, str]]:
@@ -68,11 +71,13 @@ def mark_synced(
     path: pathlib.Path,
     state: dict[str, Any],
     sent_hashes: dict[str, str] | None = None,
+    sig: list[int] | None = None,
 ) -> None:
-    if path.is_file():
+    if path.is_file() or sig is not None:
         _, prev_sent = get_file_entry(path, state)
         sent = dict(prev_sent if sent_hashes is None else sent_hashes)
-        state[str(path)] = {"sig": _file_signature(path), "sent": sent}
+        recorded_sig = list(sig) if sig is not None else file_signature(path)
+        state[str(path)] = {"sig": recorded_sig, "sent": sent}
 
 
 def mark_partial(path: pathlib.Path, state: dict[str, Any], sent_hashes: dict[str, str]) -> None:

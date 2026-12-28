@@ -77,3 +77,18 @@ test("pre-aborted AbortSignal short-circuits without spawning the child", async 
 	assert.equal(r.stdout, "");
 	assert.equal(r.output, "", "pre-aborted signal must short-circuit before spawn() (no ENOENT error)");
 });
+
+test("multibyte UTF-8 characters split across stdout/stderr chunks are decoded intact", async () => {
+	const script =
+		"process.stdout.write(Buffer.from([0xe4, 0xb8]));" +
+		"setTimeout(() => { process.stdout.write(Buffer.from([0xad, 0xf0, 0x9f]));" +
+		"setTimeout(() => process.stdout.write(Buffer.from([0x9a, 0x80])), 25); }, 25);";
+	const r = await runCommandArgv(process.execPath, ["-e", script], {
+		cwd: here,
+		timeoutMs: 5000,
+		separateStdout: true,
+	});
+	assert.equal(r.ok, true);
+	assert.equal(r.stdout, "中🚀");
+	assert.equal(r.output, "中🚀");
+});

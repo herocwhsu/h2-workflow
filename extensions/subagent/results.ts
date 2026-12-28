@@ -199,6 +199,10 @@ export function classifyExit(
 	return { status: "completed", errorMessage: result.errorMessage };
 }
 
+export function substitutePrevious(task: string, previousOutput: string): string {
+	return task.replace(/\{previous\}/g, () => previousOutput);
+}
+
 export function aggregateUsage(results: SingleResult[]): UsageStats {
 	const total: UsageStats = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 };
 	for (const result of results) {

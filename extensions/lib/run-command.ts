@@ -52,14 +52,15 @@ export function runCommandArgv(
 		let stdoutBuf = "";
 		let timedOut = false;
 		let settled = false;
-		const take = (chunk: Buffer, isStdout: boolean) => {
-			const s = chunk.toString("utf8");
+		const take = (s: string, isStdout: boolean) => {
 			out += s;
 			if (out.length > cap * 4) out = out.slice(-cap * 2);
 			if (opts.separateStdout && isStdout) stdoutBuf += s;
 		};
-		proc.stdout?.on("data", (chunk: Buffer) => take(chunk, true));
-		proc.stderr?.on("data", (chunk: Buffer) => take(chunk, false));
+		proc.stdout?.setEncoding("utf8");
+		proc.stderr?.setEncoding("utf8");
+		proc.stdout?.on("data", (chunk: string) => take(chunk, true));
+		proc.stderr?.on("data", (chunk: string) => take(chunk, false));
 
 		let killTimer: NodeJS.Timeout | undefined;
 		const stop = () => {

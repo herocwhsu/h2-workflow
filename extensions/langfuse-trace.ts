@@ -412,15 +412,17 @@ export default function (pi: ExtensionAPI) {
 		if (!traceId || !isReady()) return;
 
 		const commentParts: string[] = [];
+		if (ev.status) commentParts.push(`status=${ev.status}`);
 		if (ev.command) commentParts.push(`cmd=${redactClip(ev.command, 400)}`);
 		if (ev.exitCode !== undefined) commentParts.push(`exit=${ev.exitCode}`);
 		if (ev.detail) commentParts.push(redactClip(ev.detail, 400));
 
+		const isNotScanned = ev.status === "not_scanned";
 		enqueue("score-create", {
 			id: randomUUID(),
 			traceId,
-			name: ev.gate,
-			value: ev.passed ? 1 : 0,
+			name: isNotScanned ? `${ev.gate}_not_scanned` : ev.gate,
+			value: isNotScanned ? 1 : ev.passed ? 1 : 0,
 			...(commentParts.length > 0 ? { comment: commentParts.join(" | ") } : {}),
 		});
 		scoredCount += 1;

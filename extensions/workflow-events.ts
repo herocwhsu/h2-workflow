@@ -17,6 +17,7 @@ export interface GateResultEvent {
 	/** Short score metric name, e.g. "harness_verify", "shell_syntax", "loop_verify". */
 	gate: string;
 	passed: boolean;
+	status?: "passed" | "failed" | "not_scanned";
 	exitCode?: number;
 	command?: string;
 	detail?: string;
