@@ -132,6 +132,18 @@ def _stamp_matches(stamp: pathlib.Path, digest: str) -> bool:
         return False
 
 
+def runtime_venv_is_ready(repo_dir: pathlib.Path, pi_agent_dir: pathlib.Path) -> bool:
+    """Return True when the runtime venv is up to date or intentionally not required."""
+    req = repo_dir / REQUIREMENTS_FILENAME
+    if not req.is_file() or os.environ.get("H2_WORKFLOW_SKIP_RUNTIME_VENV") == "1":
+        return True
+    venv = pi_agent_dir / "venv"
+    if venv.is_symlink():
+        return False
+    digest = hashlib.sha256(req.read_bytes()).hexdigest()
+    return (venv / "bin" / "python").exists() and _stamp_matches(venv / VENV_STAMP, digest)
+
+
 def reconcile_runtime_venv(
     repo_dir: pathlib.Path,
     pi_agent_dir: pathlib.Path,
@@ -157,7 +169,7 @@ def reconcile_runtime_venv(
     if os.environ.get("H2_WORKFLOW_SKIP_RUNTIME_VENV") == "1":
         return "skipped"
     if not allow_network:
-        return "skipped"
+        return "needs-network"
     if not apply:
         return "changed"
 

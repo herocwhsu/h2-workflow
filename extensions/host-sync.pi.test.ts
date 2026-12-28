@@ -51,3 +51,25 @@ test("a quota refresh that finishes after the session ended does not throw", asy
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}
 });
+
+test("shouldAutoSync retries non-converged state after cooldown and skips converged or uninstalled state", async () => {
+	const { shouldAutoSync } = await import("./host-sync.ts");
+	const fp = "fp-123";
+	const now = Date.parse("2026-12-28T12:00:00.000Z");
+
+	assert.equal(shouldAutoSync(null, fp, now), true);
+	assert.equal(shouldAutoSync({ uninstalled: true, fingerprint: "old" }, fp, now), false);
+	assert.equal(shouldAutoSync({ fingerprint: "old", converged: true }, fp, now), true);
+	assert.equal(shouldAutoSync({ fingerprint: fp, converged: true, syncedAt: "2026-12-28T00:00:00.000Z" }, fp, now), false);
+	// Non-converged within 1h cooldown: do not spam
+	assert.equal(shouldAutoSync({ fingerprint: fp, converged: false, syncedAt: "2026-12-28T11:30:00.000Z" }, fp, now), false);
+	// Non-converged past 1h cooldown: retry automatically
+	assert.equal(shouldAutoSync({ fingerprint: fp, converged: false, syncedAt: "2026-12-28T10:30:00.000Z" }, fp, now), true);
+	// Backward clock jump (syncedAt in the future): must not suppress retry indefinitely
+	assert.equal(shouldAutoSync({ fingerprint: fp, converged: false, syncedAt: "2027-01-28T12:00:00.000Z" }, fp, now), true);
+	// Legacy state without converged flag: treat missing packages / warnings as non-converged after cooldown
+	assert.equal(
+		shouldAutoSync({ fingerprint: fp, warnings: ["pkg failed"], syncedAt: "2026-12-28T10:30:00.000Z" }, fp, now),
+		true,
+	);
+});

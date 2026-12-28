@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import subagentExtension from "./index.ts";
+import type { SubagentDetails } from "./results.ts";
+
+function makeFakePi(dir: string): { binPath: string; logPath: string } {
+	const binPath = path.join(dir, "fake-pi.mjs");
+	const logPath = path.join(dir, "calls.jsonl");
+	const script = `#!/usr/bin/env node
+import * as fs from "node:fs";
+const args = process.argv.slice(2);
+const modelIdx = args.indexOf("--model");
+const model = modelIdx >= 0 ? args[modelIdx + 1] : "default";
+const task = args[args.length - 1] || "";
+const logPath = process.env.FAKE_PI_LOG;
+fs.appendFileSync(logPath, JSON.stringify({ model, task, args }) + "\\n");
+
+function emitMsg(msg) {
+	const line = JSON.stringify({ type: "message_end", message: msg }) + "\\n";
+	if (task.includes("SPLIT_UTF8")) {
+		const buf = Buffer.from(line, "utf8");
+		// Split right inside a 3-byte UTF-8 character ("中")
+		const idx = buf.indexOf(0xe4);
+		if (idx > 0) {
+			process.stdout.write(buf.subarray(0, idx + 1));
+			setTimeout(() => process.stdout.write(buf.subarray(idx + 1)), 20);
+			return;
+		}
+	}
+	process.stdout.write(line);
+}
+
+if (model === "prov/overloaded") {
+	emitMsg({
+		role: "assistant",
+		provider: "prov",
+		model: "overloaded",
+		content: [],
+		stopReason: "error",
+		errorMessage: "529 overloaded_error",
+		usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 }, totalTokens: 1 },
+	});
+	process.exit(1);
+}
+
+if (model === "prov/partial-fail") {
+	emitMsg({
+		role: "assistant",
+		provider: "prov",
+		model: "partial-fail",
+		content: [{ type: "toolCall", id: "c1", name: "edit", arguments: { path: "x.ts" } }],
+		stopReason: "toolUse",
+		usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 }, totalTokens: 10 },
+	});
+	emitMsg({
+		role: "assistant",
+		provider: "prov",
+		model: "partial-fail",
+		content: [],
+		stopReason: "error",
+		errorMessage: "529 overloaded_error after edit",
+		usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 }, totalTokens: 1 },
+	});
+	process.exit(1);
+}
+
+const reply = task.includes("EMIT_SPECIAL")
+	? "special=$$ match=$& after=$' group=$1"
+	: task.includes("SPLIT_UTF8")
+		? "中文OK"
+		: \`ok:\${model}:\${task}\`;
+
+emitMsg({
+	role: "assistant",
+	provider: model.includes("/") ? model.split("/")[0] : "prov",
+	model: model.includes("/") ? model.split("/")[1] : model,
+	content: [{ type: "text", text: reply }],
+	stopReason: "stop",
+	usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.001 }, totalTokens: 15 },
+});
+`;
+	fs.writeFileSync(binPath, script, { mode: 0o755 });
+	return { binPath, logPath };
+}
+
+function writeAgent(dir: string, name: string, frontmatter: string, body = "Be concise."): void {
+	const agentsDir = path.join(dir, "agents");
+	fs.mkdirSync(agentsDir, { recursive: true });
+	fs.writeFileSync(path.join(agentsDir, `${name}.md`), `---\nname: ${name}\ndescription: test\n${frontmatter}\n---\n\n${body}\n`, "utf8");
+}
+
+function setupSubagentTool() {
+	let execute: ((id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, ctx: unknown) => Promise<{ content: Array<{ text?: string }>; details: SubagentDetails }>) | undefined;
+	const api = {
+		on() {},
+		registerCommand() {},
+		registerTool(spec: { name: string; execute: typeof execute }) {
+			if (spec.name === "subagent") execute = spec.execute;
+		},
+	} as unknown as ExtensionAPI;
+	subagentExtension(api);
+	assert.ok(execute, "subagent tool must register");
+	return execute!;
+}
+
+function makeCtx(cwd: string, models: Array<{ provider: string; id: string }>) {
+	return {
+		cwd,
+		hasUI: false,
+		model: models[0],
+		modelRegistry: { getAvailable: () => models },
+		ui: { confirm: async () => true, notify: () => {} },
+	};
+}
+
+test("subagent dispatch: UTF-8 streaming, retry on overload, no retry after tool call, chain $$-safe, parallel", async () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-dispatch-"));
+	const agentDir = path.join(tmp, "agent");
+	const workDir = path.join(tmp, "work");
+	fs.mkdirSync(agentDir, { recursive: true });
+	fs.mkdirSync(workDir, { recursive: true });
+	const { binPath, logPath } = makeFakePi(tmp);
+
+	const models = [
+		{ provider: "prov", id: "overloaded" },
+		{ provider: "prov", id: "healthy" },
+		{ provider: "prov", id: "partial-fail" },
+	];
+	// Seed host-models cache so probe doesn't run real pi --list-models
+	const stateDir = path.join(agentDir, "state");
+	fs.mkdirSync(stateDir, { recursive: true });
+	const specs = models.map((m) => `${m.provider}/${m.id}`);
+	fs.writeFileSync(
+		path.join(stateDir, "host-models.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			probedAt: new Date().toISOString(),
+			inventory: [...specs].sort().join(","),
+			usable: specs,
+			unusable: {},
+		}),
+		"utf8",
+	);
+
+	writeAgent(agentDir, "retry-worker", "model: prov/overloaded, prov/healthy\ntools: read, edit");
+	writeAgent(agentDir, "partial-worker", "model: prov/partial-fail, prov/healthy\ntools: read, edit");
+	writeAgent(agentDir, "plain-worker", "model: prov/healthy\ntools: read, edit");
+
+	const savedEnv = { ...process.env };
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	process.env.H2_LIMITS_FILE = path.join(stateDir, "limits.json");
+	process.env.H2_WORKFLOW_DISABLE_QUOTA = "1";
+	process.env.H2_SUBAGENT_PI_BIN = binPath;
+	process.env.FAKE_PI_LOG = logPath;
+
+	try {
+		const execTool = setupSubagentTool();
+		const ctx = makeCtx(workDir, models);
+
+		// 1. Single mode with split multibyte UTF-8
+		const utf8Res = await execTool("t1", { agent: "plain-worker", task: "SPLIT_UTF8" }, undefined, undefined, ctx);
+		assert.equal(utf8Res.details.isError, false);
+		assert.match(utf8Res.content[0]?.text ?? "", /\n\n中文OK$/);
+		assert.ok(!(utf8Res.content[0]?.text ?? "").includes("\ufffd"));
+
+		// 2. Retry loop: first candidate fails with 529 overloaded before tool calls -> retries second candidate and succeeds
+		const beforeRetry = fs.readFileSync(logPath, "utf8").trim().split("\n").length;
+		const retryRes = await execTool("t2", { agent: "retry-worker", task: "do work" }, undefined, undefined, ctx);
+		assert.equal(retryRes.details.isError, false, `expected retry to succeed: ${JSON.stringify(retryRes.details)}`);
+		assert.match(retryRes.content[0]?.text ?? "", /ok:prov\/healthy/);
+		const retryCalls = fs
+			.readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.slice(beforeRetry)
+			.map((l) => JSON.parse(l).model);
+		assert.deepEqual(retryCalls, ["prov/overloaded", "prov/healthy"]);
+
+		// 3. Partial-work safety: first candidate made an edit tool call then failed -> MUST NOT retry second candidate
+		const beforeLines = fs.readFileSync(logPath, "utf8").trim().split("\n").length;
+		const partialRes = await execTool("t3", { agent: "partial-worker", task: "edit something" }, undefined, undefined, ctx);
+		const afterLines = fs.readFileSync(logPath, "utf8").trim().split("\n").length;
+		assert.equal(partialRes.details.isError, true, "partial work failure must NOT retry and must report error");
+		assert.equal(afterLines - beforeLines, 1, "must invoke only 1 model attempt when tool calls were already made");
+
+		// 4. Chain mode: {previous} containing $$ and $& passes literally to step 2
+		const chainRes = await execTool(
+			"t4",
+			{
+				chain: [
+					{ agent: "plain-worker", task: "EMIT_SPECIAL" },
+					{ agent: "plain-worker", task: "VERIFY[{previous}]" },
+				],
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(chainRes.details.isError, false);
+		assert.match(chainRes.content[0]?.text ?? "", /VERIFY\[special=\$\$ match=\$& after=\$' group=\$1\]/);
+
+		// 5. Parallel mode: mixed success + failure
+		const parRes = await execTool(
+			"t5",
+			{
+				tasks: [
+					{ agent: "plain-worker", task: "p1" },
+					{ agent: "partial-worker", task: "p2" },
+				],
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(parRes.details.isError, true);
+		assert.equal(parRes.details.results.length, 2);
+		assert.equal(parRes.details.results[0].status, "completed");
+		assert.equal(parRes.details.results[1].status, "failed");
+	} finally {
+		process.env = savedEnv;
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});

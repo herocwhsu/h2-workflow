@@ -60,13 +60,31 @@ interface HostConfig {
 interface SyncState {
 	schemaVersion?: number;
 	fingerprint?: string;
+	converged?: boolean;
 	uninstalled?: boolean;
 	repoDir?: string;
 	syncedAt?: string;
 	lastChanged?: string[];
 	activeProfiles?: string[];
 	missingPackages?: string[];
+	missingExternalSkills?: string[];
 	warnings?: string[];
+}
+
+export const AUTO_SYNC_RETRY_MS = 60 * 60 * 1000;
+
+export function shouldAutoSync(prev: SyncState | null, currentFp: string, nowMs = Date.now()): boolean {
+	if (prev?.uninstalled) return false;
+	if (!prev || prev.fingerprint !== currentFp) return true;
+	const converged =
+		typeof prev.converged === "boolean"
+			? prev.converged
+			: !(prev.warnings && prev.warnings.length > 0) &&
+				!(prev.missingPackages && prev.missingPackages.length > 0) &&
+				!(prev.missingExternalSkills && prev.missingExternalSkills.length > 0);
+	if (converged) return false;
+	const syncedMs = prev.syncedAt ? Date.parse(prev.syncedAt) : Number.NaN;
+	return !Number.isFinite(syncedMs) || nowMs < syncedMs || nowMs - syncedMs >= AUTO_SYNC_RETRY_MS;
 }
 
 interface SyncResult {
@@ -355,8 +373,7 @@ export default function (pi: ExtensionAPI) {
 		const agentDir = path.resolve(getAgentDir());
 		const currentFp = computeFingerprint(pkgRoot);
 		const prev = readSyncState(agentDir);
-		if (prev?.uninstalled) return;
-		if (prev?.fingerprint === currentFp) return;
+		if (!shouldAutoSync(prev, currentFp)) return;
 
 		autoSyncRunning = true;
 		try {

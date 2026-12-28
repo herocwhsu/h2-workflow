@@ -252,5 +252,98 @@ class QuotaTests(unittest.TestCase):
             second = subprocess.run([sys.executable, script, 'snapshot', '--json'], env=env, text=True, capture_output=True, check=True)
             self.assertEqual(json.loads(second.stdout)['computedAt'], 'cached')
 
+    def test_concurrent_refresh_serializes_and_reuses_fresh_snapshot(self):
+        import concurrent.futures
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            calls = []
+            lock = threading.Lock()
+            fresh_agy = "Gemini Models\tWeekly Limit Remaining\t60%\t2099-01-01T00:00:00Z\n"
+
+            def slow_agy():
+                with lock:
+                    calls.append(1)
+                time.sleep(0.15)
+                return fresh_agy
+
+            def run_once():
+                return quota.snapshot(
+                    refresh=True,
+                    agent=root,
+                    home=root,
+                    agy_runner=slow_agy,
+                    now=datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc),
+                    min_refresh_interval_s=60,
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                futs = [pool.submit(run_once) for _ in range(3)]
+                results = [f.result() for f in futs]
+
+            self.assertEqual(len(calls), 1, f"expected single agy probe under lock, got {len(calls)}")
+            for res in results:
+                self.assertAlmostEqual(res['groups']['antigravity-gemini']['usedRatio'], 0.4)
+
+    def test_min_interval_shortcut_applies_observed_overlay_and_resumes_after_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t0 = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+            calls = []
+
+            def agy():
+                calls.append(1)
+                return "Gemini Models\tWeekly Limit Remaining\t60%\t2099-01-01T00:00:00Z\n"
+
+            first = quota.snapshot(refresh=True, agent=root, home=root, agy_runner=agy, now=t0, min_refresh_interval_s=60)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(first['groups']['claude-sub']['source'], 'estimate')
+
+            # Newer observed server header written 5s later must appear even inside min_refresh_interval_s
+            obs_path = root / 'state' / 'quota-observed-claude-sub.json'
+            obs_path.write_text(json.dumps({
+                'at': (t0 + timedelta(seconds=5)).isoformat(),
+                'windows': {
+                    '5h': {'usedRatio': 0.92, 'resetsAt': (t0 + timedelta(hours=4)).isoformat()},
+                },
+            }))
+
+            second = quota.snapshot(
+                refresh=True,
+                agent=root,
+                home=root,
+                agy_runner=agy,
+                now=t0 + timedelta(seconds=10),
+                min_refresh_interval_s=60,
+            )
+            self.assertEqual(len(calls), 1, "shortcut should skip agy re-probe within interval")
+            self.assertEqual(second['groups']['claude-sub']['source'], 'server')
+            self.assertAlmostEqual(second['groups']['claude-sub']['usedRatio'], 0.92)
+            self.assertEqual(second['groups']['claude-sub']['band'], 2)
+
+            # After interval elapses, probe runs again
+            quota.snapshot(
+                refresh=True,
+                agent=root,
+                home=root,
+                agy_runner=agy,
+                now=t0 + timedelta(seconds=61),
+                min_refresh_interval_s=60,
+            )
+            self.assertEqual(len(calls), 2)
+
+            # Backward clock skew (now < computedAt) must not suppress refresh
+            quota.snapshot(
+                refresh=True,
+                agent=root,
+                home=root,
+                agy_runner=agy,
+                now=t0 - timedelta(seconds=10),
+                min_refresh_interval_s=60,
+            )
+            self.assertEqual(len(calls), 3)
+
 
 if __name__ == '__main__': unittest.main()

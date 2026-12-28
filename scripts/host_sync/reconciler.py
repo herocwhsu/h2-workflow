@@ -35,7 +35,12 @@ from .profiles import (
     resolve_active_skill_paths,
     write_host_profiles,
 )
-from .runtime import reconcile_agent_cred_link, reconcile_legacy_runtime, reconcile_runtime_venv
+from .runtime import (
+    reconcile_agent_cred_link,
+    reconcile_legacy_runtime,
+    reconcile_runtime_venv,
+    runtime_venv_is_ready,
+)
 from .shell_env import (
     WORKFLOW_ENV_FILENAME,
     detect_shell_rc,
@@ -275,10 +280,28 @@ def sync_host(
                     run_venv=False,
                 )
             # The SDK venv build can take minutes, so it runs after the lock is released.
-            _venv_result(
+            warn_before = len(result["warnings"])
+            venv_st = _venv_result(
                 resolved_repo, agent_dir, True, install_packages,
                 result["changed"], result["unchanged"], result["skipped"], result["warnings"],
             )
+            if venv_st == "changed" or len(result["warnings"]) != warn_before:
+                state_path = agent_dir / STATE_FILENAME
+                try:
+                    with sync_lock(agent_dir, timeout_s=lock_timeout_s):
+                        raw = json.loads(state_path.read_text(encoding="utf-8"))
+                        if isinstance(raw, dict) and raw.get("fingerprint") == result["fingerprint"]:
+                            raw["lastChanged"] = result["changed"]
+                            raw["warnings"] = result["warnings"]
+                            raw["converged"] = (
+                                not result["warnings"]
+                                and not result["missingPackages"]
+                                and not raw.get("missingExternalSkills")
+                                and runtime_venv_is_ready(resolved_repo, agent_dir)
+                            )
+                            atomic_write(state_path, json.dumps(raw, indent=2) + "\n", default_mode=0o644)
+                except (OSError, ValueError, DanglingSymlinkError, SyncLockTimeout) as exc:
+                    result["warnings"].append(f"state: {exc}")
             return result
         except SyncLockTimeout as exc:
             return {
@@ -324,7 +347,7 @@ def _venv_result(
     unchanged: list[str],
     skipped: list[str],
     warnings: list[str],
-) -> None:
+) -> str:
     st = reconcile_runtime_venv(repo, agent_dir, apply, allow_network, warnings)
     if st == "changed":
         changed.append("runtime-venv")
@@ -332,6 +355,7 @@ def _venv_result(
         unchanged.append("runtime-venv")
     else:
         skipped.append("runtime-venv")
+    return st
 
 
 def _sync_host_locked(
@@ -536,7 +560,12 @@ def _sync_host_locked(
     (changed if legacy_st == "changed" else unchanged).append("legacy-runtime")
 
     if run_venv:
-        _venv_result(resolved_repo, agent_dir, apply, install_packages, changed, unchanged, skipped, warnings)
+        venv_pending = (
+            _venv_result(resolved_repo, agent_dir, apply, install_packages, changed, unchanged, skipped, warnings)
+            == "needs-network"
+        )
+    else:
+        venv_pending = not runtime_venv_is_ready(resolved_repo, agent_dir)
 
     profiles_cfg = host_cfg.get("profiles") if isinstance(host_cfg.get("profiles"), dict) else {}
     valid_profiles = {k for k in profiles_cfg.keys() if isinstance(k, str) and k != "common"}
@@ -741,11 +770,13 @@ def _sync_host_locked(
         state = {
             "schemaVersion": 1,
             "fingerprint": fingerprint,
+            "converged": not warnings and not missing_packages and not ext_missing and not venv_pending,
             "repoDir": str(resolved_repo),
             "syncedAt": iso_now(),
             "lastChanged": changed,
             "activeProfiles": active_profiles,
             "missingPackages": missing_packages,
+            "missingExternalSkills": ext_missing,
             "warnings": warnings,
         }
         if comp_state:

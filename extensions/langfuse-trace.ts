@@ -41,20 +41,18 @@ import {
 	inspectOtlpResponse,
 	isAgyBridgeToolHop,
 	isPermanentHttpStatus,
-	isSpoolFile,
 	loadConfig,
 	type OtlpTraceContext,
-	parseSpoolEntry,
 	parseStringArrayEnv,
 	pruneStaleSpools,
 	redactClip,
 	redactText,
-	serializeSpoolEntry,
 	spoolDirForHost,
 	subagentModelMeta,
 	toHexId,
 } from "./lib/langfuse.ts";
 import { type GateResultEvent, WORKFLOW_EVENTS, type WorkContextEvent } from "./workflow-events.ts";
+import { drainSpoolDir } from "./lib/langfuse-spool.ts";
 import { appendUsage, compactionUsage } from "./lib/usage-ledger.ts";
 
 interface ActiveRun {
@@ -301,113 +299,17 @@ export default function (pi: ExtensionAPI) {
 		return { retryable: [], sent: batch.length, dropped: 0 };
 	};
 
-	const SPOOL_CLAIM_STALE_MS = 5 * 60 * 1000;
-
-	const recoverStaleSpoolClaims = (dir: string): void => {
-		let entries: string[];
-		try {
-			entries = fs.readdirSync(dir);
-		} catch {
-			return;
-		}
-		const now = Date.now();
-		for (const name of entries) {
-			const match = /^(.*\.json(?:\.v2)?)\.sending\.(.+)$/.exec(name);
-			if (!match) continue;
-			const claimPath = path.join(dir, name);
-			try {
-				const parts = match[2].split(".");
-				// Format: .sending.<claimEpochMs>.<pid>.<rand> (3 parts); fall back to ctimeMs for legacy names.
-				const embeddedMs = parts.length >= 3 && /^\d{10,}$/.test(parts[0]) ? Number(parts[0]) : Number.NaN;
-				const claimedAt = Number.isFinite(embeddedMs) ? embeddedMs : fs.statSync(claimPath).ctimeMs;
-				if (now - claimedAt < SPOOL_CLAIM_STALE_MS) continue;
-				const origPath = path.join(dir, match[1]);
-				if (fs.existsSync(origPath)) {
-					fs.unlinkSync(claimPath);
-				} else {
-					fs.renameSync(claimPath, origPath);
-				}
-			} catch {
-				// another process may have moved or removed it
-			}
-		}
-	};
-
 	const drainSpool = async (): Promise<void> => {
 		if (Date.now() - lastSpoolPrune >= SPOOL_PRUNE_INTERVAL_MS) {
 			lastSpoolPrune = Date.now();
 			pruneStaleSpools(getAgentDir());
 		}
 		const dir = spoolDirForHost(getAgentDir(), config.host);
-		if (!fs.existsSync(dir)) return;
-		recoverStaleSpoolClaims(dir);
-		let files: string[];
-		try {
-			files = fs
-				.readdirSync(dir)
-				.filter(isSpoolFile)
-				.sort();
-		} catch {
-			return;
-		}
-		for (const file of files) {
-			const fullPath = path.join(dir, file);
-			const claimPath = `${fullPath}.sending.${Date.now()}.${process.pid}.${randomUUID().slice(0, 8)}`;
-			try {
-				// Atomic rename claim with embedded claim timestamp prevents duplicate sends even for backlogged batches.
-				fs.renameSync(fullPath, claimPath);
-			} catch {
-				continue;
-			}
-			let entry: ReturnType<typeof parseSpoolEntry>;
-			try {
-				entry = parseSpoolEntry(JSON.parse(fs.readFileSync(claimPath, "utf-8")));
-				if (!entry) {
-					try {
-						fs.unlinkSync(claimPath);
-					} catch {}
-					continue;
-				}
-			} catch {
-				// Quarantine/remove corrupt spool file so it never blocks valid queued batches
-				try {
-					fs.unlinkSync(claimPath);
-				} catch {}
-				continue;
-			}
-			try {
-				const { retryable, sent, dropped } = await sendBatch(entry.events, entry.traceContext);
-				sentCount += sent;
-				failedCount += dropped;
-				if (retryable.length === 0) {
-					if (dropped === 0) lastError = null;
-					try {
-						fs.unlinkSync(claimPath);
-					} catch {}
-				} else {
-					if (retryable.length < entry.events.length) {
-						try {
-							const tmp = `${fullPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-							fs.writeFileSync(tmp, serializeSpoolEntry(retryable, entry.traceContext), { mode: 0o600 });
-							fs.chmodSync(tmp, 0o600);
-							fs.renameSync(tmp, fullPath);
-							fs.unlinkSync(claimPath);
-						} catch {}
-					} else {
-						try {
-							fs.renameSync(claimPath, fullPath);
-						} catch {}
-					}
-					break;
-				}
-			} catch (err) {
-				lastError = err instanceof Error ? err.message : String(err);
-				try {
-					fs.renameSync(claimPath, fullPath);
-				} catch {}
-				break;
-			}
-		}
+		const drained = await drainSpoolDir(dir, sendBatch);
+		sentCount += drained.sent;
+		failedCount += drained.dropped;
+		if (drained.error) lastError = drained.error;
+		else if (drained.clearedError) lastError = null;
 	};
 
 	let flushChain: Promise<boolean> = Promise.resolve(true);

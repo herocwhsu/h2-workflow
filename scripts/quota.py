@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -224,6 +225,30 @@ def overlay_observed(groups, agent, now, policy, server_at=None):
             groups[name] = entry
 
 
+def apply_cached_overlay(groups, agent, now, policy):
+    server_at = {}
+    for name, old in list(groups.items()):
+        if isinstance(old, dict) and old.get('source') == 'server':
+            at = parse_time(old.get('at'))
+            if at:
+                server_at[name] = at
+            if isinstance(old.get('windows'), dict):
+                entry = server_entry(old['windows'], old.get('at'), now)
+                if name == 'claude-sub' and (not at or at <= now - timedelta(days=1)):
+                    entry = None
+                if not entry and isinstance(old.get('estimate'), dict):
+                    entry = old['estimate']
+                if entry:
+                    if isinstance(old.get('estimate'), dict) and entry.get('source') == 'server':
+                        entry['estimate'] = old['estimate']
+                    entry['band'] = band_for(entry['usedRatio'], prev_band_for(old, now), policy)
+                    entry['bucket'] = bucket_for(entry['usedRatio'], policy)
+                    groups[name] = entry
+                else:
+                    groups[name] = {'usedRatio': None, 'source': 'none', 'at': None, 'resetsAt': None, 'band': 0, 'bucket': 5}
+    overlay_observed(groups, agent, now, policy, server_at)
+
+
 def cached_groups():
     agent = agentfs.agent_dir()
     groups = read_json(agent / 'state' / 'quota-snapshot.json').get('groups')
@@ -231,28 +256,7 @@ def cached_groups():
         return {}
     policy = limits.load_catalog().get('quotaPolicy') or read_json(Path(__file__).resolve().parent.parent / 'catalog.json').get('quotaPolicy')
     if policy:
-        now = datetime.now(timezone.utc)
-        server_at = {}
-        for name, old in list(groups.items()):
-            if isinstance(old, dict) and old.get('source') == 'server':
-                at = parse_time(old.get('at'))
-                if at:
-                    server_at[name] = at
-                if isinstance(old.get('windows'), dict):
-                    entry = server_entry(old['windows'], old.get('at'), now)
-                    if name == 'claude-sub' and (not at or at <= now - timedelta(days=1)):
-                        entry = None
-                    if not entry and isinstance(old.get('estimate'), dict):
-                        entry = old['estimate']
-                    if entry:
-                        if isinstance(old.get('estimate'), dict) and entry.get('source') == 'server':
-                            entry['estimate'] = old['estimate']
-                        entry['band'] = band_for(entry['usedRatio'], prev_band_for(old, now), policy)
-                        entry['bucket'] = bucket_for(entry['usedRatio'], policy)
-                        groups[name] = entry
-                    else:
-                        groups[name] = {'usedRatio': None, 'source': 'none', 'at': None, 'resetsAt': None, 'band': 0, 'bucket': 5}
-        overlay_observed(groups, agent, now, policy, server_at)
+        apply_cached_overlay(groups, agent, datetime.now(timezone.utc), policy)
     return groups
 
 
@@ -263,65 +267,82 @@ def run_agy():
         return ''
 
 
-def snapshot(refresh=False, agent=None, home=None, agy_runner=run_agy, now=None):
+def snapshot(refresh=False, agent=None, home=None, agy_runner=run_agy, now=None, min_refresh_interval_s=0):
     home = home or Path.home()
     agent = agent or agentfs.agent_dir(home)
     path = agent / 'state' / 'quota-snapshot.json'
     previous = read_json(path)
     if previous and not refresh:
         return previous
-    now = now or datetime.now(timezone.utc)
-    stamp = now.isoformat()
-    catalog = limits.load_catalog()
-    policy = catalog['quotaPolicy']
-    groups = {name: {'usedRatio': None, 'source': 'none', 'at': None, 'resetsAt': None} for name in catalog.get('quotaGroups', {})}
-    for name, windows in parse_agy_usage(agy_runner()).items():
-        entry = server_entry(windows, stamp, now)
-        if name in groups and entry:
-            groups[name] = entry
-    codex = codex_weekly(home / '.codex')
-    if codex and 'chatgpt-sub' in groups:
-        groups['chatgpt-sub'] = codex
-    local = (read_json(agent / 'host-local.json').get('quota') or {}).get('claude-sub') or {}
-    budget = local.get('weeklyBudgetUsd')
-    if type(budget) not in (int, float) or not 0 < budget < float('inf'):
-        budget = policy['estimates']['claude-sub']['weeklyBudgetUsd']
-    calibration = local.get('calibration')
-    since = parse_time(calibration.get('at')) if isinstance(calibration, dict) else None
-    burn, after = claude_burn(agent, home, now, since)
-    if 'claude-sub' in groups:
-        ratio = claude_estimate(burn, budget, calibration, after, now)
-        groups['claude-sub'] = {'usedRatio': ratio, 'source': 'estimate', 'at': stamp, 'resetsAt': None, 'window': 'weekly', 'windows': {'weekly': {'usedRatio': ratio, 'resetsAt': None}}}
-    previous_groups = previous.get('groups')
-    if not isinstance(previous_groups, dict):
-        previous_groups = {}
-    prev_bands = {}
-    server_at = {}
-    for name, entry in groups.items():
-        raw_prev = previous_groups.get(name)
-        prev_bands[name] = prev_band_for(raw_prev, now)
-        if isinstance(raw_prev, dict) and raw_prev.get('source') == 'server':
-            old_at = parse_time(raw_prev.get('at'))
-            if old_at:
-                server_at[name] = old_at
-        if entry['usedRatio'] is None and isinstance(raw_prev, dict) and type(raw_prev.get('band')) is int and raw_prev['band'] in (0, 1, 2):
-            prev = raw_prev
-            if prev.get('source') == 'server' and isinstance(prev.get('windows'), dict):
-                remaining = server_entry(prev['windows'], prev.get('at'), now)
-                prev = {**prev, **remaining} if remaining else {}
-            if prev and prev.get('usedRatio') is not None:
-                entry.update(prev)
-                entry['stale'] = True
-    estimate = groups.get('claude-sub')
-    overlay_observed(groups, agent, now, policy, server_at)
-    if estimate and groups.get('claude-sub', {}).get('source') == 'server':
-        groups['claude-sub']['estimate'] = estimate
-    for name, entry in groups.items():
-        entry['band'] = band_for(entry['usedRatio'], prev_bands[name], policy)
-        entry['bucket'] = bucket_for(entry['usedRatio'], policy)
-    result = {'schemaVersion': 1, 'computedAt': stamp, 'groups': groups}
-    agentfs.atomic_write_text(path, json.dumps(result, indent=2) + '\n')
-    return result
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + '.lock'), 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = read_json(path)
+        cur_now = now or datetime.now(timezone.utc)
+        if previous and not refresh:
+            return previous
+        if refresh and previous and min_refresh_interval_s > 0:
+            prev_at = parse_time(previous.get('computedAt'))
+            if prev_at is not None and 0 <= (cur_now - prev_at).total_seconds() < min_refresh_interval_s:
+                prev_groups = previous.get('groups')
+                if isinstance(prev_groups, dict):
+                    policy = limits.load_catalog().get('quotaPolicy')
+                    if policy:
+                        groups = dict(prev_groups)
+                        apply_cached_overlay(groups, agent, cur_now, policy)
+                        return {**previous, 'groups': groups}
+                return previous
+        stamp = cur_now.isoformat()
+        catalog = limits.load_catalog()
+        policy = catalog['quotaPolicy']
+        groups = {name: {'usedRatio': None, 'source': 'none', 'at': None, 'resetsAt': None} for name in catalog.get('quotaGroups', {})}
+        for name, windows in parse_agy_usage(agy_runner()).items():
+            entry = server_entry(windows, stamp, cur_now)
+            if name in groups and entry:
+                groups[name] = entry
+        codex = codex_weekly(home / '.codex')
+        if codex and 'chatgpt-sub' in groups:
+            groups['chatgpt-sub'] = codex
+        local = (read_json(agent / 'host-local.json').get('quota') or {}).get('claude-sub') or {}
+        budget = local.get('weeklyBudgetUsd')
+        if type(budget) not in (int, float) or not 0 < budget < float('inf'):
+            budget = policy['estimates']['claude-sub']['weeklyBudgetUsd']
+        calibration = local.get('calibration')
+        since = parse_time(calibration.get('at')) if isinstance(calibration, dict) else None
+        burn, after = claude_burn(agent, home, cur_now, since)
+        if 'claude-sub' in groups:
+            ratio = claude_estimate(burn, budget, calibration, after, cur_now)
+            groups['claude-sub'] = {'usedRatio': ratio, 'source': 'estimate', 'at': stamp, 'resetsAt': None, 'window': 'weekly', 'windows': {'weekly': {'usedRatio': ratio, 'resetsAt': None}}}
+        previous_groups = previous.get('groups')
+        if not isinstance(previous_groups, dict):
+            previous_groups = {}
+        prev_bands = {}
+        server_at = {}
+        for name, entry in groups.items():
+            raw_prev = previous_groups.get(name)
+            prev_bands[name] = prev_band_for(raw_prev, cur_now)
+            if isinstance(raw_prev, dict) and raw_prev.get('source') == 'server':
+                old_at = parse_time(raw_prev.get('at'))
+                if old_at:
+                    server_at[name] = old_at
+            if entry['usedRatio'] is None and isinstance(raw_prev, dict) and type(raw_prev.get('band')) is int and raw_prev['band'] in (0, 1, 2):
+                prev = raw_prev
+                if prev.get('source') == 'server' and isinstance(prev.get('windows'), dict):
+                    remaining = server_entry(prev['windows'], prev.get('at'), cur_now)
+                    prev = {**prev, **remaining} if remaining else {}
+                if prev and prev.get('usedRatio') is not None:
+                    entry.update(prev)
+                    entry['stale'] = True
+        estimate = groups.get('claude-sub')
+        overlay_observed(groups, agent, cur_now, policy, server_at)
+        if estimate and groups.get('claude-sub', {}).get('source') == 'server':
+            groups['claude-sub']['estimate'] = estimate
+        for name, entry in groups.items():
+            entry['band'] = band_for(entry['usedRatio'], prev_bands[name], policy)
+            entry['bucket'] = bucket_for(entry['usedRatio'], policy)
+        result = {'schemaVersion': 1, 'computedAt': stamp, 'groups': groups}
+        agentfs.atomic_write_text(path, json.dumps(result, indent=2) + '\n')
+        return result
 
 
 def main():
@@ -329,9 +350,10 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     command = sub.add_parser('snapshot')
     command.add_argument('--refresh', action='store_true')
+    command.add_argument('--min-interval-s', type=float, default=30.0)
     command.add_argument('--json', action='store_true')
     args = parser.parse_args()
-    print(json.dumps(snapshot(refresh=args.refresh), indent=2))
+    print(json.dumps(snapshot(refresh=args.refresh, min_refresh_interval_s=args.min_interval_s if args.refresh else 0), indent=2))
 
 
 if __name__ == '__main__':

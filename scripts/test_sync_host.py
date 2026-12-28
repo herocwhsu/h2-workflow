@@ -2128,6 +2128,94 @@ class TestLegacyRuntime(unittest.TestCase):
             elapsed_ms = (time.perf_counter() - t0) * 1000
             self.assertLess(elapsed_ms, 500.0, f"estimate_cost_usd took {elapsed_ms:.1f} ms on adversarial suffixes")
 
+    def test_sync_state_records_converged_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp) / "home"
+            agent = home / ".pi" / "agent"
+            home.mkdir()
+            agent.mkdir(parents=True)
+            (home / ".zshrc").write_text("", encoding="utf-8")
+            with unittest.mock.patch.dict(os.environ, {"H2_WORKFLOW_SKIP_RUNTIME_VENV": "1"}):
+                res_warn = self.mod.sync_host(
+                    repo_dir=REPO_DIR,
+                    home_dir=home,
+                    pi_agent_dir=agent,
+                    shell_rc=home / ".zshrc",
+                    apply=True,
+                    install_packages=False,
+                )
+                state_warn = json.loads((agent / self.mod.STATE_FILENAME).read_text(encoding="utf-8"))
+                self.assertTrue(res_warn["missingPackages"])
+                self.assertIs(state_warn["converged"], False)
+
+                res_clean = self.mod.sync_host(
+                    repo_dir=REPO_DIR,
+                    home_dir=home,
+                    pi_agent_dir=agent,
+                    shell_rc=home / ".zshrc",
+                    apply=True,
+                    skip_packages=True,
+                )
+                state_clean = json.loads((agent / self.mod.STATE_FILENAME).read_text(encoding="utf-8"))
+                self.assertEqual(res_clean["warnings"], [])
+                self.assertEqual(res_clean["missingPackages"], [])
+                self.assertIs(state_clean["converged"], True)
+
+    def test_converged_is_false_when_external_skills_or_venv_need_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp) / "home"
+            agent = home / ".pi" / "agent"
+            home.mkdir()
+            agent.mkdir(parents=True)
+            (home / ".zshrc").write_text("", encoding="utf-8")
+
+            # Missing external skills under --no-install-packages must keep converged=False
+            with unittest.mock.patch.dict(os.environ, {"H2_WORKFLOW_SKIP_RUNTIME_VENV": "1"}):
+                self.mod.sync_host(
+                    repo_dir=REPO_DIR,
+                    home_dir=home,
+                    pi_agent_dir=agent,
+                    shell_rc=home / ".zshrc",
+                    apply=True,
+                    skip_packages=True,
+                    install_packages=False,
+                    profiles=["private"],
+                )
+                state_ext = json.loads((agent / self.mod.STATE_FILENAME).read_text(encoding="utf-8"))
+                self.assertTrue(state_ext.get("missingExternalSkills"))
+                self.assertIs(state_ext["converged"], False)
+
+            # Missing runtime venv under --no-install-packages (when skip env is not set) must keep converged=False
+            env_without_skip = {k: v for k, v in os.environ.items() if k != "H2_WORKFLOW_SKIP_RUNTIME_VENV"}
+            with unittest.mock.patch.dict(os.environ, env_without_skip, clear=True):
+                self.mod.sync_host(
+                    repo_dir=REPO_DIR,
+                    home_dir=home,
+                    pi_agent_dir=agent,
+                    shell_rc=home / ".zshrc",
+                    apply=True,
+                    skip_packages=True,
+                    install_packages=False,
+                    profiles=[],
+                )
+                state_venv = json.loads((agent / self.mod.STATE_FILENAME).read_text(encoding="utf-8"))
+                self.assertIs(state_venv["converged"], False)
+
+                # Once venv builds cleanly, post-lock state flips to converged=True
+                self._fake_pip()
+                self.mod.sync_host(
+                    repo_dir=REPO_DIR,
+                    home_dir=home,
+                    pi_agent_dir=agent,
+                    shell_rc=home / ".zshrc",
+                    apply=True,
+                    skip_packages=True,
+                    install_packages=True,
+                    profiles=[],
+                )
+                state_ready = json.loads((agent / self.mod.STATE_FILENAME).read_text(encoding="utf-8"))
+                self.assertIs(state_ready["converged"], True)
+
 
 if __name__ == "__main__":
     unittest.main()
