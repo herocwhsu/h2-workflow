@@ -1526,6 +1526,253 @@ class TestSyncHost(unittest.TestCase):
             self.assertEqual((pi_dir / "settings.json").read_text(encoding="utf-8"), '["keep", "me"]')
             self.assertTrue(any("pi-compaction" in w for w in res["warnings"]))
 
+    def test_pi_compaction_removes_stale_model_override_but_keeps_user_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            repo = pathlib.Path(tmp) / "repo"
+            shutil.copytree(REPO_DIR, repo, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+            cfg_path = repo / "host-config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["piCompaction"] = {
+                "enabled": True,
+                "reserveTokens": 24000,
+                "modelOverrides": {
+                    "antigravity/gemini-4-neon": {"reserveTokens": 700000, "keepRecentTokens": 40000},
+                    "antigravity/gemini-4-hydrogen": {"reserveTokens": 700000, "keepRecentTokens": 40000},
+                    "kiro-claude/claude-sonnet-5.5": {"reserveTokens": 700000, "keepRecentTokens": 40000},
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            kw = dict(repo_dir=repo, home_dir=home, pi_agent_dir=pi_dir, skip_packages=True, skip_hooks=True, skip_shell_rc=True)
+
+            self.mod.sync_host(apply=True, **kw)
+            settings = pi_dir / "settings.json"
+            data = json.loads(settings.read_text(encoding="utf-8"))
+            # User customizes hydrogen and adds their own model override
+            data["compaction"]["modelOverrides"]["antigravity/gemini-4-hydrogen"]["reserveTokens"] = 650000
+            data["compaction"]["modelOverrides"]["custom/user-model"] = {"reserveTokens": 50000}
+            settings.write_text(json.dumps(data), encoding="utf-8")
+
+            # Remove both antigravity overrides from host-config.json
+            del cfg["piCompaction"]["modelOverrides"]["antigravity/gemini-4-neon"]
+            del cfg["piCompaction"]["modelOverrides"]["antigravity/gemini-4-hydrogen"]
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+            # Dry-run check mode detects pending removal without mutating settings or state
+            state_path = pi_dir / "h2-workflow-sync-state.json"
+            settings_before = settings.read_bytes()
+            state_before = state_path.read_bytes()
+            check_res = self.mod.sync_host(apply=False, **kw)
+            self.assertIn("pi-compaction", check_res["changed"])
+            self.assertTrue(check_res["needsReload"])
+            self.assertEqual(settings.read_bytes(), settings_before)
+            self.assertEqual(state_path.read_bytes(), state_before)
+
+            # Apply deletes untouched neon, preserves user-edited hydrogen, user-added model, and kept kiro-claude
+            res = self.mod.sync_host(apply=True, **kw)
+            self.assertIn("pi-compaction", res["changed"])
+            ov = json.loads(settings.read_text(encoding="utf-8"))["compaction"]["modelOverrides"]
+            self.assertNotIn("antigravity/gemini-4-neon", ov)
+            self.assertEqual(ov["antigravity/gemini-4-hydrogen"]["reserveTokens"], 650000)
+            self.assertEqual(ov["custom/user-model"]["reserveTokens"], 50000)
+            self.assertEqual(ov["kiro-claude/claude-sonnet-5.5"]["reserveTokens"], 700000)
+
+            res2 = self.mod.sync_host(apply=True, **kw)
+            self.assertNotIn("pi-compaction", res2["changed"])
+            self.assertIn("pi-compaction", res2["unchanged"])
+
+    def test_pi_compaction_removes_entire_model_overrides_map_and_top_level_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            repo = pathlib.Path(tmp) / "repo"
+            shutil.copytree(REPO_DIR, repo, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+            cfg_path = repo / "host-config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["piCompaction"] = {
+                "enabled": True,
+                "reserveTokens": 24000,
+                "keepRecentTokens": 40000,
+                "modelOverrides": {
+                    "antigravity/gemini-4-neon": {"reserveTokens": 700000, "keepRecentTokens": 40000},
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            kw = dict(repo_dir=repo, home_dir=home, pi_agent_dir=pi_dir, apply=True, skip_packages=True, skip_hooks=True, skip_shell_rc=True)
+
+            self.mod.sync_host(**kw)
+            settings = pi_dir / "settings.json"
+            data = json.loads(settings.read_text(encoding="utf-8"))
+            # User edits keepRecentTokens; reserveTokens and neon stay at managed defaults
+            data["compaction"]["keepRecentTokens"] = 12345
+            settings.write_text(json.dumps(data), encoding="utf-8")
+
+            # Remove reserveTokens, keepRecentTokens, and empty modelOverrides
+            cfg["piCompaction"] = {"enabled": True, "modelOverrides": {}}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            res = self.mod.sync_host(**kw)
+            self.assertIn("pi-compaction", res["changed"])
+            comp = json.loads(settings.read_text(encoding="utf-8"))["compaction"]
+            self.assertEqual(comp, {"enabled": True, "keepRecentTokens": 12345})
+            self.assertNotIn("modelOverrides", comp)
+
+            # Idempotent afterward (including when modelOverrides key is omitted altogether)
+            cfg["piCompaction"] = {"enabled": True}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            res2 = self.mod.sync_host(**kw)
+            self.assertNotIn("pi-compaction", res2["changed"])
+            self.assertIn("pi-compaction", res2["unchanged"])
+
+    def test_pi_compaction_removes_entire_block_and_preserves_state_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            repo = pathlib.Path(tmp) / "repo"
+            shutil.copytree(REPO_DIR, repo, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+            cfg_path = repo / "host-config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["piCompaction"] = {
+                "enabled": True,
+                "reserveTokens": 24000,
+                "modelOverrides": {
+                    "antigravity/gemini-4-neon": {"reserveTokens": 700000, "keepRecentTokens": 40000},
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            kw = dict(repo_dir=repo, home_dir=home, pi_agent_dir=pi_dir, apply=True, skip_packages=True, skip_hooks=True, skip_shell_rc=True)
+
+            self.mod.sync_host(**kw)
+            settings = pi_dir / "settings.json"
+            good_settings = settings.read_text(encoding="utf-8")
+
+            # Remove piCompaction completely while settings.json has malformed compaction
+            state_path = pi_dir / "h2-workflow-sync-state.json"
+            del cfg["piCompaction"]
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            settings.write_text('{"compaction": false}', encoding="utf-8")
+            warn_res = self.mod.sync_host(**kw)
+            self.assertTrue(any("pi-compaction" in w for w in warn_res["warnings"]))
+            self.assertEqual(settings.read_text(encoding="utf-8"), '{"compaction": false}')
+            self.assertIn("piCompaction", json.loads(state_path.read_text(encoding="utf-8")))
+
+            # Restore valid settings; preserved state still allows removing stale managed keys
+            settings.write_text(good_settings, encoding="utf-8")
+            res = self.mod.sync_host(**kw)
+            self.assertIn("pi-compaction", res["changed"])
+            self.assertNotIn("compaction", json.loads(settings.read_text(encoding="utf-8")))
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertNotIn("piCompaction", state)
+
+            # Subsequent sync has nothing left to reconcile
+            res2 = self.mod.sync_host(**kw)
+            self.assertNotIn("pi-compaction", res2["changed"])
+
+    def test_pi_compaction_removes_entire_block_but_keeps_user_and_preexisting_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            pi_dir.mkdir(parents=True, exist_ok=True)
+            settings = pi_dir / "settings.json"
+            # User already configured reserveTokens=24000 matching the later host-config default
+            settings.write_text(
+                json.dumps(
+                    {
+                        "packages": ["npm:custom-pkg"],
+                        "compaction": {
+                            "reserveTokens": 24000,
+                            "modelOverrides": {"custom/user-model": {"reserveTokens": 50000}},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            repo = pathlib.Path(tmp) / "repo"
+            shutil.copytree(REPO_DIR, repo, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+            cfg_path = repo / "host-config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["piCompaction"] = {
+                "enabled": True,
+                "reserveTokens": 24000,
+                "keepRecentTokens": 40000,
+                "modelOverrides": {
+                    "antigravity/gemini-4-neon": {"reserveTokens": 700000, "keepRecentTokens": 40000},
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            kw = dict(repo_dir=repo, home_dir=home, pi_agent_dir=pi_dir, apply=True, skip_packages=True, skip_hooks=True, skip_shell_rc=True)
+
+            self.mod.sync_host(**kw)
+            data = json.loads(settings.read_text(encoding="utf-8"))
+            data["compaction"]["keepRecentTokens"] = 12345
+            settings.write_text(json.dumps(data), encoding="utf-8")
+
+            del cfg["piCompaction"]
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            res = self.mod.sync_host(**kw)
+            self.assertIn("pi-compaction", res["changed"])
+            after = json.loads(settings.read_text(encoding="utf-8"))
+            self.assertEqual(after["packages"], ["npm:custom-pkg"])
+            # Pre-existing reserveTokens=24000, user-edited keepRecentTokens, and user override all survive;
+            # sync-written enabled and neon override are deleted.
+            self.assertEqual(
+                after["compaction"],
+                {
+                    "reserveTokens": 24000,
+                    "keepRecentTokens": 12345,
+                    "modelOverrides": {"custom/user-model": {"reserveTokens": 50000}},
+                },
+            )
+
+    def test_pi_compaction_malformed_config_or_overrides_fails_closed_and_keeps_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._make_fake_home(tmp)
+            pi_dir = home / ".pi" / "agent"
+            repo = pathlib.Path(tmp) / "repo"
+            shutil.copytree(REPO_DIR, repo, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+            cfg_path = repo / "host-config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["piCompaction"] = {
+                "enabled": True,
+                "modelOverrides": {
+                    "antigravity/gemini-4-neon": {"reserveTokens": 700000, "keepRecentTokens": 40000},
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            kw = dict(repo_dir=repo, home_dir=home, pi_agent_dir=pi_dir, apply=True, skip_packages=True, skip_hooks=True, skip_shell_rc=True)
+
+            self.mod.sync_host(**kw)
+            settings = pi_dir / "settings.json"
+            state_path = pi_dir / "h2-workflow-sync-state.json"
+            good_settings = settings.read_text(encoding="utf-8")
+
+            for bad_comp in (
+                "bad",
+                {"enabled": True, "modelOverrides": []},
+                {"enabled": True, "modelOverrides": {"antigravity/gemini-4-neon": 700000}},
+            ):
+                cfg["piCompaction"] = bad_comp
+                cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+                res = self.mod.sync_host(**kw)
+                self.assertTrue(any("pi-compaction" in w for w in res["warnings"]), f"expected warning for {bad_comp!r}")
+                self.assertEqual(settings.read_text(encoding="utf-8"), good_settings)
+                self.assertIn("piCompaction", json.loads(state_path.read_text(encoding="utf-8")))
+
+            # Malformed settings.json compaction.modelOverrides also fails closed and preserves state
+            cfg["piCompaction"] = {"enabled": True}
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            settings.write_text(json.dumps({"compaction": {"enabled": True, "modelOverrides": []}}), encoding="utf-8")
+            res_bad_settings = self.mod.sync_host(**kw)
+            self.assertTrue(any("pi-compaction" in w for w in res_bad_settings["warnings"]))
+            self.assertEqual(json.loads(settings.read_text(encoding="utf-8"))["compaction"]["modelOverrides"], [])
+            self.assertIn("piCompaction", json.loads(state_path.read_text(encoding="utf-8")))
+
+            # Once settings.json is valid again, stale neon override is cleanly deleted
+            settings.write_text(good_settings, encoding="utf-8")
+            res_ok = self.mod.sync_host(**kw)
+            self.assertIn("pi-compaction", res_ok["changed"])
+            self.assertEqual(json.loads(settings.read_text(encoding="utf-8"))["compaction"], {"enabled": True})
+
 
 class TestKeyExpression(unittest.TestCase):
     def setUp(self):

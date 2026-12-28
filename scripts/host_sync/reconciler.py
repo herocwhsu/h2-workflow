@@ -581,62 +581,120 @@ def _sync_host_locked(
     skipped.extend(cli_sk_skipped)
 
     # 6b. Pi auto-compaction defaults in ~/.pi/agent/settings.json.
-    # A value is written when missing, or when it still equals what a previous sync wrote
-    # (so host-config.json changes propagate, while user edits are never overwritten).
+    # A value is written when missing, or updated/removed only when it still equals
+    # what a previous sync wrote (so host-config.json edits and removals propagate,
+    # while user edits are never overwritten or deleted).
     desired_comp = host_cfg.get("piCompaction")
-    comp_state: Optional[dict[str, Any]] = None
-    if isinstance(desired_comp, dict) and desired_comp:
-        settings_path = agent_dir / "settings.json"
-        prev_applied: dict[str, Any] = {}
-        try:
-            prev_state = json.loads((agent_dir / STATE_FILENAME).read_text(encoding="utf-8"))
-            if isinstance(prev_state, dict) and isinstance(prev_state.get("piCompaction"), dict):
-                prev_applied = prev_state["piCompaction"]
-        except (OSError, ValueError):
-            prev_applied = {}
+    settings_path = agent_dir / "settings.json"
+    prev_applied: dict[str, Any] = {}
+    try:
+        prev_state = json.loads((agent_dir / STATE_FILENAME).read_text(encoding="utf-8"))
+        if isinstance(prev_state, dict) and isinstance(prev_state.get("piCompaction"), dict):
+            prev_applied = prev_state["piCompaction"]
+    except (OSError, ValueError):
+        prev_applied = {}
 
-        def _take(cur: dict[str, Any], key: str, want: Any, prev: Any) -> None:
-            if key not in cur or (prev is not None and cur[key] == prev):
-                cur[key] = want
+    comp_state: Optional[dict[str, Any]] = prev_applied or None
+    managed_top_keys = ("enabled", "reserveTokens", "keepRecentTokens")
 
-        try:
-            current_settings = (
-                json.loads(settings_path.read_text(encoding="utf-8"))
-                if settings_path.is_file()
-                else {}
+    def _json_equal(a: Any, b: Any) -> bool:
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+        if isinstance(a, list):
+            return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+        return a == b
+
+    def _take(cur: dict[str, Any], key: str, want: Any, prev_map: dict[str, Any]) -> bool:
+        if key not in cur or (key in prev_map and _json_equal(cur[key], prev_map[key])):
+            cur[key] = want
+            return True
+        return False
+
+    if desired_comp is not None and not isinstance(desired_comp, dict):
+        warnings.append("pi-compaction: host-config piCompaction is not a JSON object; leaving settings untouched")
+    else:
+        raw_desired = desired_comp if isinstance(desired_comp, dict) else {}
+        raw_ov = raw_desired.get("modelOverrides")
+        if raw_ov is not None and not isinstance(raw_ov, dict):
+            warnings.append(
+                "pi-compaction: host-config piCompaction.modelOverrides is not a JSON object; leaving settings untouched"
             )
-            if not isinstance(current_settings, dict):
-                raise ValueError("settings.json is not a JSON object; leaving it untouched")
-            cur_comp = current_settings.get("compaction")
-            if cur_comp is not None and not isinstance(cur_comp, dict):
-                raise ValueError("'compaction' is not a JSON object; leaving it untouched")
-            merged_comp = dict(cur_comp) if isinstance(cur_comp, dict) else {}
-            for k in ("enabled", "reserveTokens", "keepRecentTokens"):
-                if k in desired_comp:
-                    _take(merged_comp, k, desired_comp[k], prev_applied.get(k))
-            desired_ov = desired_comp.get("modelOverrides")
-            if isinstance(desired_ov, dict) and desired_ov:
-                cur_ov = merged_comp.get("modelOverrides")
-                if cur_ov is not None and not isinstance(cur_ov, dict):
-                    raise ValueError("'compaction.modelOverrides' is not a JSON object; leaving it untouched")
-                merged_ov = dict(cur_ov) if isinstance(cur_ov, dict) else {}
-                prev_ov = prev_applied.get("modelOverrides") if isinstance(prev_applied.get("modelOverrides"), dict) else {}
-                for model_key, ov_val in desired_ov.items():
-                    if isinstance(ov_val, dict):
-                        _take(merged_ov, model_key, ov_val, prev_ov.get(model_key))
-                merged_comp["modelOverrides"] = merged_ov
-            updated_settings = dict(current_settings)
-            updated_settings["compaction"] = merged_comp
-            if updated_settings != current_settings:
-                if apply:
-                    atomic_write(settings_path, json.dumps(updated_settings, indent=2) + "\n")
-                changed.append("pi-compaction")
-            else:
-                unchanged.append("pi-compaction")
-            comp_state = desired_comp
-        except (OSError, ValueError) as exc:
-            warnings.append(f"pi-compaction: failed to read/update {settings_path}: {exc}")
-            comp_state = prev_applied or None
+        elif isinstance(raw_ov, dict) and any(not isinstance(v, dict) for v in raw_ov.values()):
+            bad_keys = sorted(k for k, v in raw_ov.items() if not isinstance(v, dict))
+            warnings.append(
+                f"pi-compaction: host-config piCompaction.modelOverrides entries must be JSON objects ({', '.join(bad_keys)}); leaving settings untouched"
+            )
+        else:
+            desired_top = {k: raw_desired[k] for k in managed_top_keys if k in raw_desired}
+            desired_ov: dict[str, dict[str, Any]] = dict(raw_ov) if isinstance(raw_ov, dict) else {}
+
+            if desired_top or desired_ov or prev_applied:
+                try:
+                    current_settings = (
+                        json.loads(settings_path.read_text(encoding="utf-8"))
+                        if settings_path.is_file()
+                        else {}
+                    )
+                    if not isinstance(current_settings, dict):
+                        raise ValueError("settings.json is not a JSON object; leaving it untouched")
+                    cur_comp = current_settings.get("compaction")
+                    if cur_comp is not None and not isinstance(cur_comp, dict):
+                        raise ValueError("'compaction' is not a JSON object; leaving it untouched")
+                    merged_comp = dict(cur_comp) if isinstance(cur_comp, dict) else {}
+                    next_state: dict[str, Any] = {}
+                    for k in managed_top_keys:
+                        if k in desired_top:
+                            if _take(merged_comp, k, desired_top[k], prev_applied):
+                                next_state[k] = desired_top[k]
+                        elif k in prev_applied and k in merged_comp and _json_equal(merged_comp[k], prev_applied[k]):
+                            del merged_comp[k]
+
+                    prev_ov = (
+                        prev_applied.get("modelOverrides")
+                        if isinstance(prev_applied.get("modelOverrides"), dict)
+                        else {}
+                    )
+                    if desired_ov or prev_ov:
+                        cur_ov = merged_comp.get("modelOverrides")
+                        if cur_ov is not None and not isinstance(cur_ov, dict):
+                            raise ValueError("'compaction.modelOverrides' is not a JSON object; leaving it untouched")
+                        merged_ov = dict(cur_ov) if isinstance(cur_ov, dict) else {}
+                        next_ov: dict[str, Any] = {}
+                        for model_key, ov_val in desired_ov.items():
+                            if _take(merged_ov, model_key, ov_val, prev_ov):
+                                next_ov[model_key] = ov_val
+                        for model_key, prev_val in prev_ov.items():
+                            if (
+                                model_key not in desired_ov
+                                and model_key in merged_ov
+                                and _json_equal(merged_ov[model_key], prev_val)
+                            ):
+                                del merged_ov[model_key]
+                        if merged_ov:
+                            merged_comp["modelOverrides"] = merged_ov
+                        else:
+                            merged_comp.pop("modelOverrides", None)
+                        if next_ov:
+                            next_state["modelOverrides"] = next_ov
+
+                    updated_settings = dict(current_settings)
+                    if merged_comp:
+                        updated_settings["compaction"] = merged_comp
+                    else:
+                        updated_settings.pop("compaction", None)
+
+                    if not _json_equal(updated_settings, current_settings):
+                        if apply:
+                            atomic_write(settings_path, json.dumps(updated_settings, indent=2) + "\n")
+                        changed.append("pi-compaction")
+                    else:
+                        unchanged.append("pi-compaction")
+                    comp_state = next_state or None
+                except (OSError, ValueError) as exc:
+                    warnings.append(f"pi-compaction: failed to read/update {settings_path}: {exc}")
+                    comp_state = prev_applied or None
 
     # 7. Optional AGENTS.md rules symlink (--with-rules) across Pi + installed CLIs
     if with_rules:
