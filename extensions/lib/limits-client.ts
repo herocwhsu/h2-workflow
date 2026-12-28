@@ -36,17 +36,43 @@ export function parseCheckOutput(stdout: string | undefined): Record<string, str
 
 export interface QuotaRank { band: number; bucket: number }
 
-export function parseQuotaOutput(stdout: string | undefined): Record<string, QuotaRank> {
+export interface CheckDetails {
+	blocked: Record<string, string>;
+	quota: Record<string, QuotaRank>;
+	error?: string;
+}
+
+export function parseCheckDetails(stdout: string | undefined): CheckDetails {
+	let parsed: unknown;
 	try {
-		const data = JSON.parse(stdout ?? "") as Record<string, { band?: unknown; bucket?: unknown }>;
-		const out: Record<string, QuotaRank> = {};
-		for (const [source, entry] of Object.entries(data)) {
-			if (source.startsWith("model:") && typeof entry?.band === "number" && typeof entry.bucket === "number") {
-				out[source.slice(6)] = { band: entry.band, bucket: entry.bucket };
-			}
+		parsed = JSON.parse(stdout ?? "");
+	} catch {
+		return { blocked: {}, quota: {}, error: "invalid JSON from limits.py" };
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return { blocked: {}, quota: {}, error: "unexpected JSON from limits.py" };
+	}
+	const data = parsed as Record<string, unknown>;
+	const blocked: Record<string, string> = {};
+	const quota: Record<string, QuotaRank> = {};
+	for (const [source, raw] of Object.entries(data)) {
+		if (!source.startsWith("model:") || !raw || typeof raw !== "object") continue;
+		const entry = raw as { until?: unknown; band?: unknown; bucket?: unknown };
+		const spec = source.slice("model:".length);
+		if (typeof entry.until === "string") blocked[spec] = entry.until;
+		if (typeof entry.band === "number" && typeof entry.bucket === "number") {
+			quota[spec] = { band: entry.band, bucket: entry.bucket };
 		}
-		return out;
-	} catch { return {}; }
+	}
+	const rawErrors = data._errors;
+	const error = Array.isArray(rawErrors)
+		? rawErrors.map((e) => String(e)).filter(Boolean).join("; ") || undefined
+		: undefined;
+	return { blocked, quota, error };
+}
+
+export function parseQuotaOutput(stdout: string | undefined): Record<string, QuotaRank> {
+	return parseCheckDetails(stdout).quota;
 }
 
 /** Orders model specs by a `check` output: blocked last, then by quota band, then bucket among healthy ones. */

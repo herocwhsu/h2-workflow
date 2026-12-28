@@ -17,9 +17,9 @@
  *     Otherwise the failing command output is fed back and the loop continues automatically.
  */
 
-import { exec } from "node:child_process";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { runShellCommand as runCommand } from "./lib/run-command.ts";
 import { type GateResultEvent, WORKFLOW_EVENTS } from "./workflow-events.ts";
 
 const COMPLETE_MARKER = "<!-- LOOP_COMPLETE -->";
@@ -87,39 +87,18 @@ function getLastAssistantText(messages: readonly Message[]): string {
 	return "";
 }
 
-function runShellCommand(
+async function runShellCommand(
 	cmd: string,
 	cwd: string,
 	signal?: AbortSignal,
 ): Promise<{ ok: boolean; exitCode: number | null; output: string }> {
-	return new Promise((resolve) => {
-		exec(
-			cmd,
-			{
-				cwd,
-				timeout: VERIFY_TIMEOUT_MS,
-				maxBuffer: 2 * 1024 * 1024,
-				signal,
-			},
-			(error, stdout, stderr) => {
-				const combined = [stdout, stderr].filter(Boolean).join("\n").trim();
-				const clipped =
-					combined.length > MAX_VERIFY_OUTPUT_CHARS
-						? `...[truncated]...\n${combined.slice(-MAX_VERIFY_OUTPUT_CHARS)}`
-						: combined;
-				if (!error) {
-					resolve({ ok: true, exitCode: 0, output: clipped });
-					return;
-				}
-				const exitCode = typeof error.code === "number" ? error.code : 1;
-				resolve({
-					ok: false,
-					exitCode,
-					output: clipped || error.message,
-				});
-			},
-		);
+	const r = await runCommand(cmd, {
+		cwd,
+		timeoutMs: VERIFY_TIMEOUT_MS,
+		signal,
+		maxOutputChars: MAX_VERIFY_OUTPUT_CHARS,
 	});
+	return { ok: r.ok, exitCode: r.exitCode, output: r.output };
 }
 
 function buildInitialPrompt(state: LoopState): string {

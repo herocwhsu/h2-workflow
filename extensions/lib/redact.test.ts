@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { test } from "node:test";
 import { redactSecrets } from "./redact.ts";
 
@@ -13,4 +15,13 @@ test("key-like tokens are replaced, the rest of the message survives", () => {
 
 test("ordinary text is unchanged", () => {
 	assert.equal(redactSecrets('Model "kiro-claude/claude-opus-5.5" not found'), 'Model "kiro-claude/claude-opus-5.5" not found');
+});
+
+test("redactSecrets matches shared short redaction vectors", () => {
+	const vectors = JSON.parse(
+		fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "redaction.cases.json"), "utf8"),
+	) as { short: Array<{ name: string; parts: string[]; expected: string }> };
+	for (const c of vectors.short) {
+		assert.equal(redactSecrets(c.parts.join("")), c.expected, `vector ${c.name}`);
+	}
 });

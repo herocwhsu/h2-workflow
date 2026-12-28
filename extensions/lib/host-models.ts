@@ -5,12 +5,15 @@
  * only when missing, when the session's model inventory changes, or after a failure.
  */
 
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { redactSecrets } from "./redact.ts";
 
 /** A model that failed (no key, auth rejected) is retried after a day: the key may have been fixed. */
 const UNUSABLE_TTL_MS = 24 * 60 * 60 * 1000;
+const LOCK_STALE_MS = 10_000;
+const LOCK_WAIT_MS = 500;
 
 export interface HostModels {
 	schemaVersion: 1;
@@ -78,7 +81,59 @@ export function readHostModels(file: string): HostModels | undefined {
 
 export function writeHostModels(file: string, data: HostModels): void {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
-	const tmp = `${file}.${process.pid}.tmp`;
+	const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
 	fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
 	fs.renameSync(tmp, file);
+}
+
+function acquireFileLock(lockPath: string): boolean {
+	const deadline = Date.now() + LOCK_WAIT_MS;
+	while (true) {
+		try {
+			const fd = fs.openSync(lockPath, "wx", 0o600);
+			try {
+				fs.writeSync(fd, `${process.pid}\n`);
+			} finally {
+				fs.closeSync(fd);
+			}
+			return true;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") return false;
+			let retryImmediately = false;
+			try {
+				if (Date.now() - fs.statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
+					fs.unlinkSync(lockPath);
+					retryImmediately = true;
+				}
+			} catch (staleErr) {
+				if ((staleErr as NodeJS.ErrnoException)?.code === "ENOENT") retryImmediately = true;
+			}
+			if (Date.now() >= deadline) return false;
+			if (!retryImmediately) {
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+			}
+		}
+	}
+}
+
+export function updateHostModels(
+	file: string,
+	mutator: (current: HostModels | undefined) => HostModels,
+): HostModels {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	const lockPath = `${file}.lock`;
+	if (!acquireFileLock(lockPath)) {
+		throw new Error(`Timed out acquiring lock ${lockPath}`);
+	}
+	try {
+		const next = mutator(readHostModels(file));
+		writeHostModels(file, next);
+		return next;
+	} finally {
+		try {
+			fs.unlinkSync(lockPath);
+		} catch {
+			// best effort
+		}
+	}
 }

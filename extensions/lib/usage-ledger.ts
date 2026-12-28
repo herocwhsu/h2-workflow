@@ -3,6 +3,35 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 export const LEDGER_ROTATE_BYTES = 1024 * 1024;
+const ROTATE_LOCK_STALE_MS = 30_000;
+
+function tryAcquireRotateLock(lockPath: string): boolean {
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		try {
+			const fd = fs.openSync(lockPath, "wx", 0o600);
+			try {
+				fs.writeSync(fd, `${process.pid}\n`);
+			} finally {
+				fs.closeSync(fd);
+			}
+			return true;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") return false;
+			if (attempt === 0) {
+				try {
+					if (Date.now() - fs.statSync(lockPath).mtimeMs > ROTATE_LOCK_STALE_MS) {
+						fs.unlinkSync(lockPath);
+						continue;
+					}
+				} catch {
+					continue;
+				}
+			}
+			return false;
+		}
+	}
+	return false;
+}
 
 export interface LedgerUsage {
 	source: "pi-subagent" | "pi-polish" | "pi-compaction";
@@ -42,8 +71,23 @@ export function appendUsage(entry: LedgerUsage, file = path.join(process.env.PI_
 		fs.mkdirSync(path.dirname(file), { recursive: true });
 		const line = JSON.stringify({ ts: new Date().toISOString(), ...entry, input: entry.input ?? 0, output: entry.output ?? 0, cacheRead: entry.cacheRead ?? 0, cacheWrite: entry.cacheWrite ?? 0, costUsd: entry.costUsd ?? 0 }) + "\n";
 		fs.appendFileSync(file, line, { mode: 0o600 });
-		// Rotate by rename instead of rewriting: a concurrent appender keeps writing to the renamed inode, so no line is lost.
-		if (fs.statSync(file).size > LEDGER_ROTATE_BYTES) fs.renameSync(file, `${file}.1`);
+		// Guard rotation with a lockfile and re-check size inside so two processes cannot both rotate and clobber .1.
+		if (fs.statSync(file).size > LEDGER_ROTATE_BYTES) {
+			const lockPath = `${file}.rotate.lock`;
+			if (tryAcquireRotateLock(lockPath)) {
+				try {
+					if (fs.existsSync(file) && fs.statSync(file).size > LEDGER_ROTATE_BYTES) {
+						fs.renameSync(file, `${file}.1`);
+					}
+				} finally {
+					try {
+						fs.unlinkSync(lockPath);
+					} catch {
+						// best effort
+					}
+				}
+			}
+		}
 	} catch {
 		// best-effort: usage accounting must never break the caller
 	}

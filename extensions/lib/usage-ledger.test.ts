@@ -42,3 +42,29 @@ test("map child, polish and compaction usage", () => {
 	assert.deepEqual(compactionUsage({ provider: "p", id: "m" }, usage), { source: "pi-compaction", provider: "p", model: "m", input: 2, output: 3, cacheRead: 4, cacheWrite: 5, costUsd: 0.25 });
 	assert.equal(compactionUsage({ provider: "p", id: "m" }, undefined), undefined);
 });
+
+test("rotation skips when another writer holds a fresh rotate lock and never clobbers .1", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ledger-lock-"));
+	try {
+		const file = path.join(dir, "usage-ledger.jsonl");
+		const backup = `${file}.1`;
+		const lock = `${file}.rotate.lock`;
+		fs.writeFileSync(backup, '{"marker":"keep-me"}\n');
+		fs.writeFileSync(file, `${JSON.stringify({ marker: "big", pad: "x".repeat(LEDGER_ROTATE_BYTES) })}\n`);
+		fs.writeFileSync(lock, "99999\n");
+
+		appendUsage({ source: "pi-polish", provider: "p", model: "m" }, file);
+		// Because a fresh rotate lock is held, .1 must NOT be overwritten.
+		assert.match(fs.readFileSync(backup, "utf8"), /keep-me/);
+		assert.equal(fs.existsSync(file), true);
+
+		// A stale lock (>30s old) is recovered and rotation succeeds.
+		const old = new Date(Date.now() - 60_000);
+		fs.utimesSync(lock, old, old);
+		appendUsage({ source: "pi-polish", provider: "p", model: "m2" }, file);
+		assert.match(fs.readFileSync(backup, "utf8"), /"model":"m2"/);
+		assert.equal(fs.existsSync(lock), false);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});

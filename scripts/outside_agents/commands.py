@@ -214,10 +214,13 @@ def cmd_run(a: argparse.Namespace) -> int:
         )
         if cls == "ok":
             print(out)
-            fresh = state.load_state()
-            fresh["auth"].pop(name, None)
-            fresh["last_used"][name] = _now().astimezone(UTC).isoformat()
-            state.save_state(fresh)
+            ts = _now().astimezone(UTC).isoformat()
+
+            def _record_success(fresh: dict) -> None:
+                fresh["auth"].pop(name, None)
+                fresh["last_used"][name] = ts
+
+            state.update_state(_record_success)
             used = (
                 f"used={name}{f' tier={tier or chr(45)}' if name == 'direct:pi' else (f' tier={tier}' if tier else '')}{f' model={resolved_model}' if resolved_model else ''}{f' source={pi_source}' if name == 'direct:pi' else ''} skipped={','.join(notes) or '-'}"
             )
@@ -441,11 +444,12 @@ def cmd_reset(a: argparse.Namespace) -> int:
     if target and target not in KINDS and target not in quota_groups:
         _say(f"unknown target '{a.target}'; known: {' '.join(KINDS)} or a quota group ({' '.join(sorted(quota_groups))})")
         return 2
-    st = state.load_state()
+    # Migrate any legacy groups in outside-agents.json into limits.json before clearing.
+    state.load_state()
     path = qlimits.default_path()
     groups = catalog.get("quotaGroups") or {}
     if target in KINDS:
-        st["auth"].pop(target, None)
+        state.update_state(lambda st: st["auth"].pop(target, None))
         source = state.limit_source(target)
         qlimits.clear(path, [source, f"group:{qlimits.quota_group(source, catalog, qlimits._source_auth(source, None))}"])
     elif target:
@@ -454,12 +458,11 @@ def cmd_reset(a: argparse.Namespace) -> int:
         qlimits.clear(path, [f"group:{group}"] + [f"agent:{n}" for n in members])
     else:
         # Outside agents only: Pi-only groups and model limits belong to subagents.
-        st["auth"] = {}
+        state.update_state(lambda st: st.__setitem__("auth", {}))
         keys = [state.limit_source(n) for n in KINDS] + [f"group:{g}" for g, spec in groups.items() if spec.get("outside")]
         pi_source = state.limit_source('direct:pi')
         keys.append(f"group:{qlimits.quota_group(pi_source, catalog, qlimits._source_auth(pi_source, None))}")
         qlimits.clear(path, keys)
-    state.save_state(st)
     return 0
 
 

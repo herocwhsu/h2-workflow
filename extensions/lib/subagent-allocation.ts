@@ -13,8 +13,8 @@ import {
 	needsProbe,
 	parseListModels,
 	readHostModels,
+	updateHostModels,
 	usableModels,
-	writeHostModels,
 } from "./host-models.ts";
 import { tierCandidates } from "./tier-allocation.ts";
 import type { QuotaRank } from "./limits-client.ts";
@@ -62,24 +62,17 @@ export class HostAllocation {
 		const out = await this.deps.listModels();
 		const fresh = out ? parseListModels(out) : [];
 		const inventory = inventoryFingerprint(this.deps.sessionInventory);
-		// Re-read: another session may have recorded marks since this one loaded.
-		const latest = readHostModels(this.deps.file) ?? this.data;
-		if (fresh.length === 0) {
-			// Remember the failure for this inventory, or every dispatch would wait on it again.
-			this.data = { ...applyProbe(this.deps.sessionInventory, inventory, this.deps.now(), latest), probeFailed: true };
-		} else {
-			this.data = applyProbe(fresh, inventory, this.deps.now(), latest);
-		}
-		this.save();
-	}
-
-	/** The cache is best-effort: an unwritable state dir must not stop subagents. */
-	private save(): void {
-		if (!this.data) return;
+		const compute = (latest: HostModels | undefined): HostModels => {
+			const base = latest ?? this.data;
+			return fresh.length === 0
+				? { ...applyProbe(this.deps.sessionInventory, inventory, this.deps.now(), base), probeFailed: true }
+				: applyProbe(fresh, inventory, this.deps.now(), base);
+		};
 		try {
-			writeHostModels(this.deps.file, this.data);
+			this.data = updateHostModels(this.deps.file, compute);
 		} catch {
-			// keep the in-memory result for this session
+			// Best-effort: an unwritable state dir must not stop subagents.
+			this.data = compute(this.data);
 		}
 	}
 
@@ -172,13 +165,18 @@ export class HostAllocation {
 	/** `reprobe` when the model may simply be gone (not found); not for auth or key errors. */
 	async markUnusable(spec: string, reason: string, opts: { reprobe: boolean }): Promise<void> {
 		const inventory = inventoryFingerprint(this.deps.sessionInventory);
-		const onDisk = readHostModels(this.deps.file);
-		const base =
-			(onDisk && onDisk.inventory === inventory ? onDisk : undefined) ??
-			this.data ??
-			applyProbe(this.deps.sessionInventory, inventory, this.deps.now());
-		this.data = markUnusable(base, spec, reason, this.deps.now());
-		this.save();
+		const applyMark = (onDisk: HostModels | undefined): HostModels => {
+			const base =
+				(onDisk && onDisk.inventory === inventory ? onDisk : undefined) ??
+				this.data ??
+				applyProbe(this.deps.sessionInventory, inventory, this.deps.now());
+			return markUnusable(base, spec, reason, this.deps.now());
+		};
+		try {
+			this.data = updateHostModels(this.deps.file, applyMark);
+		} catch {
+			this.data = applyMark(this.data);
+		}
 		if (opts.reprobe) await this.probe();
 	}
 }

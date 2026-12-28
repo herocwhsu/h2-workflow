@@ -435,3 +435,64 @@ test("OTLP full rejection of merged spans records zero sent instead of mixing ev
 	assert.match(notices[0], /\bsent:\s*0\b/, `all 2 merged spans were rejected so sent must be 0, got: ${notices[0]}`);
 	assert.match(notices[0], /\bfailed:\s*3\b/, `all 3 events in the rejected batch should count as failed, got: ${notices[0]}`);
 });
+
+test("concurrent spool drains claim files atomically and recover stale .sending orphans", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lf-spool-claim-"));
+	try {
+		const host = "http://127.0.0.1:3000";
+		const envPath = path.join(dir, "langfuse.env");
+		fs.writeFileSync(
+			envPath,
+			`LANGFUSE_HOST=${host}\nLANGFUSE_PUBLIC_KEY=pk-lf-test\nLANGFUSE_SECRET_KEY=sk-lf-test\n`,
+			"utf8",
+		);
+		const spoolDir = spoolDirForHost(dir, host);
+		fs.mkdirSync(spoolDir, { recursive: true });
+		const sp1 = path.join(spoolDir, "2026-12-28T00-00-00.000Z-1-aaaa1111.json");
+		const orphanV2 = path.join(spoolDir, "2026-12-28T00-00-01.000Z-2-bbbb2222.json.v2.sending.1700000000000.99999.deadbeef");
+		fs.writeFileSync(
+			sp1,
+			JSON.stringify({ events: [{ id: "e1", type: "trace-create", timestamp: "2026-12-28T00:00:00Z", body: { id: "t1" } }] }),
+			"utf8",
+		);
+		// Make sp1 appear backlogged (>10 min old) so a live claim must NOT be treated as stale by a concurrent drainer.
+		const backloggedTime = new Date(Date.now() - 10 * 60 * 1000);
+		fs.utimesSync(sp1, backloggedTime, backloggedTime);
+		fs.writeFileSync(
+			orphanV2,
+			JSON.stringify({ events: [{ id: "e2", type: "trace-create", timestamp: "2026-12-28T00:00:01Z", body: { id: "t2" } }] }),
+			"utf8",
+		);
+		fs.utimesSync(orphanV2, backloggedTime, backloggedTime);
+
+		const sentIds: string[] = [];
+		const savedAgent = process.env.PI_CODING_AGENT_DIR;
+		const savedFetch = globalThis.fetch;
+		process.env.PI_CODING_AGENT_DIR = dir;
+		globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+			await new Promise((r) => setTimeout(r, 40));
+			const parsed = JSON.parse(String(init?.body ?? "{}")) as { batch?: Array<{ id?: string }> };
+			for (const b of parsed.batch ?? []) if (b.id) sentIds.push(b.id);
+			return new Response(JSON.stringify({ successes: parsed.batch ?? [], errors: [] }), { status: 200 });
+		}) as typeof globalThis.fetch;
+		try {
+			const s1 = createStubPi();
+			const s2 = createStubPi();
+			langfuseExtension(s1.api);
+			langfuseExtension(s2.api);
+			const ctx = makeCtx("/work/demo", "s-race");
+			await Promise.all([
+				s1.emit("session_shutdown", {}, ctx),
+				s2.emit("session_shutdown", {}, ctx),
+			]);
+		} finally {
+			globalThis.fetch = savedFetch;
+			if (savedAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgent;
+		}
+		assert.deepEqual(sentIds.sort(), ["e1", "e2"], `each spool file must be sent exactly once (got ${JSON.stringify(sentIds)})`);
+		assert.deepEqual(fs.readdirSync(spoolDir), []);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});

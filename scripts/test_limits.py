@@ -312,6 +312,27 @@ class TestQuotaCheck(unittest.TestCase):
             (agent / "state" / "quota-snapshot.json").unlink()
             self.assertEqual(run()[source], {"group": "claude-sub", "band": 0, "bucket": 5})
 
+    def test_redact_matches_shared_short_vectors(self):
+        vec_path = pathlib.Path(__file__).resolve().parent.parent / "extensions" / "lib" / "redaction.cases.json"
+        vectors = json.loads(vec_path.read_text(encoding="utf-8"))["short"]
+        for c in vectors:
+            self.assertEqual(limits.redact("".join(c["parts"])), c["expected"], f"vector {c['name']}")
+
+    def test_cli_check_surfaces_errors_when_catalog_or_quota_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = pathlib.Path(tmp)
+            bad_catalog = agent / "bad-catalog.json"
+            bad_catalog.write_text("{not valid json", encoding="utf-8")
+            env = {
+                **os.environ,
+                "PI_CODING_AGENT_DIR": tmp,
+                "H2_LIMITS_FILE": str(agent / "limits.json"),
+                "H2_LIMITS_CATALOG": str(bad_catalog),
+            }
+            out = json.loads(subprocess.check_output([sys.executable, str(SCRIPT), "check", "model:a/x"], env=env))
+            self.assertIn("_errors", out)
+            self.assertTrue(any("catalog" in e.lower() for e in out["_errors"]), out)
+
 
 if __name__ == "__main__":
     unittest.main()

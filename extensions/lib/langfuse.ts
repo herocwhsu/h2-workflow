@@ -74,7 +74,7 @@ const SECRET_PATTERNS: readonly SecretPattern[] = [
 	{ re: /((?:Set-)?Cookie["']?\s*:\s*["']?)[^\r\n"']+/gi },
 	{ re: /(\bBearer\s+)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{12,}/gi },
 	{ re: /(\bmachine[ \t]+\S+[ \t][^\n]{0,256}?\bpassword[ \t]+)\S+/gi },
-	{ re: /(\s(?:-u|--user)\s+["']?[^\s:"']+:)[^\s"']+/g },
+	{ re: /(\s(?:-u|--user)\s+["']?[^\s:"'`]+:)[^\s"']+/g },
 ];
 
 const XML_TAG_HEAD_RE = /<([\w.-]+)>/gi;

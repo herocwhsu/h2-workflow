@@ -92,3 +92,33 @@ test("multibyte UTF-8 characters split across stdout/stderr chunks are decoded i
 	assert.equal(r.stdout, "中🚀");
 	assert.equal(r.output, "中🚀");
 });
+
+test("runCommandArgv supports custom env and separateStreams with bounded capture", async () => {
+	const r = await runCommandArgv(
+		process.execPath,
+		["-e", "process.stdout.write(process.env.H2_TEST_ENV || ''); process.stderr.write('err-line');"],
+		{
+			cwd: here,
+			timeoutMs: 5000,
+			env: { ...process.env, H2_TEST_ENV: "ok-env" },
+			separateStreams: true,
+		},
+	);
+	assert.equal(r.ok, true);
+	assert.equal(r.stdout, "ok-env");
+	assert.equal(r.stderr, "err-line");
+
+	const capped = await runCommandArgv(
+		process.execPath,
+		["-e", "process.stdout.write('START-' + 'x'.repeat(200) + '-END');"],
+		{
+			cwd: here,
+			timeoutMs: 5000,
+			separateStreams: true,
+			maxStreamChars: 30,
+		},
+	);
+	assert.equal(capped.ok, true);
+	assert.ok(capped.stdout?.startsWith("START-"), "stdout cap must preserve opening text");
+	assert.match(capped.stdout ?? "", /stdout truncated at 30 chars/);
+});

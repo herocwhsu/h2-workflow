@@ -1,0 +1,88 @@
+{
+  "full": [
+    {
+      "name": "pem-private-key",
+      "parts": ["-----BEGIN ", "RSA PRIVATE KEY", "-----\nMIIEowIBAAKCAQEAtest\n-----END ", "RSA PRIVATE KEY", "-----"],
+      "expected": "<REDACTED>"
+    },
+    {
+      "name": "jwt-token",
+      "parts": ["token ", "eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456"],
+      "expected": "token <REDACTED>"
+    },
+    {
+      "name": "langfuse-secret-and-public",
+      "parts": ["keys ", "sk", "-lf-abcdef1234 and ", "pk", "-lf-9876543210"],
+      "expected": "keys <REDACTED> and <REDACTED>"
+    },
+    {
+      "name": "openai-sk-secret-vs-kebab-nonsecret",
+      "parts": ["real=", "sk", "-proj-abcDEF1234567890xyz safe=", "sk", "-my-normal-kebab-slug-name"],
+      "expected": "real=<REDACTED> safe=sk-my-normal-kebab-slug-name"
+    },
+    {
+      "name": "stripe-live-key",
+      "parts": ["stripe ", "sk", "_live_", "1234567890abcdef1234"],
+      "expected": "stripe <REDACTED>"
+    },
+    {
+      "name": "github-classic-and-fine-grained-pat",
+      "parts": ["a=", "ghp", "_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 b=", "github", "_pat_", "11AAABBBCCCDDD1234567890"],
+      "expected": "a=<REDACTED> b=<REDACTED>"
+    },
+    {
+      "name": "gitlab-npm-slack-google-aws",
+      "parts": [
+        "gl=", "glpat", "-abcdef12345678901234 ",
+        "npm=", "npm", "_1234567890abcdef1234567890abcdef ",
+        "sl=", "xoxb", "-1234567890-abcdef ",
+        "ga=", "AIza", "SyA1234567890abcdefghijklmnopqrstu ",
+        "aw=", "AKIA", "1234567890ABCDEF"
+      ],
+      "expected": "gl=<REDACTED> npm=<REDACTED> sl=<REDACTED> ga=<REDACTED> aw=<REDACTED>"
+    },
+    {
+      "name": "url-userinfo-and-query-param",
+      "parts": ["https://alice:", "superSecret99", "@example.com/api?token=", "tok987654321", "&ok=1"],
+      "expected": "https://alice:<REDACTED>@example.com/api?token=<REDACTED>&ok=1"
+    },
+    {
+      "name": "authorization-and-cookie-headers",
+      "parts": ["Authorization: Bearer ", "myToken1234567890", "\nCookie: ", "sid=secretvalue123"],
+      "expected": "Authorization: Bearer <REDACTED>\nCookie: <REDACTED>"
+    },
+    {
+      "name": "curl-user-flag-and-netrc",
+      "parts": ["curl -u admin:", "s3cr3tPass", " https://api.test\nmachine api.test login u password ", "netrcPass99"],
+      "expected": "curl -u admin:<REDACTED> https://api.test\nmachine api.test login u password <REDACTED>"
+    },
+    {
+      "name": "name-value-env-json-yaml-and-empty-env-guard",
+      "parts": ["API_KEY=\nNODE_ENV=production\npassword: ", "hunter2", "\n{\"client_secret\": \"", "topsecret99", "\"}"],
+      "expected": "API_KEY=\nNODE_ENV=production\npassword: <REDACTED>\n{\"client_secret\": \"<REDACTED>\"}"
+    },
+    {
+      "name": "already-redacted-stays-untouched",
+      "parts": ["api_key: <REDACTED>"],
+      "expected": "api_key: <REDACTED>"
+    }
+  ],
+  "short": [
+    {
+      "name": "short-redactors-cover-common-tokens",
+      "parts": [
+        "err ", "sk", "-proj-abcDEF1234567890xyz ",
+        "Bearer ", "eyJhbGciOiJIUzI1NiJ9.e30.abc ",
+        "ghp", "_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 ",
+        "AIza", "SyA1234567890abcdefghijklmnopqrstu ",
+        "xoxb", "-1234567890-abcdef"
+      ],
+      "expected": "err [redacted] [redacted] [redacted] [redacted] [redacted]"
+    },
+    {
+      "name": "short-redactors-keep-plain-text",
+      "parts": ["Model \"kiro-claude/claude-opus-5.5\" not found"],
+      "expected": "Model \"kiro-claude/claude-opus-5.5\" not found"
+    }
+  ]
+}

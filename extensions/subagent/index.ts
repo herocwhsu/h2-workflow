@@ -61,7 +61,7 @@ import { isInside, isReadOnlyAgent, unsandboxedFallback } from "./sandbox.ts";
 import { findAgentByName } from "../lib/agent-names.ts";
 import { appendUsage, subagentUsage } from "../lib/usage-ledger.ts";
 import { modelUnavailable, overloaded, transientFailure } from "../lib/child-failure.ts";
-import { parseCheckOutput, parseQuotaOutput, parseRecordOutput, untilLabel } from "../lib/limits-client.ts";
+import { parseCheckDetails, parseRecordOutput, untilLabel } from "../lib/limits-client.ts";
 import { HostAllocation, type SubagentCatalog } from "../lib/subagent-allocation.ts";
 import {
 	formatModelLabel,
@@ -243,9 +243,13 @@ async function checkLimits(specs: string[], allocation?: HostAllocation): Promis
 	if (specs.length === 0) return {};
 	const run = await runLimits(["check", ...specs.map((s) => `model:${s}`)]);
 	// Never clear within a dispatch: an earlier record may have failed.
-	if (allocation && run.error) allocation.limitsError = run.error;
-	if (allocation) allocation.setQuota(parseQuotaOutput(run.stdout));
-	return parseCheckOutput(run.stdout);
+	const parsed = parseCheckDetails(run.stdout);
+	if (allocation) {
+		const err = run.error ?? parsed.error;
+		if (err) allocation.limitsError = err;
+		allocation.setQuota(parsed.quota);
+	}
+	return parsed.blocked;
 }
 
 function hostModelsFile(): string {

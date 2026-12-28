@@ -365,12 +365,20 @@ def default_path() -> Path:
     return Path(os.environ.get("H2_LIMITS_FILE") or agentfs.agent_dir() / "state" / "limits.json")
 
 
-def load_catalog() -> dict:
+def load_catalog_checked() -> tuple[dict, str | None]:
     path = Path(os.environ.get("H2_LIMITS_CATALOG") or Path(__file__).resolve().parent.parent / "catalog.json")
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}, f"catalog {path.name}: expected JSON object"
+        return data, None
+    except (OSError, ValueError) as exc:
+        return {}, f"catalog {path.name}: {exc}"
+
+
+def load_catalog() -> dict:
+    data, _ = load_catalog_checked()
+    return data
 
 
 def auth_type(provider: str) -> str | None:
@@ -439,8 +447,11 @@ def main(argv: list[str]) -> int:
     if a.cmd == "record":
         print(json.dumps(record_text(a.source, sys.stdin.read(), a.by or a.source, a.auth)))
     elif a.cmd == "check":
-        catalog = load_catalog()
+        catalog, catalog_err = load_catalog_checked()
         result = check(a.sources, catalog=catalog)
+        errors: list[str] = []
+        if catalog_err:
+            errors.append(catalog_err)
         try:
             import quota
             groups = quota.cached_groups()
@@ -451,8 +462,10 @@ def main(argv: list[str]) -> int:
                     if not isinstance(entry, dict) or type(entry.get('band')) is not int or entry['band'] not in (0, 1, 2) or type(entry.get('bucket')) is not int or not 0 <= entry['bucket'] <= 9:
                         entry = {'band': 0, 'bucket': 5}
                     result.setdefault(source, {}).update(group=group, band=entry['band'], bucket=entry['bucket'])
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"quota: {exc}")
+        if errors:
+            result["_errors"] = errors
         print(json.dumps(result))
     else:
         now = datetime.now().astimezone()

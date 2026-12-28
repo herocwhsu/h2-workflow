@@ -89,3 +89,25 @@ test("the cache file is private to the user", () => {
 	assert.equal(fs.statSync(f).mode & 0o777, 0o600);
 	fs.rmSync(dir, { recursive: true });
 });
+
+test("updateHostModels atomically merges updates under a lock without losing marks", async () => {
+	const { updateHostModels } = await import("./host-models.ts");
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hm-lock-"));
+	try {
+		const f = path.join(dir, "host-models.json");
+		writeHostModels(f, applyProbe(["a/x", "b/y"], "i", T0));
+		updateHostModels(f, (cur) => markUnusable(cur!, "a/x", "401", T0));
+		updateHostModels(f, (cur) => markUnusable(cur!, "b/y", "403", T0));
+		const final = readHostModels(f)!;
+		assert.ok(final.unusable["a/x"]);
+		assert.ok(final.unusable["b/y"]);
+		assert.equal(fs.existsSync(`${f}.lock`), false);
+
+		// A fresh lock held by another writer causes updateHostModels to fail instead of writing unlocked.
+		fs.writeFileSync(`${f}.lock`, "99999\n");
+		assert.throws(() => updateHostModels(f, (cur) => markUnusable(cur!, "c/z", "500", T0)), /Timed out acquiring lock/);
+		assert.equal(readHostModels(f)!.unusable["c/z"], undefined);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});

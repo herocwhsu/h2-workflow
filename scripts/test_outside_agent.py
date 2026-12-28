@@ -741,6 +741,25 @@ class TestSharedLimits(unittest.TestCase):
         self.assertIn("direct:gpt", out["limited"])
         self.assertNotIn("agy:gemini", out["limited"])
 
+    def test_concurrent_state_updates_preserve_all_keys(self):
+        import concurrent.futures
+        from datetime import datetime, timedelta, timezone
+
+        until = datetime.now(timezone.utc) + timedelta(hours=1)
+        agents = [f"agent-{i}" for i in range(12)]
+
+        def worker(name: str) -> None:
+            oa_state.record_auth(name, until)
+            oa_state.update_state(lambda d: d["last_used"].__setitem__(name, until.isoformat()))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(worker, agents))
+
+        final = oa_state.load_state()
+        for name in agents:
+            self.assertIn(name, final["auth"], f"lost auth update for {name}")
+            self.assertIn(name, final["last_used"], f"lost last_used update for {name}")
+
 
 if __name__ == "__main__":
     unittest.main()

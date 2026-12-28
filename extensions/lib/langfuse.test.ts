@@ -866,3 +866,12 @@ test("inspectOtlpResponse returns exact rejectedCount and parseSpoolEntry reject
 	assert.equal(parseSpoolEntry({ events: [null] }), null);
 	assert.equal(parseSpoolEntry([{ type: "trace-create" }]), null);
 });
+
+test("redactText matches shared TS/Python redaction vectors", () => {
+	const vectors = JSON.parse(
+		fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "redaction.cases.json"), "utf8"),
+	) as { full: Array<{ name: string; parts: string[]; expected: string }> };
+	for (const c of vectors.full) {
+		assert.equal(redactText(c.parts.join("")), c.expected, `vector ${c.name}`);
+	}
+});

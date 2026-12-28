@@ -15,7 +15,7 @@
  *   H2_WORKFLOW_DISABLE_OUTSIDE=1  disable this extension
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,7 @@ import { type ExtensionAPI, truncateHead } from "@earendil-works/pi-coding-agent
 import { Type } from "typebox";
 import { modelFamily } from "./lib/model-family.ts";
 import { describeOutsideAgents, parseUsedLine, usedHeader } from "./lib/outside-text.ts";
+import { runCommandArgv } from "./lib/run-command.ts";
 
 type Purpose = "delegate" | "review" | "investigate";
 type Family = "claude" | "openai" | "gemini";
@@ -116,42 +117,17 @@ interface RunResult {
 	stderr: string;
 }
 
-function runScript(argv: string[], timeoutS: number, signal?: AbortSignal): Promise<RunResult> {
-	return new Promise((resolve) => {
-		let stdout = "";
-		let stderr = "";
-		let settled = false;
-		const finish = (r: RunResult) => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(killer);
-			signal?.removeEventListener("abort", onAbort);
-			resolve(r);
-		};
-		// Own process group (detached) so a hook cannot grab pi's tty (cf. agy SIGTTIN fix).
-		const proc = spawn("bash", [scriptPath(), ...argv], {
-			stdio: ["ignore", "pipe", "pipe"],
-			detached: true,
-			env: { ...process.env, POLISH_DISABLE: "1" },
-		});
-		const kill = () => {
-			try {
-				if (proc.pid) process.kill(-proc.pid, "SIGTERM");
-			} catch {
-				/* already gone */
-			}
-		};
-		const onAbort = () => kill();
-		signal?.addEventListener("abort", onAbort, { once: true });
-		// The script enforces --timeout per agent; this is only a backstop.
-		const killer = setTimeout(kill, timeoutS * 1000 * 3 + KILL_GRACE_MS);
-		proc.stdout.setEncoding("utf8");
-		proc.stderr.setEncoding("utf8");
-		proc.stdout.on("data", (d: string) => (stdout += d));
-		proc.stderr.on("data", (d: string) => (stderr += d));
-		proc.on("error", (e) => finish({ code: null, stdout, stderr: `${stderr}\n${e.message}` }));
-		proc.on("close", (code) => finish({ code, stdout, stderr }));
+async function runScript(argv: string[], timeoutS: number, signal?: AbortSignal): Promise<RunResult> {
+	// The script enforces --timeout per agent; this timeout is a backstop.
+	// Own process group + stopGroupOnExit prevents tty hijacks (agy SIGTTIN) and orphan leaks on Pi exit.
+	const r = await runCommandArgv("bash", [scriptPath(), ...argv], {
+		cwd: process.cwd(),
+		timeoutMs: timeoutS * 1000 * 3 + KILL_GRACE_MS,
+		signal,
+		env: { ...process.env, POLISH_DISABLE: "1" },
+		separateStreams: true,
 	});
+	return { code: r.exitCode, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
 
 export function lastLines(s: string, maxLines = 3, maxChars = 400): string {

@@ -2138,6 +2138,13 @@ class TestSyncCliSessions(unittest.TestCase):
                 "file modified during upload must remain dirty so appended events are exported on the next sweep",
             )
 
+    def test_redact_text_matches_shared_ts_python_vectors(self):
+        vec_path = pathlib.Path(__file__).resolve().parent.parent / "extensions" / "lib" / "redaction.cases.json"
+        vectors = json.loads(vec_path.read_text(encoding="utf-8"))["full"]
+        for c in vectors:
+            raw = "".join(c["parts"])
+            self.assertEqual(self.mod.redact_text(raw), c["expected"], f"vector {c['name']}")
+
 
 if __name__ == "__main__":
     unittest.main()

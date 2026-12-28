@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseCheckOutput, parseRecordOutput, rankByQuota, untilLabel } from "./limits-client.ts";
+import { parseCheckDetails, parseCheckOutput, parseRecordOutput, rankByQuota, untilLabel } from "./limits-client.ts";
 
 test("record output is read defensively", () => {
 	assert.deepEqual(parseRecordOutput('{"limited": true, "key": "group:claude-sub", "kind": "exhausted", "n": "x", "until": "2026-12-19T15:03:00+08:00"}'), {
@@ -56,4 +56,24 @@ test("rankByQuota puts blocked last, then demoted groups, then fuller buckets, k
 		"a/blocked",
 	]);
 	assert.deepEqual(rankByQuota(["x/1", "x/2"], undefined), ["x/1", "x/2"]);
+});
+
+test("parseCheckDetails surfaces malformed JSON and backend _errors explicitly", () => {
+	const bad = parseCheckDetails("not json");
+	assert.deepEqual(bad.blocked, {});
+	assert.deepEqual(bad.quota, {});
+	assert.match(bad.error ?? "", /invalid json/i);
+
+	const withErr = parseCheckDetails(JSON.stringify({
+		"model:a/x": { group: "g", band: 1, bucket: 7, until: "2099-01-01T00:00:00Z" },
+		_errors: ["quota: boom"],
+	}));
+	assert.equal(withErr.blocked["a/x"], "2099-01-01T00:00:00Z");
+	assert.deepEqual(withErr.quota["a/x"], { band: 1, bucket: 7 });
+	assert.match(withErr.error ?? "", /quota: boom/);
+
+	const clean = parseCheckDetails(JSON.stringify({
+		"model:a/x": { group: "g", band: 0, bucket: 2 },
+	}));
+	assert.equal(clean.error, undefined);
 });

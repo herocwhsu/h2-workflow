@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Callable
 
 import agentfs
 import host_local
@@ -143,7 +145,7 @@ def read_legacy_conf() -> list[str]:
     return names
 
 
-def load_state() -> dict:
+def _read_state_unlocked() -> dict:
     try:
         d = json.loads(state_path().read_text())
     except (OSError, ValueError):
@@ -153,10 +155,15 @@ def load_state() -> dict:
     for key in ("auth", "last_used"):
         if not isinstance(d.get(key), dict):
             d[key] = {}
+    return d
+
+
+def load_state() -> dict:
+    d = _read_state_unlocked()
     groups = d.pop("groups", None)
     if isinstance(groups, dict) and groups:
         _migrate_groups(groups)
-        save_state(d)
+        update_state(lambda s: s.pop("groups", None))
     return d
 
 
@@ -177,11 +184,21 @@ def save_state(d: dict) -> None:
     agentfs.atomic_write_text(state_path(), json.dumps(d, indent=2))
 
 
+def update_state(mutator: Callable[[dict], None]) -> dict:
+    """Lock, re-read, mutate, and atomically persist outside-agents.json."""
+    target = state_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target.with_name(target.name + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        fresh = _read_state_unlocked()
+        mutator(fresh)
+        save_state(fresh)
+        return fresh
+
+
 def record_auth(name: str, until: datetime) -> None:
-    """Demote `name` after an auth failure; re-read so a parallel run's writes survive."""
-    fresh = load_state()
-    fresh["auth"][name] = {"until": until.isoformat()}
-    save_state(fresh)
+    """Demote `name` after an auth failure under a lock so parallel runs do not clobber each other."""
+    update_state(lambda fresh: fresh["auth"].__setitem__(name, {"until": until.isoformat()}))
 
 
 def limit_source(name: str, model: str | None = None) -> str:
