@@ -1,26 +1,16 @@
 /**
  * Langfuse Tracing & Evaluation Extension for Pi
  *
- * Zero-dependency HTTP exporter speaking Langfuse's `/api/public/ingestion` API
- * (compatible with BOTH local Langfuse v2 containers and remote Langfuse v3 servers
- * such as https://langfuse.example.com).
+ * Zero-dependency HTTP exporter speaking Langfuse's `/api/public/otel/v1/traces`
+ * (v4 OTLP) and `/api/public/ingestion` APIs.
  *
  * Config resolution (live-reloadable via `/langfuse reload`):
  *   1. Environment variables: LANGFUSE_HOST (or LANGFUSE_BASE_URL),
  *      LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_CAPTURE
  *   2. Fallback file: `~/.pi/agent/langfuse.env` (created by `scripts/langfuse-up.sh`)
  *
- * Captures:
- *   - Root traces (`agent_start` -> `agent_settled`) with `skill_name`, `model`, `task_type`,
- *     and cumulative token/cache totals matching `langsmith-metrics/sync.py`.
- *   - Per-turn LLM generations (`turn_start` -> `message_end`) with `input`, `output`,
- *     `cache_read_input_tokens`, `cache_creation_input_tokens`, and cost.
- *   - Tool execution spans (`tool_execution_start` -> `tool_execution_end`).
- *   - Nested subagent correlation via `PI_LANGFUSE_TRACE_ID` env inheritance.
- *   - Fail-open: telemetry errors never block or break Pi turns.
- *
  * Commands:
- *   /langfuse [status | on | off | ping | reload | capture metadata|sanitized|full | score <name> <0..1> [comment]]
+ *   /langfuse [status | on | off | ping | reload | switch <profile> | capture metadata|sanitized|full | score <name> <0..1> [comment]]
  */
 
 import { randomUUID } from "node:crypto";
@@ -30,62 +20,35 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	appendSpool,
-	buildOtlpPayload,
 	type CaptureMode,
 	extractAssistantText,
-	formatPayload,
-	formatStatusMessage,
 	type IngestionEvent,
 	inferSkillAndTask,
-	inspectIngestionResponse,
-	inspectOtlpResponse,
 	isAgyBridgeToolHop,
-	isPermanentHttpStatus,
 	loadConfig,
 	type OtlpTraceContext,
 	parseStringArrayEnv,
 	pruneStaleSpools,
-	redactClip,
 	redactText,
 	spoolDirForHost,
-	subagentModelMeta,
 	toHexId,
 } from "./lib/langfuse.ts";
-import { type GateResultEvent, WORKFLOW_EVENTS, type WorkContextEvent } from "./workflow-events.ts";
+import {
+	type ActiveRun,
+	buildAgyHopBody,
+	buildFinalizeEvents,
+	buildGateScoreBody,
+	buildGenerationBody,
+	buildRunStartEvent,
+	buildToolSpanBody,
+	buildTraceTags,
+	type WorkMeta,
+} from "./lib/langfuse-events.ts";
 import { drainSpoolDir } from "./lib/langfuse-spool.ts";
+import { DEFAULT_FLUSH_TIMEOUT_MS, pingLangfuse, sendLangfuseBatch } from "./lib/langfuse-transport.ts";
 import { appendUsage, compactionUsage } from "./lib/usage-ledger.ts";
+import { type GateResultEvent, WORKFLOW_EVENTS, type WorkContextEvent } from "./workflow-events.ts";
 
-interface ActiveRun {
-	traceId: string;
-	incomingParentSpanId?: string;
-	parentObservationId?: string;
-	isChildSubagent: boolean;
-	subagentSpanId?: string;
-	cwd: string;
-	sessionId: string;
-	traceContext: OtlpTraceContext;
-	startedAt: string;
-	turnStartedAt?: string;
-	skillName: string;
-	taskType: string;
-	promptText: string;
-	lastAssistantText: string;
-	lastModel: string;
-	lastProvider: string;
-	hasError: boolean;
-	totalInput: number;
-	totalOutput: number;
-	totalCacheRead: number;
-	totalCacheWrite: number;
-	totalCost: number;
-	turns: number;
-	agyBridgeHops: number;
-	toolCalls: number;
-	toolErrors: number;
-	toolStarts: Map<string, { startedAt: string; toolName: string; args: unknown }>;
-}
-
-const FLUSH_TIMEOUT_MS = 5000;
 const SPOOL_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 export default function (pi: ExtensionAPI) {
@@ -135,168 +98,25 @@ export default function (pi: ExtensionAPI) {
 	let lastError: string | null = null;
 	let lastSpoolPrune = 0;
 
-	const resolveWork = (): { workId?: string; workSource?: string; phase: string } => {
+	const resolveWork = (): WorkMeta => {
 		const workId = workCtx?.workId ?? process.env.PI_WORK_ID?.trim();
 		const workSource = workCtx?.workSource ?? process.env.PI_WORK_SOURCE?.trim();
 		const phase = workCtx?.phase ?? process.env.PI_WORK_PHASE?.trim() ?? "adhoc";
 		return { ...(workId ? { workId } : {}), ...(workSource ? { workSource } : {}), phase };
 	};
 
-	const buildTags = (project: string, skillName: string): string[] => {
-		const work = resolveWork();
-		const tags = ["pi", "harness:pi", `project:${project}`, `skill:${skillName}`, `phase:${work.phase}`];
-		if (work.workId) tags.push(`work:${work.workId}`);
-		if (work.workSource) tags.push(`source:${work.workSource}`);
-		const meta = subagentModelMeta();
-		if (meta.model_family) tags.push(`model_family:${meta.model_family}`);
-		if (meta.model_fallback) tags.push("model_fallback");
-		return tags;
-	};
-
 	const currentCapture = (): CaptureMode => captureOverride ?? config.capture;
 	const isReady = (): boolean => enabled && Boolean(config.publicKey && config.secretKey);
 
-	const authHeader = (): string =>
-		`Basic ${Buffer.from(`${config.publicKey}:${config.secretKey}`).toString("base64")}`;
-
-	const cfHeaders = (): Record<string, string> =>
-		config.cfClientId && config.cfClientSecret
-			? {
-					"CF-Access-Client-Id": config.cfClientId,
-					"CF-Access-Client-Secret": config.cfClientSecret,
-				}
-			: {};
-
 	const enqueue = (type: string, body: Record<string, unknown>, timestamp = new Date().toISOString()) => {
 		if (!isReady()) return;
-		queue.push({
-			id: randomUUID(),
-			type,
-			timestamp,
-			body,
-		});
+		queue.push({ id: randomUUID(), type, timestamp, body });
 	};
 
-	const sendBatch = async (
-		batch: IngestionEvent[],
-		traceContext?: OtlpTraceContext,
-	): Promise<{ retryable: IngestionEvent[]; sent: number; dropped: number }> => {
-		const baseHeaders: Record<string, string> = {
-			"Content-Type": "application/json",
-			Authorization: authHeader(),
-			"User-Agent": "h2-workflow/1.0",
-			...cfHeaders(),
-		};
-
-		if (config.apiMode === "otel") {
-			const scoreEvents = batch
-				.filter((e) => e.type === "score-create")
-				.map((e) => ({
-					...e,
-					body: {
-						...e.body,
-						...(e.body.traceId ? { traceId: toHexId(e.body.traceId, 32) } : {}),
-					},
-				}));
-			const spanSourceEvents = batch.filter((e) => e.type !== "score-create");
-			const otlpPayload = buildOtlpPayload(spanSourceEvents, traceContext);
-			const retryable: IngestionEvent[] = [];
-			let sent = 0;
-			let dropped = 0;
-			const errors: string[] = [];
-
-			if (otlpPayload) {
-				const emittedSpans =
-					(otlpPayload.resourceSpans as Array<{ scopeSpans: Array<{ spans: unknown[] }> }>)[0]?.scopeSpans[0]?.spans
-						.length ?? spanSourceEvents.length;
-				try {
-					const res = await fetch(`${config.host}/api/public/otel/v1/traces`, {
-						method: "POST",
-						headers: { ...baseHeaders, "x-langfuse-ingestion-version": "4" },
-						body: JSON.stringify(otlpPayload),
-						signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
-					});
-					if (!res.ok) {
-						errors.push(`OTLP HTTP ${res.status} ${res.statusText}`);
-						if (isPermanentHttpStatus(res.status)) dropped += spanSourceEvents.length;
-						else retryable.push(...spanSourceEvents);
-					} else {
-						const check = inspectOtlpResponse(res.status, await res.text());
-						if (check.error) {
-							errors.push(check.error);
-							if (check.retryable) {
-								retryable.push(...spanSourceEvents);
-							} else if (check.rejectedCount >= emittedSpans) {
-								dropped += spanSourceEvents.length;
-							} else {
-								dropped += check.rejectedCount;
-								sent += Math.max(0, emittedSpans - check.rejectedCount);
-							}
-						} else {
-							sent += spanSourceEvents.length;
-						}
-					}
-				} catch (err) {
-					errors.push(err instanceof Error ? err.message : String(err));
-					retryable.push(...spanSourceEvents);
-				}
-			}
-
-			if (scoreEvents.length > 0) {
-				try {
-					const res = await fetch(`${config.host}/api/public/ingestion`, {
-						method: "POST",
-						headers: baseHeaders,
-						body: JSON.stringify({ batch: scoreEvents }),
-						signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
-					});
-					if (!res.ok) {
-						errors.push(`Score HTTP ${res.status} ${res.statusText}`);
-						if (isPermanentHttpStatus(res.status)) dropped += scoreEvents.length;
-						else retryable.push(...scoreEvents);
-					} else {
-						const check = inspectIngestionResponse(res.status, await res.text(), scoreEvents);
-						if (check.error) {
-							errors.push(check.error);
-							retryable.push(...check.retryEvents);
-							dropped += check.droppedCount;
-							sent += Math.max(0, scoreEvents.length - check.retryEvents.length - check.droppedCount);
-						} else {
-							sent += scoreEvents.length;
-						}
-					}
-				} catch (err) {
-					errors.push(err instanceof Error ? err.message : String(err));
-					retryable.push(...scoreEvents);
-				}
-			}
-
-			if (errors.length > 0) lastError = errors.join("; ");
-			return { retryable, sent, dropped };
-		}
-
-		const res = await fetch(`${config.host}/api/public/ingestion`, {
-			method: "POST",
-			headers: baseHeaders,
-			body: JSON.stringify({ batch }),
-			signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
-		});
-		if (!res.ok) {
-			lastError = `HTTP ${res.status} ${res.statusText}`;
-			return isPermanentHttpStatus(res.status)
-				? { retryable: [], sent: 0, dropped: batch.length }
-				: { retryable: batch, sent: 0, dropped: 0 };
-		}
-		const check = inspectIngestionResponse(res.status, await res.text(), batch);
-		if (check.error) {
-			lastError = check.error;
-			return {
-				retryable: check.retryEvents,
-				sent: Math.max(0, batch.length - check.retryEvents.length - check.droppedCount),
-				dropped: check.droppedCount,
-			};
-		}
-		return { retryable: [], sent: batch.length, dropped: 0 };
+	const sendBatch = async (batch: IngestionEvent[], traceContext?: OtlpTraceContext) => {
+		const result = await sendLangfuseBatch(config, batch, traceContext, { timeoutMs: DEFAULT_FLUSH_TIMEOUT_MS });
+		if (result.error) lastError = result.error;
+		return result;
 	};
 
 	const drainSpool = async (): Promise<void> => {
@@ -361,20 +181,7 @@ export default function (pi: ExtensionAPI) {
 		const traceId = activeRun?.traceId ?? lastTraceId;
 		if (!traceId || !isReady()) return;
 
-		const commentParts: string[] = [];
-		if (ev.status) commentParts.push(`status=${ev.status}`);
-		if (ev.command) commentParts.push(`cmd=${redactClip(ev.command, 400)}`);
-		if (ev.exitCode !== undefined) commentParts.push(`exit=${ev.exitCode}`);
-		if (ev.detail) commentParts.push(redactClip(ev.detail, 400));
-
-		const isNotScanned = ev.status === "not_scanned";
-		enqueue("score-create", {
-			id: randomUUID(),
-			traceId,
-			name: isNotScanned ? `${ev.gate}_not_scanned` : ev.gate,
-			value: isNotScanned ? 1 : ev.passed ? 1 : 0,
-			...(commentParts.length > 0 ? { comment: commentParts.join(" | ") } : {}),
-		});
+		enqueue("score-create", buildGateScoreBody(traceId, ev));
 		scoredCount += 1;
 
 		// Flush immediately when triggered outside an active run (e.g. manual `/gates run`)
@@ -405,7 +212,8 @@ export default function (pi: ExtensionAPI) {
 		const modelStr = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
 		const project = path.basename(ctx.cwd) || "workspace";
 		const sessionId = ctx.sessionManager.getSessionId();
-		const tags = buildTags(project, skillName);
+		const work = resolveWork();
+		const tags = buildTraceTags(project, skillName, work);
 		const traceContext: OtlpTraceContext = isChildSubagent
 			? (inheritedTraceContext ?? {})
 			: { name: skillName, sessionId, tags };
@@ -451,56 +259,17 @@ export default function (pi: ExtensionAPI) {
 			process.env.PI_LANGFUSE_TRACE_TAGS = JSON.stringify(tags);
 		}
 
-		const work = resolveWork();
-		if (isChildSubagent && subagentSpanId) {
-			enqueue(
-				"span-create",
-				{
-					id: subagentSpanId,
-					traceId,
-					...(incomingParentSpanId ? { parentObservationId: incomingParentSpanId } : {}),
-					name: skillName,
-					startTime: now,
-					input: formatPayload(promptText, currentCapture()),
-					metadata: {
-						skill_name: skillName,
-						task_type: taskType,
-						model: modelStr,
-						project,
-						cwd: ctx.cwd,
-						...(work.workId ? { work_id: work.workId } : {}),
-						...(work.workSource ? { work_source: work.workSource } : {}),
-						phase: work.phase,
-						...subagentModelMeta(),
-					},
-				},
-				now,
-			);
-		} else if (config.apiMode !== "otel") {
-			enqueue(
-				"trace-create",
-				{
-					id: traceId,
-					timestamp: now,
-					name: skillName,
-					sessionId,
-					tags,
-					input: formatPayload(promptText, currentCapture()),
-					metadata: {
-						skill_name: skillName,
-						task_type: taskType,
-						model: modelStr,
-						provider: ctx.model?.provider ?? "",
-						project,
-						cwd: ctx.cwd,
-						...(work.workId ? { work_id: work.workId } : {}),
-						...(work.workSource ? { work_source: work.workSource } : {}),
-						phase: work.phase,
-					},
-				},
-				now,
-			);
-		}
+		const startEvent = buildRunStartEvent(activeRun, {
+			now,
+			project,
+			modelStr,
+			provider: ctx.model?.provider ?? "",
+			tags,
+			work,
+			capture: currentCapture(),
+			apiMode: config.apiMode,
+		});
+		if (startEvent) enqueue(startEvent.type, startEvent.body, now);
 	});
 
 	pi.on("turn_start", () => {
@@ -523,23 +292,15 @@ export default function (pi: ExtensionAPI) {
 			activeRun.turnStartedAt = undefined;
 			enqueue(
 				"span-create",
-				{
-					id: randomUUID(),
-					traceId: activeRun.traceId,
-					...(activeRun.parentObservationId ? { parentObservationId: activeRun.parentObservationId } : {}),
-					name: `${activeRun.skillName}:agy-hop-${activeRun.agyBridgeHops}`,
+				buildAgyHopBody(activeRun, {
 					startTime,
 					endTime: now,
-					output: formatPayload(assistantText, currentCapture()),
-					metadata: {
-						agy_bridge_hop: true,
-						skill_name: activeRun.skillName,
-						task_type: activeRun.taskType,
-						provider: msg.provider,
-						model: modelStr,
-						stopReason: msg.stopReason,
-					},
-				},
+					modelStr,
+					provider: msg.provider,
+					stopReason: msg.stopReason,
+					assistantText,
+					capture: currentCapture(),
+				}),
 				now,
 			);
 			return;
@@ -563,52 +324,21 @@ export default function (pi: ExtensionAPI) {
 		activeRun.totalCacheWrite += cacheWrite;
 		activeRun.totalCost += costTotal;
 
-		const hasUsage = inputTok > 0 || outputTok > 0 || cacheRead > 0 || cacheWrite > 0;
 		const turnStartedAt = activeRun.turnStartedAt ?? now;
 		activeRun.turnStartedAt = undefined;
-
-		const genStatusMsg = msg.errorMessage ? formatStatusMessage(msg.errorMessage, currentCapture()) : undefined;
 		enqueue(
 			"generation-create",
-			{
-				id: randomUUID(),
-				traceId: activeRun.traceId,
-				...(activeRun.parentObservationId ? { parentObservationId: activeRun.parentObservationId } : {}),
-				name: `${activeRun.skillName}:turn-${activeRun.turns}`,
-				model: modelStr,
+			buildGenerationBody(activeRun, {
 				startTime: turnStartedAt,
 				endTime: now,
-				output: formatPayload(assistantText, currentCapture()),
-				level: msg.stopReason === "error" ? "ERROR" : "DEFAULT",
-				...(genStatusMsg ? { statusMessage: genStatusMsg } : {}),
-				...(hasUsage
-					? {
-							usage: {
-								input: inputTok,
-								output: outputTok,
-								total: totalTok,
-								unit: "TOKENS",
-								...(costTotal > 0 ? { totalCost: costTotal } : {}),
-							},
-							usageDetails: {
-								input: inputTok,
-								output: outputTok,
-								cache_read_input_tokens: cacheRead,
-								cache_creation_input_tokens: cacheWrite,
-								total: totalTok,
-							},
-						}
-					: {}),
-				metadata: {
-					skill_name: activeRun.skillName,
-					task_type: activeRun.taskType,
-					provider: msg.provider,
-					stopReason: msg.stopReason,
-					cache_read: cacheRead,
-					cache_creation: cacheWrite,
-					...(!hasUsage && assistantText.length > 0 ? { usage_missing: true } : {}),
-				},
-			},
+				modelStr,
+				provider: msg.provider,
+				stopReason: msg.stopReason,
+				errorMessage: msg.errorMessage,
+				assistantText,
+				usage: { input: inputTok, output: outputTok, cacheRead, cacheWrite, total: totalTok, costTotal },
+				capture: currentCapture(),
+			}),
 			now,
 		);
 	});
@@ -630,27 +360,19 @@ export default function (pi: ExtensionAPI) {
 		const started = activeRun.toolStarts.get(event.toolCallId);
 		activeRun.toolStarts.delete(event.toolCallId);
 
-		const toolStatusMsg = event.isError ? formatStatusMessage(event.result, currentCapture()) : undefined;
 		enqueue(
 			"span-create",
-			{
-				id: randomUUID(),
-				traceId: activeRun.traceId,
-				...(activeRun.parentObservationId ? { parentObservationId: activeRun.parentObservationId } : {}),
-				name: `tool:${event.toolName}`,
+			buildToolSpanBody(activeRun, {
+				toolName: event.toolName,
+				toolCallId: event.toolCallId,
 				startTime: started?.startedAt ?? now,
 				endTime: now,
-				level: event.isError ? "ERROR" : "DEFAULT",
-				...(toolStatusMsg ? { statusMessage: toolStatusMsg } : {}),
-				input: formatPayload(started?.args, currentCapture()),
-				output: formatPayload(event.result, currentCapture()),
-				metadata: {
-					toolName: event.toolName,
-					toolCallId: event.toolCallId,
-					isError: event.isError,
-					...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-				},
-			},
+				args: started?.args,
+				result: event.result,
+				isError: event.isError,
+				durationMs: event.durationMs,
+				capture: currentCapture(),
+			}),
 			now,
 		);
 	});
@@ -663,115 +385,15 @@ export default function (pi: ExtensionAPI) {
 		restoreInheritedEnv();
 
 		const now = new Date().toISOString();
-		const cwd = cwdOverride ?? run.cwd;
-		const sessionId = sessionIdOverride ?? run.sessionId;
-		const project = path.basename(cwd) || "workspace";
-
-		const work = resolveWork();
-		if (run.isChildSubagent && run.subagentSpanId) {
-			enqueue(
-				"span-update",
-				{
-					id: run.subagentSpanId,
-					traceId: run.traceId,
-					name: run.skillName,
-					startTime: run.startedAt,
-					endTime: now,
-					input: formatPayload(run.promptText, currentCapture()),
-					...(run.incomingParentSpanId ? { parentObservationId: run.incomingParentSpanId } : {}),
-					output: formatPayload(run.lastAssistantText, currentCapture()),
-					level: run.hasError || aborted ? "ERROR" : "DEFAULT",
-					metadata: {
-						skill_name: run.skillName,
-						model: run.lastModel,
-						turns: run.turns,
-						...(run.agyBridgeHops > 0 ? { agy_bridge_hops: run.agyBridgeHops } : {}),
-						aborted,
-						error: run.hasError,
-						cache_read: run.totalCacheRead,
-						cache_creation: run.totalCacheWrite,
-						...(work.workId ? { work_id: work.workId } : {}),
-						...(work.workSource ? { work_source: work.workSource } : {}),
-						phase: work.phase,
-						...subagentModelMeta(),
-					},
-				},
-				now,
-			);
-		} else {
-			enqueue(
-				"trace-create",
-				{
-					id: run.traceId,
-					timestamp: run.startedAt,
-					endTime: now,
-					name: run.skillName,
-					sessionId,
-					tags: buildTags(project, run.skillName),
-					input: formatPayload(run.promptText, currentCapture()),
-					output: formatPayload(run.lastAssistantText, currentCapture()),
-					metadata: {
-						skill_name: run.skillName,
-						task_type: run.taskType,
-						model: run.lastModel,
-						provider: run.lastProvider,
-						project,
-						cwd,
-						turns: run.turns,
-						...(run.agyBridgeHops > 0 ? { agy_bridge_hops: run.agyBridgeHops } : {}),
-						aborted,
-						error: run.hasError,
-						input_tokens: run.totalInput,
-						output_tokens: run.totalOutput,
-						cache_read: run.totalCacheRead,
-						cache_creation: run.totalCacheWrite,
-						cost_usd: run.totalCost,
-						...(work.workId ? { work_id: work.workId } : {}),
-						...(work.workSource ? { work_source: work.workSource } : {}),
-						phase: work.phase,
-					},
-				},
-				now,
-			);
-
-			enqueue("score-create", { id: randomUUID(), traceId: run.traceId, name: "turns_per_trace", value: run.turns }, now);
-			enqueue("score-create", { id: randomUUID(), traceId: run.traceId, name: "tool_calls_per_trace", value: run.toolCalls }, now);
-			if (run.toolCalls > 0) {
-				const ok = run.toolCalls - run.toolErrors;
-				enqueue(
-					"score-create",
-					{
-						id: randomUUID(),
-						traceId: run.traceId,
-						name: "tool_success_rate",
-						value: Number((ok / run.toolCalls).toFixed(4)),
-						comment: `${ok}/${run.toolCalls} tool calls succeeded`,
-					},
-					now,
-				);
-			}
-			const promptTokens = run.totalInput + run.totalCacheRead + run.totalCacheWrite;
-			const kiroWithoutCacheData =
-				run.totalCacheRead === 0 &&
-				run.totalCacheWrite === 0 &&
-				(run.lastProvider === "kiro-claude" ||
-					run.lastProvider === "kiro-claude-acp" ||
-					run.lastProvider === "kiro-codex");
-			if (promptTokens > 0 && !kiroWithoutCacheData) {
-				const hitRate = Number(Math.min(1, Math.max(0, run.totalCacheRead / promptTokens)).toFixed(4));
-				enqueue(
-					"score-create",
-					{
-						id: randomUUID(),
-						traceId: run.traceId,
-						name: "cache_hit_rate",
-						value: hitRate,
-						comment: `${run.totalCacheRead}/${promptTokens} prompt tokens cached`,
-					},
-					now,
-				);
-			}
-		}
+		const events = buildFinalizeEvents(run, {
+			aborted,
+			cwd: cwdOverride ?? run.cwd,
+			sessionId: sessionIdOverride ?? run.sessionId,
+			now,
+			work: resolveWork(),
+			capture: currentCapture(),
+		});
+		for (const ev of events) enqueue(ev.type, ev.body, now);
 	};
 
 	pi.on("agent_settled", async (event, ctx) => {
@@ -845,39 +467,8 @@ export default function (pi: ExtensionAPI) {
 				}
 				case "ping": {
 					config = loadConfig(getAgentDir());
-					try {
-						const healthRes = await fetch(`${config.host}/api/public/health`, {
-							headers: { ...cfHeaders() },
-							signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
-						});
-						const healthText = await healthRes.text();
-						if (!config.publicKey || !config.secretKey) {
-							ctx.ui.notify(
-								`Langfuse health (${config.host}): HTTP ${healthRes.status} ${healthText.slice(0, 120)} | auth: not configured`,
-								"warning",
-							);
-							return;
-						}
-						const projRes = await fetch(`${config.host}/api/public/ingestion`, {
-							method: "POST",
-							headers: {
-								"Content-Type": "application/json",
-								Authorization: authHeader(),
-								...cfHeaders(),
-							},
-							body: JSON.stringify({ batch: [] }),
-							signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
-						});
-						ctx.ui.notify(
-							`Langfuse ping (${config.host}): health=${healthRes.status} | auth=${projRes.status} (${projRes.ok ? "OK" : projRes.statusText})`,
-							projRes.ok ? "info" : "warning",
-						);
-					} catch (err) {
-						ctx.ui.notify(
-							`Langfuse unreachable (${config.host}): ${err instanceof Error ? err.message : String(err)}`,
-							"error",
-						);
-					}
+					const ping = await pingLangfuse(config, { timeoutMs: DEFAULT_FLUSH_TIMEOUT_MS });
+					ctx.ui.notify(ping.message, ping.severity);
 					return;
 				}
 				case "score": {
