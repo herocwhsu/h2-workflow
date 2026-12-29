@@ -58,7 +58,7 @@ What this does not stop: the base is a local git ref, so a turn that rewrites `r
 
 ## Time
 
-A Stop hook that outlives its registered timeout is dropped silently and the checks behind it never run. `global-hook.sh` therefore runs each check under `deadline.py` inside a 280 s budget (`H2_HOOK_BUDGET`; 100 s per check, 150 s for checkov); a check that runs out of time or budget says so on stderr and exits 1 (shown, not blocking). `sync-host.py` registers the Stop hook with a 300 s timeout (`GLOBAL_STOP_TIMEOUT`). Claude Code accepts hook timeouts well above 600 s (measured: a 1500 s timeout let a 665 s hook finish); Codex and agy limits are not measured.
+A Stop hook that outlives its registered timeout is dropped silently and the checks behind it never run. `global-hook.sh` therefore runs each check under `deadline.py` inside a 280 s budget (`H2_HOOK_BUDGET`; 100 s per check, 150 s for checkov); a check that runs out of time or budget says so on stderr and exits 1 (shown, not blocking). `sync-host.py` registers the Stop hook with a 300 s timeout (`GLOBAL_STOP_TIMEOUT`). Claude Code accepts hook timeouts well above 600 s (measured: a 1500 s timeout let a 665 s hook finish). Both `codex` 0.180.0 and `agy` 1.6.5 honored the registered 300 s Stop hook timeout for a 65 s hook (`agy` defaults to 30 s when omitted); their upper ceiling above 300 s is not measured.
 
 ## Limits
 
