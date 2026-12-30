@@ -1068,8 +1068,9 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "push", "-q", "-u", "origin", "main"], check=True)
         return origin, repo
 
-    def _run_cmd_update_real_git(self, repo: pathlib.Path):
+    def _run_cmd_update_real_git(self, repo: pathlib.Path, workdir: pathlib.Path | None = None):
         (self.home / ".env.kiro-gateway").write_text("A=1\n")
+        cd_prefix = f'cd "{workdir}"\n            ' if workdir is not None else ""
         return self._run_real_fix_guard(
             f"""
             require_docker() {{ :; }}
@@ -1081,7 +1082,7 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
             image_exists() {{ return 0; }}
             start_container() {{ :; }}
             write_state() {{ :; }}
-            cmd_update
+            {cd_prefix}cmd_update
             """,
             {"SKIP_HEALTH_PROBE": "1"},
         )
@@ -1189,6 +1190,31 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
         self.assertIn("git pull failed", r.stderr)
         self.assertNotIn("cannot pull with rebase", r.stderr)
         self.assertEqual((repo / "README.md").read_text(), "local edit\n")
+
+    def test_update_unwinds_tracked_patch_when_invoked_from_git_subdir(self):
+        origin, repo = self._init_update_git_pair()
+        pricing_patch = SCRIPT.parent / "patches" / "kiro-gateway-pricing.patch"
+        subprocess.run(["git", "-C", str(repo), "apply", str(pricing_patch)], check=True)
+
+        other = self.root / "other"
+        subprocess.run(["git", "clone", "-q", str(origin), str(other)], check=True)
+        for k, v in (("user.name", "Test"), ("user.email", "test@example.com")):
+            subprocess.run(["git", "-C", str(other), "config", k, v], check=True)
+        subprocess.run(["git", "-C", str(other), "apply", str(pricing_patch)], check=True)
+        subprocess.run(["git", "-C", str(other), "commit", "-aq", "-m", "commit pricing patch"], check=True)
+        subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "main"], check=True)
+
+        # Invoke from inside an unrelated git subdirectory (e.g. scripts/ under run-tests.py);
+        # git apply --numstat without -C $repo applies the caller's subdir prefix and drops kiro/pricing.py.
+        caller_sub = self.root / "caller-repo" / "sub"
+        caller_sub.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(caller_sub.parent)], check=True)
+        r = self._run_cmd_update_real_git(repo, workdir=caller_sub)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        status = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        self.assertEqual(status, "")
 
 
 if __name__ == "__main__":

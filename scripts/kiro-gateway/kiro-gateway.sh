@@ -679,10 +679,14 @@ _pull_repo_ff() {
   local patch f
   for patch in "${patches[@]}"; do
     [[ -f "$patch" ]] || continue
+    case "$patch" in
+      /*) ;;
+      *)  patch="$PWD/$patch" ;;
+    esac
     local files=()
     while IFS= read -r f; do
       [[ -n "$f" ]] && files+=("$f")
-    done < <(git -c core.quotePath=false apply --numstat "$patch" 2>/dev/null | cut -f3- || true)
+    done < <(git -C "$repo" -c core.quotePath=false apply --numstat "$patch" 2>/dev/null | cut -f3- || true)
     [[ ${#files[@]} -gt 0 ]] || continue
     ! git -C "$repo" diff --quiet -- "${files[@]}" 2>/dev/null || continue
     git -C "$repo" diff --cached --quiet -- "${files[@]}" 2>/dev/null || continue
