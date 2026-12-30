@@ -11,11 +11,14 @@ export interface UsedAgent {
 	agent: string;
 	tier?: string;
 	model?: string;
+	family?: string;
+	sameFamily?: "true" | "false" | "unknown";
 	source?: string;
+	skipped?: string;
 }
 
 export function parseUsedLine(stderr: string): UsedAgent | undefined {
-	// outside_agent.py prints it as `[outside-agent] used=<agent> tier=… model=… skipped=…`.
+	// outside_agent.py prints `[outside-agent] used=<agent> [tier=…] [model=…] [family=…] [same_family=…] [source=…] skipped=…`.
 	const line = stderr
 		.split("\n")
 		.reverse()
@@ -24,12 +27,40 @@ export function parseUsedLine(stderr: string): UsedAgent | undefined {
 	const field = (key: string) => line.match(new RegExp(`(?:^|\\s)${key}=(\\S+)`))?.[1];
 	const agent = field("used");
 	if (!agent) return undefined;
+	const family = field("family");
+	const rawSame = field("same_family");
+	const sameFamily = rawSame === "true" || rawSame === "false" || rawSame === "unknown" ? rawSame : undefined;
 	const source = agent === "direct:pi" ? line.match(/(?:^|\s)source=(.*?)\s+skipped=/)?.[1] : undefined;
-	return { agent, tier: field("tier"), model: field("model"), ...(source ? { source } : {}) };
+	const skippedRaw = line.match(/(?:^|\s)skipped=(.+)$/)?.[1]?.trim();
+	const skipped = skippedRaw && skippedRaw !== "-" ? skippedRaw : undefined;
+	return {
+		agent,
+		tier: field("tier"),
+		model: field("model"),
+		...(family ? { family } : {}),
+		...(sameFamily ? { sameFamily } : {}),
+		...(source ? { source } : {}),
+		...(skipped ? { skipped } : {}),
+	};
 }
 
 export function usedHeader(used: UsedAgent): string {
-	const detail = [used.model, used.tier === "-" && used.agent === "direct:pi" ? undefined : used.tier, used.source ? `source: ${used.source}` : undefined].filter(Boolean).join(", ");
+	const warning =
+		used.sameFamily === "true"
+			? "WARNING: same model family as caller"
+			: used.sameFamily === "unknown"
+				? "WARNING: model family diversity unverified"
+				: undefined;
+	const detail = [
+		used.model,
+		used.tier === "-" && used.agent === "direct:pi" ? undefined : used.tier,
+		used.family,
+		used.source ? `source: ${used.source}` : undefined,
+		warning,
+		used.skipped ? `skipped: ${used.skipped}` : undefined,
+	]
+		.filter(Boolean)
+		.join(", ");
 	return `[outside_agent used ${used.agent}${detail ? ` (${detail})` : ""}]`;
 }
 

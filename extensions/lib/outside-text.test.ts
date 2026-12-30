@@ -2,17 +2,64 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { describeOutsideAgents, parseUsedLine, usedHeader } from "./outside-text.ts";
 
-test("parseUsedLine reads the agent, tier and model the script used", () => {
+test("parseUsedLine reads the agent, tier, model, family, same_family and skipped fields", () => {
 	const stderr = "noise\nused=agy:gemini tier=better model=gemini-4-neon-medium skipped=direct:claude(precheck: x)\n";
-	assert.deepEqual(parseUsedLine(stderr), { agent: "agy:gemini", tier: "better", model: "gemini-4-neon-medium" });
-	assert.deepEqual(parseUsedLine("used=direct:claude skipped=-"), { agent: "direct:claude", tier: undefined, model: undefined });
+	assert.deepEqual(parseUsedLine(stderr), {
+		agent: "agy:gemini",
+		tier: "better",
+		model: "gemini-4-neon-medium",
+		skipped: "direct:claude(precheck: x)",
+	});
+	assert.deepEqual(parseUsedLine("used=direct:claude skipped=-"), {
+		agent: "direct:claude",
+		tier: undefined,
+		model: undefined,
+	});
 	assert.equal(parseUsedLine("nothing here"), undefined);
+
+	const modern =
+		"[outside-agent] used=direct:pi tier=- model=anthropic/claude-opus-5-5 family=claude same_family=true source=settings.json defaultModel (mtime 2026-01-01 10:00) skipped=direct:gpt(rate_limit until 2026-12-31 02:00),agy:gemini(precheck: missing)\n";
+	assert.deepEqual(parseUsedLine(modern), {
+		agent: "direct:pi",
+		tier: "-",
+		model: "anthropic/claude-opus-5-5",
+		family: "claude",
+		sameFamily: "true",
+		source: "settings.json defaultModel (mtime 2026-01-01 10:00)",
+		skipped: "direct:gpt(rate_limit until 2026-12-31 02:00),agy:gemini(precheck: missing)",
+	});
 });
 
-test("direct pi header preserves the full model source", () => {
-	const used = parseUsedLine('used=direct:pi tier=- model=anthropic/claude-opus-5-5 source=settings.json defaultModel (mtime 2026-01-01 10:00) skipped=-');
+test("direct pi header preserves the full model source and surfaces same-family and skipped notes", () => {
+	const used = parseUsedLine(
+		"used=direct:pi tier=- model=anthropic/claude-opus-5-5 source=settings.json defaultModel (mtime 2026-01-01 10:00) skipped=-",
+	);
 	assert.ok(used);
-	assert.equal(usedHeader(used), '[outside_agent used direct:pi (anthropic/claude-opus-5-5, source: settings.json defaultModel (mtime 2026-01-01 10:00))]');
+	assert.equal(
+		usedHeader(used),
+		"[outside_agent used direct:pi (anthropic/claude-opus-5-5, source: settings.json defaultModel (mtime 2026-01-01 10:00))]",
+	);
+
+	const degraded = parseUsedLine(
+		"[outside-agent] used=direct:pi tier=- model=anthropic/claude-opus-5-5 family=claude same_family=true source=settings.json defaultModel (mtime 2026-01-01 10:00) skipped=direct:gpt(rate_limit until 12:00)",
+	);
+	assert.ok(degraded);
+	const hdr = usedHeader(degraded);
+	assert.match(hdr, /WARNING: same model family as caller/);
+	assert.match(hdr, /skipped: direct:gpt\(rate_limit until 12:00\)/);
+	assert.match(hdr, /source: settings\.json defaultModel/);
+
+	const unverified = parseUsedLine(
+		"[outside-agent] used=agy:gemini model=custom-alias family=unknown same_family=unknown skipped=-",
+	);
+	assert.ok(unverified);
+	assert.match(usedHeader(unverified), /WARNING: model family diversity unverified/);
+
+	const clean = parseUsedLine(
+		"[outside-agent] used=agy:gemini tier=better model=gemini-4-neon-medium family=gemini same_family=false skipped=-",
+	);
+	assert.ok(clean);
+	assert.doesNotMatch(usedHeader(clean), /WARNING|skipped:/);
 });
 
 test("usedHeader shows what actually ran", () => {

@@ -22,6 +22,7 @@ import {
 	formatModelLabel,
 	type ModelFamily,
 	type ModelPick,
+	markSameAsSession,
 	modelFamily,
 	pickModels,
 	pickRetry,
@@ -261,10 +262,18 @@ export async function runSingleAgent(
 	let current =
 		pick ??
 		(agent
-			? noteSkips(
-					pickModels([{ candidates: candidatesOf(dispatchDefaults, agent) }], resolve, dispatchDefaults.model)[0],
-					dispatchDefaults.allocation,
-					agent,
+			? markSameAsSession(
+					noteSkips(
+						pickModels(
+							[{ candidates: candidatesOf(dispatchDefaults, agent), crossFamily: agent.crossFamily }],
+							resolve,
+							dispatchDefaults.model,
+						)[0],
+						dispatchDefaults.allocation,
+						agent,
+					),
+					agent.crossFamily,
+					dispatchDefaults.model,
 				)
 			: undefined);
 	const allLimited = agent && current && !current.model ? limitedOut(dispatchDefaults, current) : undefined;
@@ -341,7 +350,7 @@ export async function runSingleAgent(
 		const avoid = agent.crossFamily && peers ? peers.others() : [];
 		const next = pickRetry(candidatesOf(dispatchDefaults, agent), failed, resolve, current.family, avoid, notes);
 		if (!next) return result;
-		current = next;
+		current = peers ? next : markSameAsSession(next, agent.crossFamily, dispatchDefaults.model);
 		peers?.update(next);
 	}
 }

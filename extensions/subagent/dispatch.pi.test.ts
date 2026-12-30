@@ -351,3 +351,155 @@ test("headless subagent refuses untrusted project-local agents across modes and 
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}
 });
+
+test("subagent discloses cross-family collisions (initial and post-retry), session default fallback, failed members, and chain labels", async () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-disclosure-"));
+	const agentDir = path.join(tmp, "agent");
+	const workDir = path.join(tmp, "work");
+	fs.mkdirSync(agentDir, { recursive: true });
+	fs.mkdirSync(workDir, { recursive: true });
+	const { binPath, logPath } = makeFakePi(tmp);
+
+	const models = [
+		{ provider: "anthropic", id: "claude-opus-5-5" },
+		{ provider: "openai-codex", id: "gpt-6.1-sol" },
+		{ provider: "prov", id: "overloaded" },
+		{ provider: "prov", id: "partial-fail" },
+		{ provider: "local", id: "llama-3" },
+		{ provider: "local", id: "mistral-large" },
+	];
+	const stateDir = path.join(agentDir, "state");
+	fs.mkdirSync(stateDir, { recursive: true });
+	const specs = models.map((m) => `${m.provider}/${m.id}`);
+	fs.writeFileSync(
+		path.join(stateDir, "host-models.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			probedAt: new Date().toISOString(),
+			inventory: [...specs].sort().join(","),
+			usable: specs,
+			unusable: {},
+		}),
+		"utf8",
+	);
+
+	writeAgent(agentDir, "rev-claude", "model: anthropic/claude-opus-5-5\ncrossFamily: true\ntools: read");
+	writeAgent(agentDir, "rev-gpt", "model: openai-codex/gpt-6.1-sol\ncrossFamily: true\ntools: read");
+	writeAgent(agentDir, "rev-retry-collide", "model: prov/overloaded, openai-codex/gpt-6.1-sol\ncrossFamily: true\ntools: read");
+	writeAgent(agentDir, "rev-fail", "model: prov/partial-fail\ncrossFamily: true\ntools: read");
+	writeAgent(agentDir, "rev-missing", "model: unavailable/ghost-model\ncrossFamily: true\ntools: read");
+	writeAgent(agentDir, "rev-local-a", "model: local/llama-3\ncrossFamily: true\ntools: read");
+	writeAgent(agentDir, "rev-local-b", "model: local/mistral-large\ncrossFamily: true\ntools: read");
+
+	const savedEnv = { ...process.env };
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	process.env.H2_LIMITS_FILE = path.join(stateDir, "limits.json");
+	process.env.H2_WORKFLOW_DISABLE_QUOTA = "1";
+	process.env.H2_SUBAGENT_PI_BIN = binPath;
+	process.env.FAKE_PI_LOG = logPath;
+
+	try {
+		const execTool = setupSubagentTool();
+		const ctx = makeCtx(workDir, models); // session model is anthropic/claude-opus-5-5
+
+		// 1. Clean cross-family pair -> NO WARNING header
+		const cleanPair = await execTool(
+			"p1",
+			{ tasks: [{ agent: "rev-claude", task: "spec" }, { agent: "rev-gpt", task: "edge" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(cleanPair.details.isError, false);
+		assert.doesNotMatch(cleanPair.content[0]?.text ?? "", /WARNING:/);
+
+		// 2. Initial same-family collision -> aggregate WARNING in header
+		const initCollide = await execTool(
+			"p2",
+			{ tasks: [{ agent: "rev-claude", task: "a" }, { agent: "rev-claude", task: "b" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.match(initCollide.content[0]?.text ?? "", /WARNING:.*same model family/i);
+
+		// 3. Retry-induced collision (prov/overloaded fails and retries onto gpt-6.1-sol, colliding with rev-gpt)
+		const retryCollide = await execTool(
+			"p3",
+			{ tasks: [{ agent: "rev-retry-collide", task: "a" }, { agent: "rev-gpt", task: "b" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(retryCollide.details.isError, false);
+		assert.match(retryCollide.content[0]?.text ?? "", /WARNING:.*same model family/i);
+
+		// 4. Failed cross-family member -> aggregate WARNING
+		const failedMember = await execTool(
+			"p4",
+			{ tasks: [{ agent: "rev-claude", task: "a" }, { agent: "rev-fail", task: "b" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(failedMember.details.isError, true);
+		assert.match(failedMember.content[0]?.text ?? "", /WARNING:.*failed.*rev-fail/i);
+
+		// 5. Session default fallback on cross-family agent -> WARNING + "session default, fallback"
+		const sessFallback = await execTool(
+			"p5",
+			{ tasks: [{ agent: "rev-missing", task: "a" }, { agent: "rev-gpt", task: "b" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.match(sessFallback.content[0]?.text ?? "", /WARNING:.*session default/i);
+		assert.match(sessFallback.content[0]?.text ?? "", /session default, fallback/);
+
+		// 6. Single cross-family dispatch matching session model -> notes "same family as session"
+		const singleSame = await execTool("s1", { agent: "rev-claude", task: "solo" }, undefined, undefined, ctx);
+		assert.match(singleSame.content[0]?.text ?? "", /same family as session/);
+
+		// 7. Chain mode prints step model labels in final output
+		const chainRes = await execTool(
+			"c1",
+			{ chain: [{ agent: "rev-claude", task: "step1" }, { agent: "rev-gpt", task: "step2:{previous}" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(chainRes.details.isError, false);
+		const chainText = chainRes.content[0]?.text ?? "";
+		assert.match(chainText, /rev-claude → anthropic\/claude-opus-5-5/);
+		assert.match(chainText, /rev-gpt → openai-codex\/gpt-6\.1-sol/);
+		assert.match(chainText, /same family as session/);
+
+		// 8. Unclassified ("other") cross-family models report "diversity unverified" rather than confirmed same-family collision
+		const localPair = await execTool(
+			"p6",
+			{ tasks: [{ agent: "rev-local-a", task: "a" }, { agent: "rev-local-b", task: "b" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.match(localPair.content[0]?.text ?? "", /WARNING:.*diversity unverified/i);
+		assert.doesNotMatch(localPair.content[0]?.text ?? "", /same model family/i);
+
+		// 9. Failed chain still includes model labels and caveats for all attempted steps
+		const failedChain = await execTool(
+			"c2",
+			{ chain: [{ agent: "rev-claude", task: "step1" }, { agent: "rev-fail", task: "step2" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(failedChain.details.isError, true);
+		const failedChainText = failedChain.content[0]?.text ?? "";
+		assert.match(failedChainText, /rev-claude → anthropic\/claude-opus-5-5.*same family as session/);
+		assert.match(failedChainText, /rev-fail → prov\/partial-fail/);
+		assert.match(failedChainText, /Chain stopped at step 2 \(rev-fail\)/);
+	} finally {
+		process.env = savedEnv;
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});

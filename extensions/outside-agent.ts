@@ -27,10 +27,10 @@ import { describeOutsideAgents, parseUsedLine, usedHeader } from "./lib/outside-
 import { runCommandArgv } from "./lib/run-command.ts";
 
 type Purpose = "delegate" | "review" | "investigate";
-type Family = "claude" | "openai" | "gemini";
+type Family = "claude" | "openai" | "gemini" | "unknown";
 
 const PURPOSES = ["delegate", "review", "investigate"] as const;
-const FAMILIES = ["claude", "openai", "gemini"] as const;
+const FAMILIES = ["claude", "openai", "gemini", "unknown"] as const;
 const MIN_TIMEOUT_S = 1200;
 const DEFAULT_TIMEOUT_S: Record<Purpose, number> = {
 	delegate: MIN_TIMEOUT_S,
@@ -53,7 +53,7 @@ function scriptPath(): string {
 /** Map the current pi model to outside-agent.sh's `--from` family (so it picks a different agent). */
 export function familyOf(provider?: string, id?: string): Family {
 	const f = modelFamily(`${provider ?? ""}/${id ?? ""}`);
-	return f === "gpt" ? "openai" : f === "gemini" ? "gemini" : "claude";
+	return f === "gpt" ? "openai" : f === "gemini" ? "gemini" : f === "claude" ? "claude" : "unknown";
 }
 
 interface HostOutsideAgents {
@@ -149,10 +149,22 @@ export default function (pi: ExtensionAPI) {
 		}
 		const r = await runScript(buildArgv(a), effectiveTimeout(a.purpose, a.timeout), signal);
 		if (r.code === 0) {
-			const t = truncateHead(r.stdout.trim(), { maxBytes: MAX_OUTPUT_BYTES });
+			const body = r.stdout.trim();
 			const used = parseUsedLine(r.stderr);
-			const header = used ? `${usedHeader(used)}\n` : "";
-			return { ok: true, text: header + t.content + (t.truncated ? "\n[output truncated]" : "") };
+			if (!body) {
+				return {
+					ok: false,
+					text: `outside agent exited 0 with empty output${used ? ` (${usedHeader(used)})` : ""}`,
+				};
+			}
+			if (!used) {
+				return {
+					ok: false,
+					text: `outside agent exited 0 without used= metadata (stderr: ${lastLines(r.stderr) || "empty"})`,
+				};
+			}
+			const t = truncateHead(body, { maxBytes: MAX_OUTPUT_BYTES });
+			return { ok: true, text: `${usedHeader(used)}\n${t.content}${t.truncated ? "\n[output truncated]" : ""}` };
 		}
 		// Exit 2 = no outside agent worked: report its last stderr lines, do not work around it.
 		const why = lastLines(r.stderr) || lastLines(r.stdout) || `exit ${r.code}`;

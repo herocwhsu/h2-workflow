@@ -58,7 +58,7 @@ def order_candidates(
 
     live.sort(key=quota_key)
     live.sort(key=lambda n: _active(auth.get(n), now) is not None)
-    if purpose in ("review", "investigate", "delegate"):
+    if purpose in ("review", "investigate", "delegate") and caller != "unknown":
         live.sort(key=lambda n: (families or {}).get(n, KINDS[n].family) == caller)
     return live, skipped
 

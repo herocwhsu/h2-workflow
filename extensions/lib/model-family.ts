@@ -34,6 +34,8 @@ export interface ModelPick {
 	fallback: boolean;
 	/** crossFamily task that could only get a family another crossFamily task already has. */
 	collision: boolean;
+	/** Single/chain crossFamily task that landed on the same concrete family as the caller session. */
+	sameAsSession?: boolean;
 	/** Models tried first that this host could not use. */
 	retriedAfter?: string[];
 	/** Why each of `retriedAfter` was skipped (default "unavailable"). */
@@ -117,12 +119,31 @@ export function pickRetry(
 	};
 }
 
+export function markSameAsSession(
+	pick: ModelPick,
+	crossFamily: boolean | undefined,
+	sessionModel: string | undefined,
+): ModelPick {
+	if (!crossFamily) return pick;
+	const sessionFamily = modelFamily(sessionModel);
+	const resolvedFamily = pick.model ? pick.family : sessionFamily;
+	if (sessionFamily !== "other" && resolvedFamily === sessionFamily) {
+		return { ...pick, sameAsSession: true };
+	}
+	return pick;
+}
+
 export function formatModelLabel(agent: string, pick: ModelPick, sessionModel?: string): string {
 	const model = pick.model ?? sessionModel ?? "(session default)";
 	const notes: string[] = [pick.model ? pick.family : modelFamily(sessionModel)];
-	if (!pick.model) notes.push("session default");
-	else if (pick.fallback) notes.push("fallback");
+	if (!pick.model) {
+		notes.push("session default");
+		if (pick.fallback) notes.push("fallback");
+	} else if (pick.fallback) {
+		notes.push("fallback");
+	}
 	if (pick.collision) notes.push("same family as another cross-family task");
+	if (pick.sameAsSession) notes.push("same family as session");
 	for (const m of pick.retriedAfter ?? []) notes.push(`${m} ${pick.failureNotes?.[m] ?? "unavailable"}`);
 	return `${agent} → ${model} [${notes.join(", ")}]`;
 }

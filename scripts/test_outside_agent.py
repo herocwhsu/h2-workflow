@@ -333,14 +333,15 @@ class TestDirectPi(unittest.TestCase):
             with (unittest.mock.patch.object(oa_state, 'read_conf', return_value=['direct:pi']),
                   unittest.mock.patch.object(oa_runner, 'precheck', return_value=None),
                   unittest.mock.patch.object(oa_runner, 'run_one', return_value=('ok', 'OK'))):
-                for extra, model, source in [([], 'anthropic/claude-test', 'settings.json defaultModel (mtime '), (['--model', 'openai/gpt-test'], 'openai/gpt-test', '--model')]:
+                for extra, model, fam, source in [([], 'anthropic/claude-test', 'claude', 'settings.json defaultModel (mtime '), (['--model', 'openai/gpt-test'], 'openai/gpt-test', 'openai', '--model')]:
                     err = io.StringIO()
                     with contextlib.redirect_stderr(err):
                         rc = oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', '--agent', 'pi', *extra, 'hello'])
                     self.assertEqual(rc, 0, err.getvalue())
-                    self.assertIn(f'model={model} source={source}', err.getvalue())
+                    self.assertIn(f'model={model} family={fam} same_family=false source={source}', err.getvalue())
                     rows = [json.loads(line) for line in pathlib.Path(tmp, 'state/outside-agent-runs.jsonl').read_text().splitlines()]
                     self.assertEqual(rows[-1]['model'], model)
+                    self.assertEqual(rows[-1]['same_family'], 'false')
                     self.assertIn(source, rows[-1]['model_source'])
 
     def test_pi_family_quota_warning_and_order(self):
@@ -576,7 +577,8 @@ class TestSharedLimits(unittest.TestCase):
                 "--agent", "agy:gemini", "--model", "custom-alias", "review this",
             ])
             self.assertEqual(rc, 0)
-            self.assertEqual(logged_runs[-1]["family"], "gemini")
+            self.assertEqual(logged_runs[-1]["family"], "unknown")
+            self.assertEqual(logged_runs[-1]["same_family"], "unknown")
             self.assertEqual(logged_attempts[-1][1]["model"], "custom-alias")
 
             logged_runs.clear()
@@ -872,6 +874,70 @@ class TestSharedLimits(unittest.TestCase):
             ])
             self.assertEqual(rc4, 0)
             self.assertEqual(launched, ["direct:gpt"])
+
+    def test_used_line_and_telemetry_disclose_family_same_family_and_from_unknown(self):
+        import contextlib, io
+        logged_runs: list[dict] = []
+
+        def run_case(argv, conf, pi_mod=("anthropic/claude-opus-5-5", "settings.json defaultModel (mtime 2026-12-30 21:00)")):
+            err = io.StringIO()
+            out = io.StringIO()
+            with (
+                unittest.mock.patch.object(oa_state, "read_conf", return_value=conf),
+                unittest.mock.patch.object(oa_commands, "pi_model", return_value=pi_mod),
+                unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+                unittest.mock.patch.object(oa_runner, "run_one", return_value=("ok", "LGTM")),
+                unittest.mock.patch.object(oa_telemetry, "_log_attempt"),
+                unittest.mock.patch.object(oa_telemetry, "_log_outside_run", side_effect=lambda **kw: logged_runs.append(kw)),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = oa_commands.main(argv)
+            return rc, err.getvalue()
+
+        # direct:pi running Claude when caller is claude -> same_family=true, placed before source= and skipped=
+        rc1, err1 = run_case(
+            ["run", "--purpose", "review", "--from", "claude", "--agent", "direct:pi", "review"],
+            ["direct:pi"],
+        )
+        self.assertEqual(rc1, 0)
+        self.assertIn("family=claude same_family=true source=settings.json", err1)
+        self.assertEqual(logged_runs[-1]["same_family"], "true")
+        self.assertEqual(logged_runs[-1]["independent"], True)
+
+        # Cross-family run -> same_family=false
+        rc2, err2 = run_case(
+            ["run", "--purpose", "review", "--from", "claude", "--agent", "agy:gemini", "review"],
+            ["agy:gemini"],
+        )
+        self.assertEqual(rc2, 0)
+        self.assertIn("family=gemini same_family=false skipped=-", err2)
+        self.assertEqual(logged_runs[-1]["same_family"], "false")
+
+        # --from unknown -> accepted and same_family=unknown
+        rc3, err3 = run_case(
+            ["run", "--purpose", "review", "--from", "unknown", "--agent", "direct:claude", "review"],
+            ["direct:claude"],
+        )
+        self.assertEqual(rc3, 0)
+        self.assertIn("family=claude same_family=unknown skipped=-", err3)
+        self.assertEqual(logged_runs[-1]["same_family"], "unknown")
+
+        # Shared-quota skip logs resolved_model so agy:gemini keeps its classifiable family
+        attempts: list[tuple[tuple, dict]] = []
+        with (
+            unittest.mock.patch.object(oa_state, "read_conf", return_value=["direct:pi", "agy:gemini"]),
+            unittest.mock.patch.object(oa_commands, "pi_model", return_value=("antigravity/gemini-4-neon", "settings.json")),
+            unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+            unittest.mock.patch.object(oa_runner, "run_one", return_value=("rate_limit", "You've hit your usage limit. Try again in 2 days.")),
+            unittest.mock.patch.object(oa_telemetry, "_log_attempt", side_effect=lambda *a, **kw: attempts.append((a, kw))),
+        ):
+            rc4 = oa_commands.main(["run", "--purpose", "review", "--from", "claude", "review"])
+        self.assertEqual(rc4, 2)
+        skip_calls = [kw for a, kw in attempts if a[0] == "agy:gemini" and a[3] == "skipped"]
+        self.assertEqual(len(skip_calls), 1)
+        self.assertIsNotNone(skip_calls[0].get("model"))
+        self.assertEqual(oa_catalog.model_family(skip_calls[0]["model"]), "gemini")
 
 
 if __name__ == "__main__":

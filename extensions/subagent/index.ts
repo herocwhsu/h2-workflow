@@ -25,7 +25,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { formatModelLabel, pickModels } from "../lib/model-family.ts";
+import { formatModelLabel, modelFamily, pickModels } from "../lib/model-family.ts";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 import {
 	candidatesOf,
@@ -318,11 +318,14 @@ export default function (pi: ExtensionAPI) {
 					const isError = isFailedResult(result);
 					if (isError) {
 						const errorMsg = getResultOutput(result);
+						const stepLabels = results.map((r, idx) => `${idx + 1}. ${resultLabel(r)}`).join(" | ");
 						return {
 							content: [
 								{
 									type: "text",
-									text: truncateModelOutput(`Chain stopped at step ${i + 1} (${step.agent}): ${errorMsg}`),
+									text: truncateModelOutput(
+										`[chain: ${stepLabels}]\n\nChain stopped at step ${i + 1} (${step.agent}): ${errorMsg}`,
+									),
 								},
 							],
 							details: makeDetails("chain")(results),
@@ -330,11 +333,14 @@ export default function (pi: ExtensionAPI) {
 					}
 					previousOutput = getFinalOutput(result.messages);
 				}
+				const stepLabels = results.map((r, idx) => `${idx + 1}. ${resultLabel(r)}`).join(" | ");
 				return {
 					content: [
 						{
 							type: "text",
-							text: truncateModelOutput(getFinalOutput(results[results.length - 1].messages) || "(no output)"),
+							text: truncateModelOutput(
+								`[chain: ${stepLabels}]\n\n${getFinalOutput(results[results.length - 1].messages) || "(no output)"}`,
+							),
 						},
 					],
 					details: makeDetails("chain")(results),
@@ -428,6 +434,41 @@ export default function (pi: ExtensionAPI) {
 				});
 
 				const successCount = results.filter((r) => !isFailedResult(r)).length;
+				const crossWarnings: string[] = [];
+				const failedCross: string[] = [];
+				const sessionDefaultCross: string[] = [];
+				const unverifiedCross: string[] = [];
+				const familyCounts = new Map<string, number>();
+				for (let i = 0; i < results.length; i++) {
+					if (!resolvedTasks[i].agent?.crossFamily) continue;
+					if (isFailedResult(results[i])) {
+						failedCross.push(results[i].agent);
+						continue;
+					}
+					const finalPick = picks[i];
+					if (!finalPick?.model) sessionDefaultCross.push(results[i].agent);
+					const finalFam = finalPick?.model ? finalPick.family : modelFamily(dispatchDefaults.model);
+					if (finalFam === "other") {
+						unverifiedCross.push(results[i].agent);
+					} else {
+						familyCounts.set(finalFam, (familyCounts.get(finalFam) ?? 0) + 1);
+					}
+				}
+				if (failedCross.length > 0) {
+					crossWarnings.push(`cross-family member failed (${failedCross.join(", ")})`);
+				}
+				const dupFamilies = Array.from(familyCounts.entries())
+					.filter(([, count]) => count >= 2)
+					.map(([fam]) => fam);
+				if (dupFamilies.length > 0) {
+					crossWarnings.push(`cross-family degraded: same model family (${dupFamilies.join(", ")})`);
+				}
+				if (unverifiedCross.length > 0) {
+					crossWarnings.push(`cross-family diversity unverified (${unverifiedCross.join(", ")})`);
+				}
+				if (sessionDefaultCross.length > 0) {
+					crossWarnings.push(`cross-family task on session default (${sessionDefaultCross.join(", ")})`);
+				}
 				const summaries = results.map((r) => {
 					const output = truncateParallelOutput(getResultOutput(r));
 					const status =
@@ -436,11 +477,15 @@ export default function (pi: ExtensionAPI) {
 							: r.status;
 					return `### [${resultLabel(r)}] ${status}\n\n${output}`;
 				});
+				const header =
+					crossWarnings.length > 0
+						? `Parallel: ${successCount}/${results.length} succeeded\nWARNING: ${crossWarnings.join("; ")}`
+						: `Parallel: ${successCount}/${results.length} succeeded`;
 				return {
 					content: [
 						{
 							type: "text",
-							text: `Parallel: ${successCount}/${results.length} succeeded\n\n${summaries.join("\n\n---\n\n")}`,
+							text: `${header}\n\n${summaries.join("\n\n---\n\n")}`,
 						},
 					],
 					details: makeDetails("parallel")(results),

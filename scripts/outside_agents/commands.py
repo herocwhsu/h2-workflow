@@ -26,12 +26,13 @@ from .catalog import (
     AGENT_ALIASES,
     DEFAULT_ORDER,
     EFFORTS,
-    FAMILIES,
     FAMILY_ALIASES,
     FAMILY_CHOICES,
+    FROM_FAMILIES,
     KINDS,
     MIN_TIMEOUT,
     MODEL_RE,
+    MULTI_FAMILY_AGENTS,
     RUNNERS,
     TIERS,
     ModelsError,
@@ -45,9 +46,6 @@ from .catalog import (
 from .classify import TOOL_DENIAL_RE, apply_rubric, error_reason
 from .common import UTC, _now, _say
 from .state import AUTH_DEMOTE, ConfError, order_candidates
-
-_MULTI_FAMILY_AGENTS = frozenset({"direct:pi", "agy:gemini"})
-
 
 def cmd_run(a: argparse.Namespace) -> int:
     if getattr(a, "rubric", False) and a.purpose != "review":
@@ -114,7 +112,7 @@ def cmd_run(a: argparse.Namespace) -> int:
 
         def _matches_family(c: str) -> bool:
             if model:
-                return c in _MULTI_FAMILY_AGENTS or KINDS[c].family == family
+                return c in MULTI_FAMILY_AGENTS or KINDS[c].family == family
             return (model_family(pi_resolved or "") if c == "direct:pi" else KINDS[c].family) == family
 
         pool = [c for c in conf if _matches_family(c)]
@@ -147,7 +145,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         fam_overrides["direct:pi"] = model_family(pi_resolved or "")
     if model and mf != "unknown":
         for c in conf:
-            if c in _MULTI_FAMILY_AGENTS:
+            if c in MULTI_FAMILY_AGENTS:
                 fam_overrides[c] = mf
     order, skipped = order_candidates(conf, loaded, now, a.purpose, a.from_, blocked=state._blocked(conf, pi_resolved), quota=quotas, families=fam_overrides)
     notes = [f"{n}({why})" for n, why in capability_skipped + skipped]
@@ -163,6 +161,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     env = dict(os.environ)
     limited: set[str] = set()
     for name in order:
+        resolved_model = pi_resolved if name == 'direct:pi' else model or model_for(name, a.purpose, tier)
         if f"group:{group_for(name)}" in limited:
             notes.append(f"{name}(rate_limit, shared quota)")
             telemetry._log_attempt(
@@ -173,10 +172,9 @@ def cmd_run(a: argparse.Namespace) -> int:
                 0,
                 "shared quota rate limited",
                 cwd=a.cwd,
-                model=model,
+                model=resolved_model,
             )
             continue
-        resolved_model = pi_resolved if name == 'direct:pi' else model or model_for(name, a.purpose, tier)
         if resolved_model is None and name == 'direct:pi':
             notes.append(f'{name}(precheck: no default model (set one with /model or pass --model))')
             continue
@@ -244,19 +242,39 @@ def cmd_run(a: argparse.Namespace) -> int:
                 fresh["last_used"][name] = ts
 
             state.update_state(_record_success)
-            used = (
-                f"used={name}{f' tier={tier or chr(45)}' if name == 'direct:pi' else (f' tier={tier}' if tier else '')}{f' model={resolved_model}' if resolved_model else ''}{f' source={pi_source}' if name == 'direct:pi' else ''} skipped={','.join(notes) or '-'}"
-            )
             # Owner decision 2026-10-20: a fresh context makes a reviewer independent,
-            # whatever its model family.
+            # whatever its model family. Keep independent=True and disclose family/same_family separately.
             run_fam = model_family(resolved_model) if resolved_model else "unknown"
+            resolved_fam = (
+                run_fam
+                if run_fam != "unknown"
+                else ("unknown" if name in MULTI_FAMILY_AGENTS else KINDS[name].family)
+            )
+            if a.from_ == "unknown" or resolved_fam == "unknown":
+                same_family = "unknown"
+            else:
+                same_family = "true" if resolved_fam == a.from_ else "false"
+            used_parts = [f"used={name}"]
+            if name == "direct:pi":
+                used_parts.append(f"tier={tier or '-'}")
+            elif tier:
+                used_parts.append(f"tier={tier}")
+            if resolved_model:
+                used_parts.append(f"model={resolved_model}")
+            used_parts.append(f"family={resolved_fam}")
+            used_parts.append(f"same_family={same_family}")
+            if name == "direct:pi" and pi_source:
+                used_parts.append(f"source={pi_source}")
+            used_parts.append(f"skipped={','.join(notes) or '-'}")
+            used = " ".join(used_parts)
             telemetry._log_outside_run(
                 name=name,
-                family=run_fam if run_fam != "unknown" else KINDS[name].family,
+                family=resolved_fam,
                 purpose=a.purpose,
                 caller_family=a.from_,
                 exit_code=0,
                 independent=True,
+                same_family=same_family,
                 cwd=a.cwd,
                 model=resolved_model,
                 **({'model_source': pi_source} if name == 'direct:pi' else {}),
@@ -563,7 +581,7 @@ def main(argv: list[str]) -> int:
     sub = p.add_subparsers(dest="cmd", required=True, parser_class=_Parser)
     r = sub.add_parser("run")
     r.add_argument("--purpose", choices=("delegate", "review", "investigate"), required=True)
-    r.add_argument("--from", dest="from_", choices=FAMILIES, required=True)
+    r.add_argument("--from", dest="from_", choices=FROM_FAMILIES, required=True)
     r.add_argument(
         "--timeout",
         type=_positive_int,

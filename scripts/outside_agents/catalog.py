@@ -40,8 +40,10 @@ DEFAULT_ORDER = [
     "direct:pi",
 ]
 FAMILIES = ("claude", "openai", "gemini")
+FROM_FAMILIES = (*FAMILIES, "unknown")
 FAMILY_CHOICES = ("claude", "gpt", "openai", "gemini")
 FAMILY_ALIASES = {"claude": "claude", "gpt": "openai", "openai": "openai", "gemini": "gemini"}
+MULTI_FAMILY_AGENTS = frozenset({"direct:pi", "agy:gemini"})
 AGENT_ALIASES: dict[str, str] = {
     "kiro-claude": "kiro-cli:claude",
     "kiro-codex": "kiro-cli:gpt",

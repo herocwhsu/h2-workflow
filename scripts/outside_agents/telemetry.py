@@ -10,7 +10,7 @@ from typing import Any
 
 from outside_agent_sandbox import _repo_root
 
-from .catalog import KINDS, model_family
+from .catalog import KINDS, MULTI_FAMILY_AGENTS, model_family
 from .common import UTC
 from .state import runtime_dir
 
@@ -67,6 +67,7 @@ def _log_outside_run(
     cwd: str | None = None,
     model: str | None = None,
     model_source: str | None = None,
+    same_family: str | None = None,
 ) -> None:
     """Log outside agent run to runtime state and repo telemetry."""
     ts = datetime.now(UTC).isoformat()
@@ -83,6 +84,8 @@ def _log_outside_run(
         "repo": repo_root,
         "session_id": _session_id(),
     }
+    if same_family is not None:
+        entry["same_family"] = same_family
     if model:
         entry["model"] = model
     if model_source:
@@ -122,11 +125,12 @@ def _log_attempt(
 ) -> None:
     """Record one attempt (any result) in the runtime state log. Never raises."""
     fam = model_family(model) if model else "unknown"
+    resolved_fam = fam if fam != "unknown" else ("unknown" if name in MULTI_FAMILY_AGENTS else KINDS[name].family)
     entry: dict[str, Any] = {
         "timestamp": datetime.now(UTC).isoformat(),
         "attempt": True,
         "agent": name,
-        "family": fam if fam != "unknown" else KINDS[name].family,
+        "family": resolved_fam,
         "purpose": purpose,
         "caller_family": caller_family,
         "result": result,

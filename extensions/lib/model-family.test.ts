@@ -87,7 +87,15 @@ test("formatModelLabel names the agent, model, family and caveats", () => {
 	);
 	assert.equal(
 		formatModelLabel("scout", { model: undefined, family: "other", fallback: true, collision: false }, "anthropic/claude-opus-5-5"),
+		"scout → anthropic/claude-opus-5-5 [claude, session default, fallback]",
+	);
+	assert.equal(
+		formatModelLabel("scout", { model: undefined, family: "other", fallback: false, collision: false }, "anthropic/claude-opus-5-5"),
 		"scout → anthropic/claude-opus-5-5 [claude, session default]",
+	);
+	assert.equal(
+		formatModelLabel("reviewer-spec", { model: "anthropic/claude-opus-5-5", family: "claude", fallback: false, collision: false, sameAsSession: true }),
+		"reviewer-spec → anthropic/claude-opus-5-5 [claude, same family as session]",
 	);
 });
 
