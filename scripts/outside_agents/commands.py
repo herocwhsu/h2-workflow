@@ -46,6 +46,9 @@ from .classify import TOOL_DENIAL_RE, apply_rubric, error_reason
 from .common import UTC, _now, _say
 from .state import AUTH_DEMOTE, ConfError, order_candidates
 
+_MULTI_FAMILY_AGENTS = frozenset({"direct:pi", "agy:gemini"})
+
+
 def cmd_run(a: argparse.Namespace) -> int:
     if getattr(a, "rubric", False) and a.purpose != "review":
         _say("--rubric is only supported when --purpose is review")
@@ -85,28 +88,40 @@ def cmd_run(a: argparse.Namespace) -> int:
     family_raw = getattr(a, "family", None)
     family = FAMILY_ALIASES[family_raw] if family_raw else None
     if runner:
-        if runner == "kiro-acp":
+        if runner == "kiro-acp" and not getattr(a, "agent", None):
             pool = [k for k in KINDS if KINDS[k].runner == "kiro-acp"]
         else:
             pool = [c for c in conf if KINDS[c].runner == runner]
         if not pool:
-            _say(f"--runner {runner} has no enabled candidates in {state.conf_path()}")
+            if getattr(a, "agent", None):
+                _say(f"--agent {conf[0]} does not match --runner {runner}")
+            else:
+                _say(f"--runner {runner} has no enabled candidates in {state.conf_path()}")
             return 2
         conf = pool
     model = a.model
     pi_resolved, pi_source = (model, '--model') if model else pi_model()
-    if family:
-        pool = [c for c in conf if (model_family(pi_resolved or '') if c == 'direct:pi' else KINDS[c].family) == family]
-        if not pool:
-            _say(f"--family {family_raw} has no matching candidates")
-            return 2
-        conf = pool
-    if a.model and not getattr(a, "agent", None) and not runner:
+    if model and not getattr(a, "agent", None) and not runner:
         # Backward compatibility: bare --model without --runner/--agent targets agy.
         if "agy:gemini" not in conf:
             _say(f"--model needs agy:gemini in {state.conf_path()} (or pass --runner)")
             return 2
         conf = ["agy:gemini"]
+    if family:
+        if model and model_family(model) != family:
+            _say(f"--model {model!r} does not match --family {family_raw}")
+            return 2
+
+        def _matches_family(c: str) -> bool:
+            if model:
+                return c in _MULTI_FAMILY_AGENTS or KINDS[c].family == family
+            return (model_family(pi_resolved or "") if c == "direct:pi" else KINDS[c].family) == family
+
+        pool = [c for c in conf if _matches_family(c)]
+        if not pool:
+            _say(f"--family {family_raw} has no matching candidates")
+            return 2
+        conf = pool
     if not model:
         try:
             load_models()
@@ -126,7 +141,15 @@ def cmd_run(a: argparse.Namespace) -> int:
         entry = groups.get(group_for(name))
         if isinstance(entry, dict) and type(entry.get('band')) is int and entry['band'] in (0, 1, 2) and type(entry.get('bucket')) is int and 0 <= entry['bucket'] <= 9:
             quotas[name] = (entry['band'], entry['bucket'])
-    order, skipped = order_candidates(conf, loaded, now, a.purpose, a.from_, blocked=state._blocked(conf, pi_resolved), quota=quotas, families={'direct:pi': model_family(pi_resolved or '')})
+    mf = model_family(model) if model else "unknown"
+    fam_overrides: dict[str, str] = {}
+    if "direct:pi" in conf:
+        fam_overrides["direct:pi"] = model_family(pi_resolved or "")
+    if model and mf != "unknown":
+        for c in conf:
+            if c in _MULTI_FAMILY_AGENTS:
+                fam_overrides[c] = mf
+    order, skipped = order_candidates(conf, loaded, now, a.purpose, a.from_, blocked=state._blocked(conf, pi_resolved), quota=quotas, families=fam_overrides)
     notes = [f"{n}({why})" for n, why in capability_skipped + skipped]
     if not order:
         reset = state._earliest_reset(conf, pi_resolved) or "n/a"

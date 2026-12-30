@@ -119,7 +119,10 @@ const SubagentParams = Type.Object({
 	chain: Type.Optional(Type.Array(ChainItem, { description: "Array of {agent, task} for sequential execution" })),
 	agentScope: Type.Optional(AgentScopeSchema),
 	confirmProjectAgents: Type.Optional(
-		Type.Boolean({ description: "Prompt before running project-local agents. Default: true.", default: true }),
+		Type.Boolean({
+			description: "Deprecated compatibility flag; untrusted project-local agents always require project trust or interactive UI confirmation.",
+			default: true,
+		}),
 	),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
 });
@@ -188,7 +191,6 @@ export default function (pi: ExtensionAPI) {
 			};
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			const agents = discovery.agents;
-			const confirmProjectAgents = params.confirmProjectAgents ?? true;
 
 			const hasChain = (params.chain?.length ?? 0) > 0;
 			const hasTasks = (params.tasks?.length ?? 0) > 0;
@@ -224,7 +226,7 @@ export default function (pi: ExtensionAPI) {
 			);
 			const resolvedSingle = params.agent ? resolveAgent(ctx.cwd, agentScope, params.agent, params.cwd) : undefined;
 
-			if ((agentScope === "project" || agentScope === "both") && confirmProjectAgents && ctx.hasUI) {
+			if (agentScope === "project" || agentScope === "both") {
 				let selectedAgents: ResolvedAgent[] = [];
 				if (hasChain) selectedAgents = resolvedChain;
 				else if (hasTasks) selectedAgents = resolvedTasks;
@@ -236,16 +238,35 @@ export default function (pi: ExtensionAPI) {
 					}
 				}
 
+				const realpathSafe = (p: string): string | undefined => {
+					try {
+						return fs.realpathSync(p);
+					} catch {
+						return undefined;
+					}
+				};
 				const trustedProjectAgentsDir =
-					ctx.isProjectTrusted() && discovery.projectAgentsDir
-						? fs.realpathSync(discovery.projectAgentsDir)
+					Boolean(ctx.isProjectTrusted?.()) && discovery.projectAgentsDir
+						? realpathSafe(discovery.projectAgentsDir)
 						: undefined;
-				const projectAgentsRequested = Array.from(projectAgentsByPath.values()).filter(
-					(agent) =>
-						!trustedProjectAgentsDir || fs.realpathSync(path.dirname(agent.filePath)) !== trustedProjectAgentsDir,
-				);
+				const projectAgentsRequested = Array.from(projectAgentsByPath.values()).filter((agent) => {
+					const agentDirReal = realpathSafe(path.dirname(agent.filePath));
+					return !trustedProjectAgentsDir || !agentDirReal || agentDirReal !== trustedProjectAgentsDir;
+				});
 				if (projectAgentsRequested.length > 0) {
 					const sources = projectAgentsRequested.map((agent) => `- ${agent.name}: ${agent.filePath}`).join("\n");
+					const mode = hasChain ? "chain" : hasTasks ? "parallel" : "single";
+					if (!ctx.hasUI) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Refused: untrusted project-local agents cannot run without interactive UI confirmation:\n${sources}`,
+								},
+							],
+							details: makeDetails(mode, true)([]),
+						};
+					}
 					const ok = await ctx.ui.confirm(
 						"Run project-local agents?",
 						`Sources:\n${sources}\n\nProject agents are repo-controlled. Only continue for trusted repositories.`,
@@ -253,7 +274,7 @@ export default function (pi: ExtensionAPI) {
 					if (!ok) {
 						return {
 							content: [{ type: "text", text: "Canceled: project-local agents not approved." }],
-							details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single")([]),
+							details: makeDetails(mode)([]),
 						};
 					}
 				}

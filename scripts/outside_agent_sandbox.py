@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import agentfs
@@ -110,7 +111,10 @@ def sandbox_profile(root: Path, chain: list[str] | None = None) -> str:
         rules.append(f'(deny file-write* (regex #"^{esc}/(.*/)?(\\.env[^/]*|\\.git|\\.husky|\\.pi)(/.*)?$"))')
         for gd in _git_dirs(Path(real)):
             rules.append(f"(deny file-write* (subpath {_sbpl_quote(gd)}))")
-    for pp in _pi_protected_paths():
+    protected, ancestors = _pi_protected_rules()
+    for anc in ancestors:
+        rules.append(f"(deny file-write* (literal {_sbpl_quote(anc)}))")
+    for pp in protected:
         rules.append(f"(deny file-write* (subpath {_sbpl_quote(pp)}))")
     return "".join(rules)
 
@@ -191,11 +195,106 @@ def _outermost_repo_root(cwd: str | None) -> str | None:
     return chain[-1] if chain else None
 
 
-def _pi_protected_paths() -> list[str]:
-    """Pi config that decides what later agents may do; a sandboxed agent must not rewrite it."""
+def _raw_pi_protected_targets() -> list[Path]:
     base = agentfs.agent_dir()
-    paths = [base / name for name in ("agents", "extensions")]
-    paths += [Path.home() / ".gitconfig", Path.home() / ".config" / "git"]
-    return [os.path.realpath(x) for x in paths]
+    raw_paths = [
+        base / "agents",
+        base / "extensions",
+        base / "bin",
+        base / "host-local.json",
+        base / "host-local.json.lock",
+        base / "outside-agents.conf",
+        Path.home() / ".agent-skills-setup" / "outside-agents.conf",
+        Path.home() / ".gitconfig",
+        Path.home() / ".config" / "git",
+    ]
+    override_dir = os.environ.get("OUTSIDE_AGENT_DIR")
+    if override_dir:
+        raw_paths.append(Path(override_dir) / "outside-agents.conf")
+    return raw_paths
+
+
+def _walk_protected_target(target: Path, protected: list[str], ancestors: list[str]) -> None:
+    """Walk path components and every symlink hop (bounded) so intermediate links and targets stay protected."""
+    def add_unique(dst: list[str], p: str) -> None:
+        if p and p not in dst:
+            dst.append(p)
+
+    raw = os.path.abspath(os.path.expanduser(str(target)))
+    add_unique(protected, os.path.normpath(raw))
+
+    def walk(path_str: str, hops_left: int) -> None:
+        parts = Path(os.path.normpath(path_str)).parts
+        if not parts:
+            return
+        cur = parts[0]
+        for i, part in enumerate(parts[1:], start=1):
+            is_last = i == len(parts) - 1
+            nxt = os.path.join(cur, part)
+            if is_last:
+                add_unique(protected, nxt)
+                if os.path.islink(nxt) and hops_left > 0:
+                    link_target = os.readlink(nxt)
+                    resolved_next = (
+                        link_target if os.path.isabs(link_target) else os.path.normpath(os.path.join(cur, link_target))
+                    )
+                    walk(resolved_next, hops_left - 1)
+                    return
+                add_unique(protected, os.path.realpath(nxt))
+                return
+            if os.path.islink(nxt):
+                add_unique(ancestors, nxt)
+                remaining = parts[i + 1 :]
+                add_unique(protected, os.path.join(nxt, *remaining))
+                if hops_left > 0:
+                    link_target = os.readlink(nxt)
+                    resolved_dir = (
+                        link_target if os.path.isabs(link_target) else os.path.normpath(os.path.join(cur, link_target))
+                    )
+                    walk(os.path.join(resolved_dir, *remaining), hops_left - 1)
+                    return
+            # Literal-deny missing ancestors too so a sandboxed process cannot symlink or mv a prepared dir into place.
+            add_unique(ancestors, nxt)
+            cur = nxt
+
+    walk(raw, 40)
+
+
+def _ancestor_stop_set() -> set[str]:
+    real_tmp = Path(os.path.realpath(tempfile.gettempdir()))
+    real_home = Path(os.path.realpath(Path.home()))
+    stop = {
+        "/",
+        os.path.realpath("/"),
+        os.path.abspath(str(Path.home())),
+        str(real_home),
+        str(real_tmp),
+        "/tmp",
+        "/private",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/Users",
+    }
+    stop.update(str(p) for p in real_tmp.parents)
+    stop.update(str(p) for p in real_home.parents)
+    return stop
+
+
+def _pi_protected_rules() -> tuple[list[str], list[str]]:
+    """Return (subpath_protected, literal_denied_existing_ancestors) for all Pi/outside-agent config and bin paths."""
+    protected: list[str] = []
+    raw_ancestors: list[str] = []
+    for p in _raw_pi_protected_targets():
+        _walk_protected_target(p, protected, raw_ancestors)
+    stop = _ancestor_stop_set()
+    ancestors = [a for a in raw_ancestors if a not in stop]
+    return protected, ancestors
+
+
+def _pi_protected_paths() -> list[str]:
+    """Pi/outside-agent config and bin paths that decide what later agents may do; never writable in sandbox."""
+    protected, _ = _pi_protected_rules()
+    return protected
 
 

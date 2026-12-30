@@ -107,13 +107,24 @@ function setupSubagentTool() {
 	return execute!;
 }
 
-function makeCtx(cwd: string, models: Array<{ provider: string; id: string }>) {
+function makeCtx(
+	cwd: string,
+	models: Array<{ provider: string; id: string }>,
+	opts: { hasUI?: boolean; trusted?: boolean; confirmResult?: boolean; onConfirm?: () => void } = {},
+) {
 	return {
 		cwd,
-		hasUI: false,
+		hasUI: opts.hasUI ?? false,
+		isProjectTrusted: () => opts.trusted ?? false,
 		model: models[0],
 		modelRegistry: { getAvailable: () => models },
-		ui: { confirm: async () => true, notify: () => {} },
+		ui: {
+			confirm: async () => {
+				opts.onConfirm?.();
+				return opts.confirmResult ?? true;
+			},
+			notify: () => {},
+		},
 	};
 }
 
@@ -220,6 +231,121 @@ test("subagent dispatch: UTF-8 streaming, retry on overload, no retry after tool
 		assert.equal(parRes.details.results.length, 2);
 		assert.equal(parRes.details.results[0].status, "completed");
 		assert.equal(parRes.details.results[1].status, "failed");
+	} finally {
+		process.env = savedEnv;
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("headless subagent refuses untrusted project-local agents across modes and cannot be bypassed via confirmProjectAgents=false", async () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-trust-"));
+	const agentDir = path.join(tmp, "agent");
+	const workDir = path.join(tmp, "repo-a");
+	const otherDir = path.join(tmp, "repo-b");
+	fs.mkdirSync(agentDir, { recursive: true });
+	fs.mkdirSync(workDir, { recursive: true });
+	fs.mkdirSync(otherDir, { recursive: true });
+	const { binPath, logPath } = makeFakePi(tmp);
+
+	const models = [{ provider: "prov", id: "healthy" }];
+	const stateDir = path.join(agentDir, "state");
+	fs.mkdirSync(stateDir, { recursive: true });
+	fs.writeFileSync(
+		path.join(stateDir, "host-models.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			probedAt: new Date().toISOString(),
+			inventory: "prov/healthy",
+			usable: ["prov/healthy"],
+			unusable: {},
+		}),
+		"utf8",
+	);
+
+	writeAgent(agentDir, "user-worker", "model: prov/healthy\ntools: read");
+	writeAgent(path.join(workDir, ".pi"), "proj-worker", "model: prov/healthy\ntools: read");
+	writeAgent(path.join(otherDir, ".pi"), "other-worker", "model: prov/healthy\ntools: read");
+
+	const savedEnv = { ...process.env };
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	process.env.H2_LIMITS_FILE = path.join(stateDir, "limits.json");
+	process.env.H2_WORKFLOW_DISABLE_QUOTA = "1";
+	process.env.H2_SUBAGENT_PI_BIN = binPath;
+	process.env.FAKE_PI_LOG = logPath;
+
+	try {
+		const execTool = setupSubagentTool();
+		const spawnCount = () =>
+			fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).length : 0;
+
+		const untrustedHeadless = makeCtx(workDir, models, { hasUI: false, trusted: false });
+		for (const params of [
+			{ agent: "proj-worker", task: "hi", agentScope: "both" },
+			{ agent: "proj-worker", task: "hi", agentScope: "both", confirmProjectAgents: false },
+			{ tasks: [{ agent: "proj-worker", task: "hi" }], agentScope: "both" },
+			{ chain: [{ agent: "proj-worker", task: "hi" }], agentScope: "project", confirmProjectAgents: false },
+		]) {
+			const res = await execTool("refuse", params, undefined, undefined, untrustedHeadless);
+			assert.equal(res.details.isError, true, `expected error for ${JSON.stringify(params)}`);
+			assert.match(res.content[0]?.text ?? "", /proj-worker/);
+			assert.match(res.content[0]?.text ?? "", /proj-worker\.md/);
+			assert.equal(spawnCount(), 0, "must not spawn child process when project agent is untrusted");
+		}
+
+		// With UI, LLM-supplied confirmProjectAgents=false must still trigger user confirmation.
+		let prompted = 0;
+		const untrustedUiDeny = makeCtx(workDir, models, {
+			hasUI: true,
+			trusted: false,
+			confirmResult: false,
+			onConfirm: () => {
+				prompted += 1;
+			},
+		});
+		const uiDenied = await execTool(
+			"ui-deny",
+			{ agent: "proj-worker", task: "hi", agentScope: "both", confirmProjectAgents: false },
+			undefined,
+			undefined,
+			untrustedUiDeny,
+		);
+		assert.equal(prompted, 1, "untrusted project agent must still prompt user even if confirmProjectAgents=false");
+		assert.equal(spawnCount(), 0);
+		assert.match(uiDenied.content[0]?.text ?? "", /Canceled/);
+
+		// Trusted session dir runs its own project agent headlessly, but NOT another repo's project agent via cwd.
+		const trustedHeadless = makeCtx(workDir, models, { hasUI: false, trusted: true });
+		const trustedRes = await execTool(
+			"trusted-ok",
+			{ agent: "proj-worker", task: "hello", agentScope: "both" },
+			undefined,
+			undefined,
+			trustedHeadless,
+		);
+		assert.equal(trustedRes.details.isError, false);
+		assert.equal(spawnCount(), 1);
+
+		const crossRepoRes = await execTool(
+			"cross-repo",
+			{ agent: "other-worker", task: "hello", agentScope: "both", cwd: otherDir },
+			undefined,
+			undefined,
+			trustedHeadless,
+		);
+		assert.equal(crossRepoRes.details.isError, true);
+		assert.match(crossRepoRes.content[0]?.text ?? "", /other-worker/);
+		assert.equal(spawnCount(), 1, "session trust must not authorize another repo's project agent");
+
+		// User-scope agents stay unaffected in headless untrusted sessions.
+		const userRes = await execTool(
+			"user-ok",
+			{ agent: "user-worker", task: "hello", agentScope: "both" },
+			undefined,
+			undefined,
+			untrustedHeadless,
+		);
+		assert.equal(userRes.details.isError, false);
+		assert.equal(spawnCount(), 2);
 	} finally {
 		process.env = savedEnv;
 		fs.rmSync(tmp, { recursive: true, force: true });

@@ -760,6 +760,119 @@ class TestSharedLimits(unittest.TestCase):
             self.assertIn(name, final["auth"], f"lost auth update for {name}")
             self.assertIn(name, final["last_used"], f"lost last_used update for {name}")
 
+    def test_contradictory_agent_and_runner_kiro_acp_is_rejected(self):
+        with (
+            unittest.mock.patch.object(oa_state, "read_conf", return_value=["direct:claude", "agy:gemini"]),
+            unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+            unittest.mock.patch.object(oa_runner, "run_one", return_value=("ok", "should not run")) as mock_run,
+            unittest.mock.patch.object(oa_telemetry, "_log_attempt"),
+            unittest.mock.patch.object(oa_telemetry, "_log_outside_run"),
+        ):
+            rc = oa_commands.main([
+                "run", "--purpose", "review", "--from", "gemini",
+                "--agent", "direct:claude", "--runner", "kiro-acp", "review diff",
+            ])
+        self.assertEqual(rc, 2)
+        mock_run.assert_not_called()
+
+    def test_explicit_model_is_checked_against_family_and_used_for_ordering(self):
+        captured_families = {}
+
+        def fake_order(conf, loaded, now, purpose, from_, **kw):
+            captured_families.clear()
+            captured_families.update(kw.get("families") or {})
+            return list(conf), []
+
+        with (
+            unittest.mock.patch.object(oa_state, "read_conf", return_value=["agy:gemini", "direct:claude"]),
+            unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+            unittest.mock.patch.object(oa_runner, "run_one", return_value=("ok", "LGTM")) as mock_run,
+            unittest.mock.patch.object(oa_commands, "order_candidates", side_effect=fake_order),
+            unittest.mock.patch.object(oa_telemetry, "_log_attempt"),
+            unittest.mock.patch.object(oa_telemetry, "_log_outside_run"),
+        ):
+            # Mismatch: agy:gemini running Claude model with --family gemini -> exit 2
+            rc_bad = oa_commands.main([
+                "run", "--purpose", "review", "--from", "openai",
+                "--agent", "agy:gemini", "--model", "claude-opus-5-5", "--family", "gemini", "review",
+            ])
+            self.assertEqual(rc_bad, 2)
+            mock_run.assert_not_called()
+
+            # Unknown model family with --family -> exit 2
+            rc_unk = oa_commands.main([
+                "run", "--purpose", "review", "--from", "openai",
+                "--agent", "agy:gemini", "--model", "custom-mystery-1", "--family", "gemini", "review",
+            ])
+            self.assertEqual(rc_unk, 2)
+            mock_run.assert_not_called()
+
+            # Matching explicit model family -> runs and passes claude override to order_candidates
+            rc_ok = oa_commands.main([
+                "run", "--purpose", "review", "--from", "openai",
+                "--agent", "agy:gemini", "--model", "claude-opus-5-5", "--family", "claude", "review",
+            ])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(captured_families.get("agy:gemini"), "claude")
+
+            # Bare --model (targets agy:gemini) checked against --family
+            rc_bare_bad = oa_commands.main([
+                "run", "--purpose", "review", "--from", "openai",
+                "--model", "claude-opus-5-5", "--family", "gemini", "review",
+            ])
+            self.assertEqual(rc_bare_bad, 2)
+            rc_bare_ok = oa_commands.main([
+                "run", "--purpose", "review", "--from", "openai",
+                "--model", "claude-opus-5-5", "--family", "claude", "review",
+            ])
+            self.assertEqual(rc_bare_ok, 0)
+
+    def test_explicit_model_with_runner_and_family_excludes_incompatible_single_family_harnesses(self):
+        launched: list[str] = []
+
+        def fake_run(name, *args, **kw):
+            launched.append(name)
+            return ("ok", "LGTM")
+
+        with (
+            unittest.mock.patch.object(oa_state, "read_conf", return_value=["direct:gpt", "direct:claude"]),
+            unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+            unittest.mock.patch.object(oa_runner, "run_one", side_effect=fake_run),
+            unittest.mock.patch.object(oa_telemetry, "_log_attempt"),
+            unittest.mock.patch.object(oa_telemetry, "_log_outside_run"),
+        ):
+            rc1 = oa_commands.main([
+                "run", "--purpose", "review", "--from", "gemini",
+                "--runner", "direct", "--model", "claude-opus-5-5", "--family", "claude", "review",
+            ])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(launched, ["direct:claude"])
+
+            launched.clear()
+            rc2 = oa_commands.main([
+                "run", "--purpose", "review", "--from", "gemini",
+                "--runner", "direct", "--model", "gpt-6", "--family", "gpt", "review",
+            ])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(launched, ["direct:gpt"])
+
+            launched.clear()
+            rc3 = oa_commands.main([
+                "run", "--purpose", "review", "--from", "gemini",
+                "--agent", "direct:gpt", "--model", "claude-opus-5-5", "--family", "claude", "review",
+            ])
+            self.assertEqual(rc3, 2)
+            self.assertEqual(launched, [])
+
+            # Without --family, explicit --model must NOT relabel single-family harnesses in order_candidates.
+            launched.clear()
+            rc4 = oa_commands.main([
+                "run", "--purpose", "review", "--from", "claude",
+                "--runner", "direct", "--model", "gemini-2.5-pro", "review",
+            ])
+            self.assertEqual(rc4, 0)
+            self.assertEqual(launched, ["direct:gpt"])
+
 
 if __name__ == "__main__":
     unittest.main()

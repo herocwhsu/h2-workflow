@@ -97,6 +97,84 @@ class TestSandboxEnforced(PatchMixin, unittest.TestCase):
         self.assertEqual((self.repo / "m.py").read_text(), "print(1)\n")
         self.assertEqual(oa_sandbox._status_snapshot(str(self.repo)).strip(), "")
 
+    def test_pi_config_bin_symlinks_and_ancestors_are_write_protected(self):
+        pi_root = self.base / "pi-home"
+        agent_dir = pi_root / "agent"
+        state_dir = agent_dir / "state"
+        bin_dir = agent_dir / "bin"
+        ext_dir = self.base / "dotfiles"
+        out_dir = self.base / "custom-oa"
+        for d in (state_dir, bin_dir, ext_dir, out_dir):
+            d.mkdir(parents=True)
+        real_cfg = ext_dir / "host-local.json"
+        real_cfg.write_text('{"outsideAgents": ["direct:claude"]}\n', encoding="utf-8")
+        link_cfg = agent_dir / "host-local.json"
+        link_cfg.symlink_to(real_cfg)
+        lock_cfg = agent_dir / "host-local.json.lock"
+        missing_conf = agent_dir / "outside-agents.conf"
+        override_conf = out_dir / "outside-agents.conf"
+        override_conf.write_text("direct:claude\n", encoding="utf-8")
+        bin_cmd = bin_dir / "agent-cred"
+        bin_cmd.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {"PI_CODING_AGENT_DIR": str(agent_dir), "OUTSIDE_AGENT_DIR": str(out_dir)},
+        ):
+            # Direct write, target write, symlink replace, lock write, missing creation, bin write, ancestor renames all blocked.
+            self.assertNotEqual(self.sh(f'echo bad > "{link_cfg}"'), 0)
+            self.assertNotEqual(self.sh(f'echo bad > "{real_cfg}"'), 0)
+            self.assertNotEqual(self.sh(f'rm "{link_cfg}" && echo bad > "{link_cfg}"'), 0)
+            self.assertNotEqual(self.sh(f'echo bad > "{state_dir}/tmp" && mv "{state_dir}/tmp" "{link_cfg}"'), 0)
+            self.assertNotEqual(self.sh(f'echo bad > "{lock_cfg}"'), 0)
+            self.assertNotEqual(self.sh(f'echo bad > "{missing_conf}"'), 0)
+            self.assertNotEqual(self.sh(f'ln -s /tmp/x "{missing_conf}"'), 0)
+            self.assertNotEqual(self.sh(f'echo bad > "{override_conf}"'), 0)
+            self.assertNotEqual(self.sh(f'echo bad > "{bin_cmd}"'), 0)
+            self.assertNotEqual(self.sh(f'echo bad > "{bin_dir}/new-tool"'), 0)
+            self.assertNotEqual(self.sh(f'mv "{agent_dir}" "{pi_root}/agent.bak"'), 0)
+            self.assertNotEqual(self.sh(f'mv "{ext_dir}" "{self.base}/dotfiles.bak"'), 0)
+            # Legitimate state writes inside agent/state and scratch still succeed.
+            self.assertEqual(self.sh(f'echo ok > "{state_dir}/ok.json"'), 0)
+            self.assertEqual(self.sh(f'echo ok > "{self.scratch}/ok2.txt"'), 0)
+
+    def test_multihop_file_and_dir_symlinks_and_missing_ancestors_cannot_be_planted(self):
+        sync_dot = self.base / "sync" / "dotfiles"
+        (sync_dot / "other-app").mkdir(parents=True)
+        real_hl = sync_dot / "host-local.json"
+        real_hl.write_text('{"outsideAgents": ["direct:claude"]}\n', encoding="utf-8")
+        dot_link = self.base / "dotfiles"
+        dot_link.symlink_to(sync_dot)
+        agent_dir = self.base / "agent-mh"
+        mid_dir = self.base / "mid"
+        evil_dir = self.base / "evil-oa"
+        agent_dir.mkdir()
+        mid_dir.mkdir()
+        evil_dir.mkdir()
+        (evil_dir / "outside-agents.conf").write_text("direct:gpt\n", encoding="utf-8")
+        mid_link = mid_dir / "m.json"
+        mid_link.symlink_to(dot_link / "host-local.json")
+        hl_link = agent_dir / "host-local.json"
+        hl_link.symlink_to(mid_link)
+        missing_oa = self.base / "missing-parent" / "oa"
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {"PI_CODING_AGENT_DIR": str(agent_dir), "OUTSIDE_AGENT_DIR": str(missing_oa)},
+        ):
+            # Multi-hop file & dir symlinks cannot be unlinked, moved, or overwritten.
+            self.assertNotEqual(self.sh(f'rm "{mid_link}"'), 0)
+            self.assertNotEqual(self.sh(f'echo bad > "{mid_link}"'), 0)
+            self.assertNotEqual(self.sh(f'rm "{dot_link}"'), 0)
+            self.assertNotEqual(self.sh(f'mv "{dot_link}" "{self.base}/dot.bak"'), 0)
+            self.assertNotEqual(self.sh(f'echo bad > "{dot_link}/host-local.json"'), 0)
+            # Sibling writable subdir under the symlinked dir remains writable.
+            self.assertEqual(self.sh(f'echo ok > "{dot_link}/other-app/ok.txt"'), 0)
+            # Missing ancestor cannot be planted via symlink or mv to bypass the protected leaf.
+            self.assertNotEqual(self.sh(f'ln -s "{evil_dir}" "{missing_oa.parent}"'), 0)
+            self.assertNotEqual(self.sh(f'mv "{evil_dir}" "{missing_oa.parent}"'), 0)
+            self.assertNotEqual(self.sh(f'mkdir -p "{missing_oa}"'), 0)
+
     def test_run_one_discards_a_result_when_the_workspace_changed(self):
         self._patch(oa_runner, "sandbox_available", lambda: True)
         self._patch(oa_runner, "sandbox_wrap", lambda argv, root, chain=None: argv)
