@@ -950,6 +950,246 @@ class TestKiroGatewayLifecycle(unittest.TestCase):
                 else:
                     sys.modules[k] = old
 
+    def _init_update_git_pair(self, *, system_role_committed: bool = True):
+        """Create a real bare origin + cloned repo with pull.rebase=true and pre-patch pricing.py."""
+        origin = self.root / "origin.git"
+        repo = self.root / "repo"
+        subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(origin)], check=True)
+        subprocess.run(["git", "clone", "-q", str(origin), str(repo)], check=True)
+        for k, v in (("user.name", "Test"), ("user.email", "test@example.com"), ("pull.rebase", "true")):
+            subprocess.run(["git", "-C", str(repo), "config", k, v], check=True)
+
+        kiro = repo / "kiro"
+        kiro.mkdir(parents=True, exist_ok=True)
+        role_line = (
+            '    role: Literal["user", "assistant", "system", "developer"]  # normalize_message_roles() maps system/developer to user'
+            if system_role_committed
+            else '    role: Literal["user", "assistant"]'
+        )
+        (kiro / "models_anthropic.py").write_text(
+            "\n" * 184
+            + textwrap.dedent(
+                f"""\
+                    \"\"\"
+                        content: Message content (string or list of content blocks)
+                    \"\"\"
+
+                {role_line}
+                    content: Union[str, List[ContentBlock]]
+
+                    model_config = {{"extra": "allow"}}
+
+                # trailing section
+                """
+            )
+        )
+        (kiro / "responses_adapter.py").write_text(
+            "def _flatten_tool_namespaces(declarations):\n"
+            "    assistant_tool_calls: Dict[int, dict] = {}\n"
+        )
+        (kiro / "pricing.py").write_text(
+            textwrap.dedent(
+                """\
+                # pinned upstream pre-patch fixture (lines 1-13)
+                # 2
+                # 3
+                # 4
+                # 5
+                # 6
+                # 7
+                # 8
+                # 9
+                # 10
+                # 11
+                import json
+                import os
+                import pathlib
+                import re
+                from typing import Any, Optional
+
+                _EFFORT_SUFFIX_RE = re.compile(r"(?:-(?:l|m|h|xh|low|medium|high|xhigh)|:(?:low|medium|high|xhigh))$")
+
+                DEFAULT_PRICING_RULES: tuple[dict[str, Any], ...] = (
+                    {"match": "opus-5.5|opus-5-5", "matchType": "substring", "input": 4.0, "output": 20.0, "cacheRead": 0.2, "cacheWrite": 5.0},
+                    {"match": "opus-5|opus-4-6|opus-4.6", "matchType": "substring", "input": 4.0, "output": 20.0, "cacheRead": 0.2, "cacheWrite": 5.0},
+                    {"match": "sonnet", "matchType": "substring", "input": 3.0, "output": 15.0, "cacheRead": 0.3, "cacheWrite": 3.75},
+                    {"match": "haiku", "matchType": "substring", "input": 0.8, "output": 4.0, "cacheRead": 0.08, "cacheWrite": 1.0},
+                    {"match": "gpt-5|gpt-6", "matchType": "substring", "input": 2.0, "output": 10.0, "cacheRead": 0.2, "cacheWrite": 0.0},
+                    {"match": "^gemini-4-hydrogen$", "matchType": "baseRegex", "input": 1.5, "output": 7.5, "cacheRead": 0.075, "cacheWrite": 0.0},
+                    {"match": "^gemini-4-(?:argon|carbon|neon)$|^gemini-pro-orchestrator(?:$|[-@])", "matchType": "baseRegex", "input": 2.0, "output": 10.0, "cacheRead": 0.1, "cacheWrite": 0.0},
+                    {"match": "^gemini-3\\\\.(?:8|7|6)-flash$", "matchType": "baseRegex", "input": 0.75, "output": 3.75, "cacheRead": 0.075, "cacheWrite": 0.75},
+                    {"match": "^gemini-3\\\\.5-flash$", "matchType": "baseRegex", "input": 1.5, "output": 9.0, "cacheRead": 0.15, "cacheWrite": 1.5},
+                    {"match": "^gemini-3\\\\.1-pro", "matchType": "baseRegex", "input": 2.0, "output": 12.0, "cacheRead": 0.2, "cacheWrite": 2.0},
+                )
+
+
+                def load_pricing_rules(catalog_file: Optional[str] = None) -> tuple[dict[str, Any], ...]:
+                    p = catalog_file or os.getenv("PRICING_CATALOG_FILE")
+                    if p and pathlib.Path(p).is_file():
+                        data = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+                        if isinstance(data.get("pricing"), list):
+                            return tuple(data["pricing"])
+                    return DEFAULT_PRICING_RULES
+                """
+            )
+            + "\n" * 44
+            + textwrap.dedent(
+                """\
+                def estimate_cost_usd(
+                    model: str,
+                    input_tokens: int,
+                    output_tokens: int,
+                    cache_read: int = 0,
+                    cache_write: int = 0,
+                    catalog_file: Optional[str] = None,
+                ) -> float:
+                    if not (input_tokens or output_tokens or cache_read or cache_write):
+                        return 0.0
+
+                    m = (model or "").lower()
+                    base = _EFFORT_SUFFIX_RE.sub("", m.rsplit("/", 1)[-1])
+
+                    for rule in load_pricing_rules(catalog_file):
+                        pattern = str(rule.get("match") or "")
+                        return 0.0
+                    return 0.0
+                """
+            )
+        )
+        (kiro / "telemetry.py").write_text(
+            "def canonicalize_model_name(model: str) -> str:\n    return model\n"
+            "def _langfuse_response_ok(resp, use_otel):\n    return True\n"
+            "def _redact_error_window(text, limit):\n    return text\n"
+            "def _redact_error_name_values(text, head, value):\n    return text\n"
+        )
+        (repo / "README.md").write_text("initial\n")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "initial"], check=True)
+        subprocess.run(["git", "-C", str(repo), "push", "-q", "-u", "origin", "main"], check=True)
+        return origin, repo
+
+    def _run_cmd_update_real_git(self, repo: pathlib.Path):
+        (self.home / ".env.kiro-gateway").write_text("A=1\n")
+        return self._run_real_fix_guard(
+            f"""
+            require_docker() {{ :; }}
+            resolve_build_path() {{ :; }}
+            build_path() {{ echo "{repo}"; }}
+            render_env_file() {{ echo "A=1" > "$HOME/.env.kiro-gateway"; }}
+            build_image() {{ git -C "{repo}" rev-parse --short HEAD; }}
+            read_state() {{ git -C "{repo}" rev-parse --short HEAD; }}
+            image_exists() {{ return 0; }}
+            start_container() {{ :; }}
+            write_state() {{ :; }}
+            cmd_update
+            """,
+            {"SKIP_HEALTH_PROBE": "1"},
+        )
+
+    def test_update_succeeds_with_pull_rebase_and_tracked_patches_applied(self):
+        _origin, repo = self._init_update_git_pair()
+        pricing_patch = SCRIPT.parent / "patches" / "kiro-gateway-pricing.patch"
+        subprocess.run(["git", "-C", str(repo), "apply", str(pricing_patch)], check=True)
+
+        r = self._run_cmd_update_real_git(repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("def _strip_effort_suffixes(", (repo / "kiro" / "pricing.py").read_text())
+
+    def test_update_pulls_upstream_commit_of_tracked_patch_and_leaves_tree_clean(self):
+        origin, repo = self._init_update_git_pair()
+        pricing_patch = SCRIPT.parent / "patches" / "kiro-gateway-pricing.patch"
+        subprocess.run(["git", "-C", str(repo), "apply", str(pricing_patch)], check=True)
+
+        other = self.root / "other"
+        subprocess.run(["git", "clone", "-q", str(origin), str(other)], check=True)
+        for k, v in (("user.name", "Test"), ("user.email", "test@example.com")):
+            subprocess.run(["git", "-C", str(other), "config", k, v], check=True)
+        subprocess.run(["git", "-C", str(other), "apply", str(pricing_patch)], check=True)
+        subprocess.run(["git", "-C", str(other), "commit", "-aq", "-m", "commit pricing patch"], check=True)
+        subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "main"], check=True)
+        expected_head = subprocess.run(
+            ["git", "-C", str(other), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+        r = self._run_cmd_update_real_git(repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        actual_head = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        self.assertEqual(actual_head, expected_head)
+        status = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        self.assertEqual(status, "", "working tree should be clean once upstream commits the patch")
+        self.assertIn("Fix-guard: pricing suffix stripping and helium rule present.", r.stdout)
+
+    def test_update_does_not_revert_committed_patch_when_file_has_unrelated_edit(self):
+        origin, repo = self._init_update_git_pair(system_role_committed=True)
+        other = self.root / "other"
+        subprocess.run(["git", "clone", "-q", str(origin), str(other)], check=True)
+        for k, v in (("user.name", "Test"), ("user.email", "test@example.com")):
+            subprocess.run(["git", "-C", str(other), "config", k, v], check=True)
+        (other / "README.md").write_text("updated upstream\n")
+        subprocess.run(["git", "-C", str(other), "commit", "-aq", "-m", "update readme"], check=True)
+        subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "main"], check=True)
+
+        models_file = repo / "kiro" / "models_anthropic.py"
+        models_file.write_text(models_file.read_text() + "# local note\n")
+
+        r = self._run_cmd_update_real_git(repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        content = models_file.read_text()
+        self.assertIn('"system"', content, "committed patch in HEAD must not be reverted")
+        self.assertIn("# local note", content, "unrelated local edit must be preserved")
+        self.assertIn("Fix-guard: role accepts system present.", r.stdout)
+        self.assertNotIn("Fix-guard: role accepts system missing", r.stdout)
+
+    def test_update_restores_unwound_tracked_patches_when_git_pull_fails(self):
+        origin, repo = self._init_update_git_pair()
+        other = self.root / "other"
+        subprocess.run(["git", "clone", "-q", str(origin), str(other)], check=True)
+        for k, v in (("user.name", "Test"), ("user.email", "test@example.com")):
+            subprocess.run(["git", "-C", str(other), "config", k, v], check=True)
+        (other / "README.md").write_text("upstream diverged\n")
+        subprocess.run(["git", "-C", str(other), "commit", "-aq", "-m", "upstream diverge"], check=True)
+        subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "main"], check=True)
+
+        (repo / "README.md").write_text("local diverged\n")
+        subprocess.run(["git", "-C", str(repo), "commit", "-aq", "-m", "local diverge"], check=True)
+
+        pricing_patch = SCRIPT.parent / "patches" / "kiro-gateway-pricing.patch"
+        subprocess.run(["git", "-C", str(repo), "apply", str(pricing_patch)], check=True)
+        before_diff = subprocess.run(
+            ["git", "-C", str(repo), "diff", "kiro/pricing.py"], capture_output=True, text=True, check=True
+        ).stdout
+
+        r = self._run_cmd_update_real_git(repo)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("git pull failed", r.stderr)
+        self.assertNotIn("cannot pull with rebase", r.stderr)
+        after_diff = subprocess.run(
+            ["git", "-C", str(repo), "diff", "kiro/pricing.py"], capture_output=True, text=True, check=True
+        ).stdout
+        self.assertEqual(after_diff, before_diff, "unwound tracked patch must be restored after pull failure")
+
+    def test_update_still_fails_when_unrelated_dirty_file_conflicts_with_upstream(self):
+        origin, repo = self._init_update_git_pair()
+        other = self.root / "other"
+        subprocess.run(["git", "clone", "-q", str(origin), str(other)], check=True)
+        for k, v in (("user.name", "Test"), ("user.email", "test@example.com")):
+            subprocess.run(["git", "-C", str(other), "config", k, v], check=True)
+        (other / "README.md").write_text("upstream change\n")
+        subprocess.run(["git", "-C", str(other), "commit", "-aq", "-m", "readme upstream"], check=True)
+        subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "main"], check=True)
+
+        (repo / "README.md").write_text("local edit\n")
+
+        r = self._run_cmd_update_real_git(repo)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("git pull failed", r.stderr)
+        self.assertNotIn("cannot pull with rebase", r.stderr)
+        self.assertEqual((repo / "README.md").read_text(), "local edit\n")
+
 
 if __name__ == "__main__":
     unittest.main()

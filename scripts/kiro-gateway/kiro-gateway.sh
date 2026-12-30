@@ -641,11 +641,80 @@ cmd_uninstall() {
   echo "  shell aliases (claude-kiro/codex-kiro/hermes-kiro), ~/kiro-gateway-logs, ~/.hermes/.env key."
 }
 
+# Return 0 iff $patch is already committed in $repo's HEAD.
+_patch_in_head() {
+  local repo="$1" patch="$2"
+  shift 2
+  case "$patch" in
+    /*) ;;
+    *)  patch="$PWD/$patch" ;;
+  esac
+  (
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "${tmp:-}"' EXIT
+    local f
+    for f in "$@"; do
+      mkdir -p "$tmp/$(dirname "$f")"
+      git -C "$repo" show "HEAD:$f" > "$tmp/$f" 2>/dev/null || exit 1
+    done
+    ( cd "$tmp" && git apply -R --check "$patch" >/dev/null 2>&1 )
+  )
+}
+
+# Fast-forward $repo cleanly even when fix_guard previously applied tracked
+# patches to the working tree or global git config sets pull.rebase=true.
+# Only tracked patches present solely as unstaged working-tree edits (not in
+# HEAD and without staged changes) are unwound before pull; any pull failure
+# restores every unwound patch before aborting.
+_pull_repo_ff() {
+  local repo="$1"
+  local patches=(
+    "$PATCH_FILE_TELEMETRY"
+    "$PATCH_FILE_PRICING"
+    "$PATCH_FILE_TOOLINDEX"
+    "$PATCH_FILE_NAMESPACE"
+    "$PATCH_FILE"
+  )
+  local unwound=()
+  local patch f
+  for patch in "${patches[@]}"; do
+    [[ -f "$patch" ]] || continue
+    local files=()
+    while IFS= read -r f; do
+      [[ -n "$f" ]] && files+=("$f")
+    done < <(git -c core.quotePath=false apply --numstat "$patch" 2>/dev/null | cut -f3- || true)
+    [[ ${#files[@]} -gt 0 ]] || continue
+    ! git -C "$repo" diff --quiet -- "${files[@]}" 2>/dev/null || continue
+    git -C "$repo" diff --cached --quiet -- "${files[@]}" 2>/dev/null || continue
+    if _patch_in_head "$repo" "$patch" "${files[@]}"; then
+      continue
+    fi
+    if git -C "$repo" apply -R --check "$patch" >/dev/null 2>&1; then
+      if ! git -C "$repo" apply -R "$patch"; then
+        local j
+        for (( j=${#unwound[@]}-1; j>=0; j-- )); do
+          git -C "$repo" apply "${unwound[$j]}" >/dev/null 2>&1 || true
+        done
+        die "Failed to unwind tracked patch $patch before git pull"
+      fi
+      unwound+=("$patch")
+    fi
+  done
+
+  if ! git -C "$repo" pull --no-rebase --ff-only >&2; then
+    local i
+    for (( i=${#unwound[@]}-1; i>=0; i-- )); do
+      git -C "$repo" apply "${unwound[$i]}" >/dev/null 2>&1 || true
+    done
+    die "git pull failed in $repo"
+  fi
+}
+
 cmd_update() {
   require_docker
   resolve_build_path
   local repo; repo="$(build_path)"
-  git -C "$repo" pull --ff-only >&2 || die "git pull failed in $repo"
+  _pull_repo_ff "$repo"
   fix_guard
   local env_before="" env_backup=""
   if [[ -f "$HOME/.env.kiro-gateway" ]]; then
