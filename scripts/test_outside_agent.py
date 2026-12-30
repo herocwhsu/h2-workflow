@@ -993,6 +993,49 @@ class TestSharedLimits(unittest.TestCase):
         self.assertIsNotNone(skip_calls[0].get("model"))
         self.assertEqual(oa_catalog.model_family(skip_calls[0]["model"]), "gemini")
 
+    def test_configured_tier_model_drives_family_filter_and_ordering_for_multi_family_agy(self):
+        launched: list[str] = []
+
+        def fake_run(name, *args, **kw):
+            launched.append(name)
+            return ("ok", "LGTM")
+
+        with (
+            unittest.mock.patch.object(oa_state, "read_conf", return_value=["agy:gemini", "direct:gpt"]),
+            unittest.mock.patch.object(
+                oa_commands,
+                "model_for",
+                side_effect=lambda name, purpose, tier=None: "claude-opus-5.5" if name == "agy:gemini" else "gpt-6.1-sol",
+            ),
+            unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+            unittest.mock.patch.object(oa_runner, "run_one", side_effect=fake_run),
+            unittest.mock.patch.object(oa_telemetry, "_log_attempt"),
+            unittest.mock.patch.object(oa_telemetry, "_log_outside_run"),
+        ):
+            # agy:gemini configured as Claude must be excluded by --family gemini
+            rc_gem = oa_commands.main([
+                "run", "--purpose", "review", "--from", "openai", "--cwd", str(_TEST_REPO),
+                "--agent", "agy:gemini", "--family", "gemini", "--tier", "better", "review",
+            ])
+            self.assertEqual(rc_gem, 2)
+            self.assertEqual(launched, [])
+
+            # ...and matched by --family claude
+            rc_cl = oa_commands.main([
+                "run", "--purpose", "review", "--from", "openai", "--cwd", str(_TEST_REPO),
+                "--agent", "agy:gemini", "--family", "claude", "--tier", "better", "review",
+            ])
+            self.assertEqual(rc_cl, 0)
+            self.assertEqual(launched, ["agy:gemini"])
+
+            # Without --agent, a Claude caller should prefer direct:gpt over agy:gemini (which resolves to Claude)
+            launched.clear()
+            rc_order = oa_commands.main([
+                "run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO), "review",
+            ])
+            self.assertEqual(rc_order, 0)
+            self.assertEqual(launched, ["direct:gpt"])
+
 
 if __name__ == "__main__":
     unittest.main()

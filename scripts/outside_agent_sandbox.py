@@ -157,7 +157,11 @@ def _repo_root(cwd: str | None) -> str | None:
             env=_clean_git_env(),
         )
         if r.returncode == 0 and r.stdout.strip():
-            return _git_path(r.stdout)
+            top = _git_path(r.stdout)
+            real_top = os.path.realpath(top)
+            real_target = str(target_dir)
+            if real_target == real_top or real_target.startswith(real_top + os.sep):
+                return top
     except (subprocess.SubprocessError, OSError):
         pass
     return None
@@ -193,10 +197,31 @@ def _raw_pi_protected_targets() -> list[Path]:
         base / "host-local.json",
         base / "host-local.json.lock",
         base / "outside-agents.conf",
+        base / "trust.json",
+        base / "settings.json",
+        Path(__file__).resolve().parent.parent,
         Path.home() / ".agent-skills-setup" / "outside-agents.conf",
         Path.home() / ".gitconfig",
         Path.home() / ".config" / "git",
     ]
+    bin_dir = base / "bin"
+    try:
+        if bin_dir.is_dir():
+            for child in sorted(bin_dir.iterdir()):
+                if child.is_symlink():
+                    raw_paths.append(child)
+                    try:
+                        resolved = child.resolve()
+                        if (
+                            child.name == "outside-agent"
+                            and resolved.name == "outside-agent.sh"
+                            and resolved.parent.name == "scripts"
+                        ):
+                            raw_paths.append(resolved.parent.parent)
+                    except (OSError, RuntimeError):
+                        pass
+    except OSError:
+        pass
     override_dir = os.environ.get("OUTSIDE_AGENT_DIR")
     if override_dir:
         raw_paths.append(Path(override_dir) / "outside-agents.conf")
@@ -271,7 +296,7 @@ def _ancestor_stop_set() -> set[str]:
 
 
 def _pi_protected_rules() -> tuple[list[str], list[str]]:
-    """Return (subpath_protected, literal_denied_existing_ancestors) for all Pi/outside-agent config and bin paths."""
+    """Return (subpath_protected, literal_denied_ancestors) for all Pi/outside-agent config and bin paths."""
     protected: list[str] = []
     raw_ancestors: list[str] = []
     for p in _raw_pi_protected_targets():

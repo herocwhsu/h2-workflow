@@ -110,6 +110,19 @@ def cmd_run(a: argparse.Namespace) -> int:
             _say(f"--model needs agy:gemini in {state.conf_path()} (or pass --runner)")
             return 2
         conf = ["agy:gemini"]
+    def _resolved_family(c: str) -> str:
+        if c == "direct:pi":
+            return model_family(pi_resolved or "")
+        if c in MULTI_FAMILY_AGENTS:
+            if model:
+                return model_family(model)
+            try:
+                configured = model_for(c, a.purpose, tier)
+            except ModelsError:
+                configured = None
+            return model_family(configured) if configured else KINDS[c].family
+        return KINDS[c].family
+
     if family:
         if model and model_family(model) != family:
             _say(f"--model {model!r} does not match --family {family_raw}")
@@ -118,7 +131,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         def _matches_family(c: str) -> bool:
             if model:
                 return c in MULTI_FAMILY_AGENTS or KINDS[c].family == family
-            return (model_family(pi_resolved or "") if c == "direct:pi" else KINDS[c].family) == family
+            return _resolved_family(c) == family
 
         pool = [c for c in conf if _matches_family(c)]
         if not pool:
@@ -154,14 +167,10 @@ def cmd_run(a: argparse.Namespace) -> int:
         entry = groups.get(group_for(name))
         if isinstance(entry, dict) and type(entry.get('band')) is int and entry['band'] in (0, 1, 2) and type(entry.get('bucket')) is int and 0 <= entry['bucket'] <= 9:
             quotas[name] = (entry['band'], entry['bucket'])
-    mf = model_family(model) if model else "unknown"
     fam_overrides: dict[str, str] = {}
-    if "direct:pi" in conf:
-        fam_overrides["direct:pi"] = model_family(pi_resolved or "")
-    if model and mf != "unknown":
-        for c in conf:
-            if c in MULTI_FAMILY_AGENTS:
-                fam_overrides[c] = mf
+    for c in conf:
+        if c in MULTI_FAMILY_AGENTS:
+            fam_overrides[c] = _resolved_family(c)
     order, skipped = order_candidates(conf, loaded, now, a.purpose, a.from_, blocked=state._blocked(conf, pi_resolved), quota=quotas, families=fam_overrides)
     notes = [f"{n}({why})" for n, why in capability_skipped + skipped]
     if not order:

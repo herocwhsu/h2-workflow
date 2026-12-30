@@ -81,6 +81,7 @@ def diagnose(
                         found or "sandbox-exec not found; reviewers run without bash")
     agent_dir = agent_dir or agentfs.agent_dir()
     config_path = agent_dir / 'host-local.json'
+    config_parsed = True
     try:
         config = json.loads(config_path.read_text(encoding='utf-8'))
         if not isinstance(config, dict):
@@ -97,6 +98,7 @@ def diagnose(
         config_check = Check('host-local', True, 'host-local.json', 'host-local.json absent; using legacy defaults')
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         config = {}
+        config_parsed = False
         config_check = Check('host-local', False, 'host-local.json', f'host-local.json parse error: {exc}', 'FAIL')
     from outside_agents.catalog import KINDS, resolve_agent
     from outside_agents.scopes import load_scopes
@@ -109,7 +111,7 @@ def diagnose(
     loaded_scopes = load_scopes(agent_dir)
     if loaded_scopes.error is not None:
         scope_msg = loaded_scopes.detail or loaded_scopes.error
-        if not loaded_scopes.configured and config_check.ok:
+        if not loaded_scopes.configured and config_parsed:
             scopes_check = Check('outsideAgentScopes', True, 'host-local.json', f'{scope_msg} (outside-agent.sh run fails closed)', 'WARN')
         else:
             scopes_check = Check('outsideAgentScopes', False, 'host-local.json', scope_msg, 'FAIL')

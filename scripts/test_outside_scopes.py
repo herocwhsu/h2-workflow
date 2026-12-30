@@ -620,6 +620,59 @@ class TestOutsideAgentScopes(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["agents"], ["direct:claude"])
 
+    def test_forged_dot_git_pointer_to_approved_submodule_is_rejected_by_scopes_and_sandbox(self):
+        from outside_agent_sandbox import _repo_chain
+
+        env = _clean_git_env()
+        sub_src = _init_repo(self.base / "sub-src")
+        super_repo = _init_repo(self.base / "super-repo")
+        subprocess.run(
+            ["git", "-C", str(super_repo), "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "sub"],
+            check=True,
+            env=env,
+        )
+        subprocess.run(
+            ["git", "-C", str(super_repo), "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "add sub"],
+            check=True,
+            env=env,
+        )
+        approved_sub = super_repo / "sub"
+        sub_gitdir = super_repo / ".git" / "modules" / "sub"
+        self.assertTrue(sub_gitdir.is_dir())
+
+        # Unrelated directory with a forged .git pointing at the submodule's gitdir (which has core.worktree set)
+        evil = self.base / "evil-sub-spoof"
+        evil.mkdir()
+        (evil / "secret.txt").write_text("do not leak\n", encoding="utf-8")
+        (evil / ".git").write_text(f"gitdir: {sub_gitdir}\n", encoding="utf-8")
+
+        self._write_host_local(
+            {
+                "schemaVersion": 2,
+                "outsideAgents": ["direct:claude"],
+                "outsideAgentScopes": [{"repo": str(approved_sub), "agents": ["direct:claude"]}],
+            }
+        )
+        # Real submodule matches
+        rc_ok, calls_ok, _, err_ok = self._run_cmd(
+            ["run", "--purpose", "review", "--from", "gemini", "--cwd", str(approved_sub), "check"]
+        )
+        self.assertEqual(rc_ok, 0, err_ok)
+        self.assertEqual(calls_ok, ["direct:claude"])
+
+        # Forged dir pointing at submodule gitdir MUST fail closed in run, status, and sandbox _repo_chain
+        rc_evil, calls_evil, _, _ = self._run_cmd(
+            ["run", "--purpose", "review", "--from", "gemini", "--cwd", str(evil), "check"]
+        )
+        self.assertEqual(rc_evil, 2)
+        self.assertEqual(calls_evil, [])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(oa_commands.main(["status", "--cwd", str(evil), "--json"]), 0)
+        self.assertFalse(json.loads(out.getvalue())["scope"]["matched"])
+        self.assertEqual(_repo_chain(str(evil)), [])
+
 
 if __name__ == "__main__":
     unittest.main()

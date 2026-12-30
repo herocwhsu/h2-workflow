@@ -87,9 +87,13 @@ def _git_repo_identity(target: str) -> tuple[str, str] | None:
     raw_common = _git_path(common.stdout)
     common_path = Path(raw_common) if os.path.isabs(raw_common) else Path(real_dir) / raw_common
     try:
-        return os.path.realpath(top_path), os.path.realpath(common_path)
+        real_top = os.path.realpath(top_path)
+        real_common = os.path.realpath(common_path)
     except (OSError, ValueError, UnicodeError):
         return None
+    if real_dir != real_top and not real_dir.startswith(real_top + os.sep):
+        return None
+    return real_top, real_common
 
 
 def _registered_worktrees(rule_root: str) -> frozenset[str]:

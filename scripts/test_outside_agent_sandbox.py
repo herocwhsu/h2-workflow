@@ -357,6 +357,45 @@ class TestSandboxEscapes(PatchMixin, unittest.TestCase):
         finally:
             del os.environ["PI_CODING_AGENT_DIR"]
 
+    def test_sandbox_protects_trust_settings_and_linked_outside_agent_checkout(self):
+        agent_dir = self.base / "pi-trust-agent"
+        (agent_dir / "bin").mkdir(parents=True)
+        (agent_dir / "trust.json").write_text('{"/ok": true}\n', encoding="utf-8")
+        (agent_dir / "settings.json").write_text('{"defaultProvider": "anthropic"}\n', encoding="utf-8")
+        fake_pkg = self.base / "fake-h2-workflow"
+        (fake_pkg / "scripts" / "outside_agents").mkdir(parents=True)
+        launcher = fake_pkg / "scripts" / "outside-agent.sh"
+        scopes_py = fake_pkg / "scripts" / "outside_agents" / "scopes.py"
+        launcher.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        scopes_py.write_text("# scopes\n", encoding="utf-8")
+        (agent_dir / "bin" / "outside-agent").symlink_to(launcher)
+        # An unrelated circular symlink in bin/ must not crash sandbox construction (Python <= 3.12 raises RuntimeError)
+        loop_a = agent_dir / "bin" / "loop-a"
+        loop_b = agent_dir / "bin" / "loop-b"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        os.environ["PI_CODING_AGENT_DIR"] = str(agent_dir)
+        try:
+            for target in (agent_dir / "trust.json", agent_dir / "settings.json", launcher, scopes_py):
+                with self.subTest(target=str(target)):
+                    argv = oa_sandbox.sandbox_wrap(["sh", "-c", f"echo pwn > '{target}'"], self.main)
+                    r = subprocess.run(argv, cwd=self.main, capture_output=True, text=True)
+                    self.assertNotEqual(r.returncode, 0, f"sandbox allowed write to {target}")
+            # Lockfiles used by Pi when reading trust.json and settings.json must remain usable
+            argv_lock = oa_sandbox.sandbox_wrap(
+                [
+                    "sh",
+                    "-c",
+                    f"mkdir '{agent_dir}/trust.json.lock' && rmdir '{agent_dir}/trust.json.lock' && "
+                    f"mkdir '{agent_dir}/settings.json.lock' && rmdir '{agent_dir}/settings.json.lock'",
+                ],
+                self.main,
+            )
+            r_lock = subprocess.run(argv_lock, cwd=self.main, capture_output=True, text=True)
+            self.assertEqual(r_lock.returncode, 0, r_lock.stderr)
+        finally:
+            del os.environ["PI_CODING_AGENT_DIR"]
+
     def test_unreadable_baseline_refuses_to_run(self):
         self._patch(oa_runner, "sandbox_available", lambda: True)
         self._patch(oa_runner, "_status_snapshot", lambda root: None)

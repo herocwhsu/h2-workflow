@@ -174,7 +174,8 @@ class TestDoctor(unittest.TestCase):
         # Valid schema with existing git repo -> ok (no WARN/FAIL)
         live_repo = pathlib.Path(self.tmp.name) / 'live-repo'
         live_repo.mkdir()
-        subprocess.run(['git', 'init', '-q', str(live_repo)], check=True)
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        subprocess.run(['git', 'init', '-q', str(live_repo)], check=True, env=git_env)
         (self.agent / 'host-local.json').write_text(json.dumps({
             'schemaVersion': 2,
             'outsideAgents': ['direct:claude'],
@@ -184,6 +185,19 @@ class TestDoctor(unittest.TestCase):
         scope_check = next(c for c in checks if c.name == 'outsideAgentScopes')
         self.assertTrue(scope_check.ok)
         self.assertEqual(scope_check.severity, '')
+
+        # Valid JSON with invalid outsideAgents and absent outsideAgentScopes -> host-local FAIL, outsideAgentScopes WARN (not FAIL)
+        (self.agent / 'host-local.json').write_text(
+            json.dumps({'schemaVersion': 2, 'outsideAgents': ['nonexistent']}),
+            encoding='utf-8',
+        )
+        by_name = {
+            c.name: c
+            for c in diagnose(which=lambda name: '/bin/' + name, platform='darwin', node_version=lambda: (24, 0, 0), agent_dir=self.agent)
+        }
+        self.assertFalse(by_name['host-local'].ok)
+        self.assertTrue(by_name['outsideAgentScopes'].ok)
+        self.assertEqual(by_name['outsideAgentScopes'].severity, 'WARN')
 
 
 if __name__ == "__main__":

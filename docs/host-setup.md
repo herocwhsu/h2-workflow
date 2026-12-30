@@ -21,6 +21,8 @@ bash "$W/scripts/outside-agent.sh" status
 python3 "$W/scripts/sync-host.py" --doctor
 ```
 
+Before running outside agents (`~/.pi/agent/bin/outside-agent run ...`), add per-repository `outsideAgentScopes` entries to `~/.pi/agent/host-local.json` (otherwise `run` fails closed with exit 2); see [Per-repo scopes (`outsideAgentScopes`)](outside-agents.md#per-repo-scopes-outsideagentscopes).
+
 Open a new shell (or source your shell rc), start `pi` (or run `/reload`), and verify `/model` and `/agents`.
 
 If you bootstrap directly from a local git clone instead of the git package, run `bash scripts/setup-host.sh` (optional `--profile ...`, `--with-rules`, `--skip-models`), then `bash scripts/outside-agent.sh init`. `setup-host.sh` exits 3 and prints `PARTIAL` when `pi` is not installed, after the host files were already written.
@@ -38,10 +40,12 @@ bash "$W/scripts/update-all.sh"
 # 2. One-time migration from legacy outside-agents.conf -> host-local.json (idempotent; skips probing)
 bash "$W/scripts/outside-agent.sh" init --migrate
 
-# 3. Verify outside-agent config and optional tools
-bash "$W/scripts/outside-agent.sh" status
+# 3. Verify outside-agent config, per-repo scopes, and optional tools
+~/.pi/agent/bin/outside-agent status --cwd /path/to/repo
 python3 "$W/scripts/sync-host.py" --doctor
 ```
+
+If this host has not yet configured `outsideAgentScopes` in `~/.pi/agent/host-local.json`, add an entry for each authorized repository before running external agents; see [Per-repo scopes (`outsideAgentScopes`)](outside-agents.md#per-repo-scopes-outsideagentscopes).
 
 Then run `/reload` inside any open Pi session (or restart `pi`).
 
@@ -50,6 +54,7 @@ Then run `/reload` inside any open Pi session (or restart `pi`).
 `~/.pi/agent/host-local.json` preserves `profiles` and unknown keys:
 - `harnesses` — optional per-harness allow flags (`claude`, `codex`, `agy`, `kiro-cli`, `pi`); missing flags default to allowed.
 - `outsideAgents` — enabled canonical outside-agent IDs (`<runner>:<family>`). Migrate legacy `outside-agents.conf` without probing via `outside-agent.sh init --migrate`; the legacy file remains in place and is read whenever `outsideAgents` is absent.
+- `outsideAgentScopes` — mandatory per-repository authorization list (`[{repo, agents, allow}]`) for `outside-agent.sh run` (fails closed when absent or unmatched; `direct:pi` is disallowed); see [Outside agents](outside-agents.md#per-repo-scopes-outsideagentscopes).
 - `kiroGateway.mode` — set to `local` **only** on the gateway host and `none` on others; when omitted, an existing `~/.pi/agent/kiro-gateway.state` selects `local`, otherwise `none`.
 - `quota` — optional local quota settings (fallback only; Claude and Codex prefer live server headers when available).
 - `detected` — `init`'s informational harness paths and versions, without enabling anything.

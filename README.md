@@ -52,6 +52,8 @@ bash "$W/scripts/outside-agent.sh" init
 python3 "$W/scripts/sync-host.py" --doctor
 ```
 
+To authorize external reviews for a repository, configure `outsideAgentScopes` in `~/.pi/agent/host-local.json` (required; `outside-agent.sh run` fails closed without a matching entry — see [Outside agents](docs/outside-agents.md#per-repo-scopes-outsideagentscopes)).
+
 Open a new shell (or source your shell rc), start `pi` (or run `/reload`), and verify with `/model` and `/agents`.
 
 If you are intentionally installing from a local git clone instead of the git package, run `bash scripts/setup-host.sh` (add `--profile ...` or `--with-rules` as needed), then `bash scripts/outside-agent.sh init`.
@@ -73,7 +75,7 @@ bash "$W/scripts/update-all.sh" --clis            # also run `update` on claude,
 bash "$W/scripts/update-all.sh" --check           # preview only: host-sync changes plus a current vs latest version table for pi, its npm packages, claude, codex, agy and kiro-cli
 ```
 
-After updating, run `/reload` inside Pi (or restart `pi`). Older hosts still using `outside-agents.conf` can migrate once without re-probing via `bash "$W/scripts/outside-agent.sh" init --migrate`. You can also pull and sync from inside Pi with `/workflow-sync pull`.
+After updating, run `/reload` inside Pi (or restart `pi`). Older hosts still using `outside-agents.conf` can migrate once without re-probing via `bash "$W/scripts/outside-agent.sh" init --migrate`, and must configure `outsideAgentScopes` in `~/.pi/agent/host-local.json` for repositories where `outside-agent.sh run` is permitted (see [Outside agents](docs/outside-agents.md#per-repo-scopes-outsideagentscopes)). You can also pull and sync from inside Pi with `/workflow-sync pull`.
 
 The CLIs are only upgraded with `--clis`, because the outside-agent permission and sandbox behavior was verified against specific versions; the run ends with `test_outside_agent_permissions` and `test_outside_agent_sandbox`, and their failure makes the run exit 1. The permission tests detect which of `claude`, `codex`, `agy` and `kiro-cli` are installed on the host, check that each one's `--help` still lists every flag h2-workflow passes it, and skip the CLIs that are absent. They need no extra Python packages.
 
