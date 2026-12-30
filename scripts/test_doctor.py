@@ -138,6 +138,53 @@ class TestDoctor(unittest.TestCase):
         self.assertIn(res.returncode, (0, 1), res.stderr)
         self.assertEqual(res.returncode == 1, "MISSING" in res.stdout, res.stdout)
 
+    def test_doctor_validates_outside_agent_scopes_schema_and_warns_on_missing_repos(self) -> None:
+        # Absent outsideAgentScopes -> WARN (ok=True)
+        (self.agent / 'host-local.json').write_text(json.dumps({'schemaVersion': 2, 'outsideAgents': ['direct:claude']}))
+        checks = diagnose(which=lambda name: '/bin/' + name, platform='darwin', node_version=lambda: (24, 0, 0), agent_dir=self.agent)
+        scope_check = next(c for c in checks if c.name == 'outsideAgentScopes')
+        self.assertTrue(scope_check.ok)
+        self.assertEqual(scope_check.severity, 'WARN')
+
+        # Invalid schema (direct:pi disallowed) -> FAIL (ok=False)
+        (self.agent / 'host-local.json').write_text(json.dumps({
+            'schemaVersion': 2,
+            'outsideAgents': ['direct:claude'],
+            'outsideAgentScopes': [{'repo': '/tmp/any', 'agents': ['direct:pi']}],
+        }))
+        checks = diagnose(which=lambda name: '/bin/' + name, platform='darwin', node_version=lambda: (24, 0, 0), agent_dir=self.agent)
+        scope_check = next(c for c in checks if c.name == 'outsideAgentScopes')
+        self.assertFalse(scope_check.ok)
+        self.assertEqual(scope_check.severity, 'FAIL')
+        self.assertIn('direct:pi', scope_check.detail)
+
+        # Valid schema with missing repo path -> WARN (ok=True)
+        missing_repo = str(pathlib.Path(self.tmp.name) / 'gone-repo')
+        (self.agent / 'host-local.json').write_text(json.dumps({
+            'schemaVersion': 2,
+            'outsideAgents': ['direct:claude'],
+            'outsideAgentScopes': [{'repo': missing_repo, 'agents': ['direct:claude']}],
+        }))
+        checks = diagnose(which=lambda name: '/bin/' + name, platform='darwin', node_version=lambda: (24, 0, 0), agent_dir=self.agent)
+        scope_check = next(c for c in checks if c.name == 'outsideAgentScopes')
+        self.assertTrue(scope_check.ok)
+        self.assertEqual(scope_check.severity, 'WARN')
+        self.assertIn('gone-repo', scope_check.detail)
+
+        # Valid schema with existing git repo -> ok (no WARN/FAIL)
+        live_repo = pathlib.Path(self.tmp.name) / 'live-repo'
+        live_repo.mkdir()
+        subprocess.run(['git', 'init', '-q', str(live_repo)], check=True)
+        (self.agent / 'host-local.json').write_text(json.dumps({
+            'schemaVersion': 2,
+            'outsideAgents': ['direct:claude'],
+            'outsideAgentScopes': [{'repo': str(live_repo), 'agents': ['direct:claude']}],
+        }))
+        checks = diagnose(which=lambda name: '/bin/' + name, platform='darwin', node_version=lambda: (24, 0, 0), agent_dir=self.agent)
+        scope_check = next(c for c in checks if c.name == 'outsideAgentScopes')
+        self.assertTrue(scope_check.ok)
+        self.assertEqual(scope_check.severity, '')
+
 
 if __name__ == "__main__":
     unittest.main()

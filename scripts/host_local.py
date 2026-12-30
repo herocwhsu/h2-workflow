@@ -23,7 +23,7 @@ def load(config_path=None) -> dict:
         if not isinstance(value, dict):
             raise ValueError("expected an object")
         return value
-    except (OSError, UnicodeError, ValueError) as exc:
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         warning = f"{config_path or path()}: {exc}"
         return {}
 

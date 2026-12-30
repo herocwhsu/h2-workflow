@@ -102,7 +102,14 @@ class HostLocalTests(unittest.TestCase):
         out = self.status()
         self.assertEqual(out['source'], 'outside-agents.conf (legacy)')
         self.assertEqual(out['agents'], ['agy:gemini', 'direct:claude'])
-        self.put({'outsideAgents': ['direct:gpt', 'direct:claude'], 'harnesses': {'claude': False}})
+        repo = self.root / 'repo'
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=git_env)
+        self.put({
+            'outsideAgents': ['direct:gpt', 'direct:claude'],
+            'harnesses': {'claude': False},
+            'outsideAgentScopes': [{'repo': str(repo), 'agents': ['direct:gpt', 'direct:claude'], 'allow': ['delegate']}],
+        })
         out = self.status()
         self.assertEqual(out['source'], 'host-local.json')
         self.assertEqual(out['agents'], ['direct:gpt'])
@@ -111,7 +118,7 @@ class HostLocalTests(unittest.TestCase):
         self.assertIsInstance(out['limited'], dict)
         err = io.StringIO()
         with contextlib.redirect_stderr(err), patch.object(commands.agent_runner, 'precheck', return_value='unavailable'):
-            self.assertEqual(commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', 'task']), 2)
+            self.assertEqual(commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', '--cwd', str(repo), 'task']), 2)
         self.assertIn('direct:claude', err.getvalue())
 
     def test_transport_harness_permissions(self):

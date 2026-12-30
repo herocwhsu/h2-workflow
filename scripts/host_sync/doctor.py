@@ -95,21 +95,33 @@ def diagnose(
     except FileNotFoundError:
         config = {}
         config_check = Check('host-local', True, 'host-local.json', 'host-local.json absent; using legacy defaults')
-    except (OSError, UnicodeError, ValueError) as exc:
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         config = {}
         config_check = Check('host-local', False, 'host-local.json', f'host-local.json parse error: {exc}', 'FAIL')
     from outside_agents.catalog import KINDS, resolve_agent
+    from outside_agents.scopes import load_scopes
     outside = config.get('outsideAgents')
     if 'outsideAgents' in config and (not isinstance(outside, list) or any(not isinstance(n, str) or resolve_agent(n) not in KINDS for n in outside)):
         config_check = Check('host-local', False, 'host-local.json', 'outsideAgents must be a list of known agent names', 'FAIL')
     harnesses = config.get('harnesses')
     if config_check.ok and isinstance(harnesses, dict) and any(not isinstance(v, bool) for v in harnesses.values()):
         config_check = Check('host-local', True, 'host-local.json', 'harnesses contains non-boolean values; ignored', 'WARN')
+    loaded_scopes = load_scopes(agent_dir)
+    if loaded_scopes.error is not None:
+        scope_msg = loaded_scopes.detail or loaded_scopes.error
+        if not loaded_scopes.configured and config_check.ok:
+            scopes_check = Check('outsideAgentScopes', True, 'host-local.json', f'{scope_msg} (outside-agent.sh run fails closed)', 'WARN')
+        else:
+            scopes_check = Check('outsideAgentScopes', False, 'host-local.json', scope_msg, 'FAIL')
+    elif loaded_scopes.warnings:
+        scopes_check = Check('outsideAgentScopes', True, 'host-local.json', '; '.join(loaded_scopes.warnings), 'WARN')
+    else:
+        scopes_check = Check('outsideAgentScopes', True, 'host-local.json', f'{len(loaded_scopes.rules)} repo scope(s) configured')
     source = 'host-local.json' if 'outsideAgents' in config else 'outside-agents.conf (legacy)'
     mode = host_local.kiro_mode(agent_dir)
     roots = installed_workflow_roots(agent_dir)
     duplicate = len(roots) > 1
-    extra = [config_check, Check('outsideAgents', True, '', source), Check('kiro mode', True, '', mode),
+    extra = [config_check, scopes_check, Check('outsideAgents', True, '', source), Check('kiro mode', True, '', mode),
              Check('packages', not duplicate, 'settings.json', 'duplicate h2-workflow package entries' if duplicate else 'no duplicate h2-workflow entries', 'FAIL' if duplicate else '')]
     try:
         state = json.loads((agent_dir / 'h2-workflow-sync-state.json').read_text(encoding='utf-8'))

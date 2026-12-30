@@ -130,8 +130,12 @@ def read_legacy_conf() -> list[str]:
             p = legacy
     if not p.exists():
         raise ConfError(f"no {p}; run: outside-agent.sh init")
+    try:
+        lines = p.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise ConfError(f"cannot read {p}: {exc}") from exc
     names = []
-    for raw in p.read_text().splitlines():
+    for raw in lines:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue

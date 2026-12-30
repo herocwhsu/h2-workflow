@@ -18,15 +18,38 @@ from outside_agents import telemetry as oa_telemetry  # noqa: E402
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("outside_agent.py")
 _LIMITS_DIR = None
+_TEST_REPO = None
 _ENV_PATCH = None
+_SCOPED_AGENTS = [k for k in oa_catalog.KINDS if k != "direct:pi"]
+_ALL_ALLOW = ["review", "review-exec", "investigate", "delegate", "delegate-edits"]
+
+
+def _write_test_scope(agent_dir: pathlib.Path, repo: pathlib.Path) -> None:
+    import json
+    (agent_dir / "host-local.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "outsideAgentScopes": [
+                    {"repo": str(repo), "agents": _SCOPED_AGENTS, "allow": _ALL_ALLOW}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def setUpModule():
     # Never read or write the real ~/.pi/agent/state/limits.json from tests.
     import os
+    import subprocess
     import tempfile
-    global _LIMITS_DIR, _ENV_PATCH
+    global _LIMITS_DIR, _TEST_REPO, _ENV_PATCH
     _LIMITS_DIR = tempfile.TemporaryDirectory()
+    _TEST_REPO = pathlib.Path(_LIMITS_DIR.name) / "repo"
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "init", "-q", str(_TEST_REPO)], check=True, env=git_env)
+    _write_test_scope(pathlib.Path(_LIMITS_DIR.name), _TEST_REPO)
     _ENV_PATCH = unittest.mock.patch.dict(os.environ, {'HOME': _LIMITS_DIR.name, 'PI_CODING_AGENT_DIR': _LIMITS_DIR.name, 'H2_LIMITS_FILE': str(pathlib.Path(_LIMITS_DIR.name) / 'limits.json')})
     _ENV_PATCH.start()
 
@@ -158,6 +181,7 @@ class TestOutsideAgentTimeout(unittest.TestCase):
         import json
         import tempfile
         with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict('os.environ', {'PI_CODING_AGENT_DIR': tmp}):
+            _write_test_scope(pathlib.Path(tmp), _TEST_REPO)
             path = pathlib.Path(tmp) / 'state' / 'quota-snapshot.json'
             path.parent.mkdir()
             path.write_text(json.dumps({'groups': {'claude-sub': {'band': 1, 'bucket': 8}, 'chatgpt-sub': {'band': 0, 'bucket': 1}}}))
@@ -168,7 +192,7 @@ class TestOutsideAgentTimeout(unittest.TestCase):
                   unittest.mock.patch.object(oa_runner, 'run_one', return_value=('ok', 'done')) as run,
                   unittest.mock.patch.object(oa_telemetry, '_log_attempt'),
                   unittest.mock.patch.object(oa_telemetry, '_log_outside_run')):
-                self.assertEqual(oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', 'task']), 0)
+                self.assertEqual(oa_commands.main(['run', '--purpose', 'delegate', '--from', 'gemini', '--cwd', str(_TEST_REPO), 'task']), 0)
                 self.assertEqual(run.call_args.args[0], 'direct:gpt')
 
     def test_missing_or_corrupt_cache_keeps_neutral_order(self):
@@ -294,6 +318,7 @@ class TestOutsideAgentTimeout(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 rc = oa_commands.main([
                     "run", "--purpose", "delegate", "--from", "gemini",
+                    "--cwd", str(_TEST_REPO),
                     "--agent", "kiro-cli:claude", "--tier", "better", "hard task",
                 ])
         self.assertEqual(rc, 0)
@@ -312,6 +337,17 @@ class TestOutsideAgentTimeout(unittest.TestCase):
 
 
 class TestDirectPi(unittest.TestCase):
+    def setUp(self):
+        # direct:pi is rejected by outsideAgentScopes (2A); patch scope enforcement only
+        # in these unit tests covering direct:pi argv/model/quota/hard-limit internals.
+        patch = unittest.mock.patch.object(
+            oa_commands.agent_scopes,
+            "enforce_run_scope",
+            side_effect=lambda cwd, cands, *a, **kw: (cands, None),
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_pi_alias_and_read_only_argv(self):
         self.assertEqual(oa_catalog.resolve_agent('pi'), 'direct:pi')
         for purpose in ('review', 'delegate', 'investigate'):
@@ -489,7 +525,15 @@ class TestSharedLimits(unittest.TestCase):
         import tempfile
         self.td = tempfile.TemporaryDirectory()
         self.limits_file = pathlib.Path(self.td.name) / "limits.json"
-        self.env = unittest.mock.patch.dict(os.environ, {"H2_LIMITS_FILE": str(self.limits_file), "OUTSIDE_AGENT_DIR": self.td.name})
+        _write_test_scope(pathlib.Path(self.td.name), _TEST_REPO)
+        self.env = unittest.mock.patch.dict(
+            os.environ,
+            {
+                "H2_LIMITS_FILE": str(self.limits_file),
+                "OUTSIDE_AGENT_DIR": self.td.name,
+                "PI_CODING_AGENT_DIR": self.td.name,
+            },
+        )
         self.env.start()
 
     def tearDown(self):
@@ -573,7 +617,7 @@ class TestSharedLimits(unittest.TestCase):
             ),
         ):
             rc = oa_commands.main([
-                "run", "--purpose", "review", "--from", "claude",
+                "run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO),
                 "--agent", "agy:gemini", "--model", "custom-alias", "review this",
             ])
             self.assertEqual(rc, 0)
@@ -584,7 +628,7 @@ class TestSharedLimits(unittest.TestCase):
             logged_runs.clear()
             with unittest.mock.patch.object(oa_commands, "model_for", return_value="claude-opus-5.5"):
                 rc2 = oa_commands.main([
-                    "run", "--purpose", "review", "--from", "claude",
+                    "run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO),
                     "--agent", "agy:gemini", "review this",
                 ])
             self.assertEqual(rc2, 0)
@@ -672,7 +716,7 @@ class TestSharedLimits(unittest.TestCase):
             unittest.mock.patch.object(oa_telemetry, "_log_outside_run"),
             unittest.mock.patch.object(oa_telemetry, "_spawn_kiro_langfuse_sync"),
         ):
-            rc = oa_commands.main(["run", "--purpose", "review", "--from", caller, "x"])
+            rc = oa_commands.main(["run", "--purpose", "review", "--from", caller, "--cwd", str(_TEST_REPO), "x"])
         return rc, calls
 
     def test_an_exhausted_plan_is_recorded_for_its_quota_group_and_the_next_agent_runs(self):
@@ -811,7 +855,7 @@ class TestSharedLimits(unittest.TestCase):
 
             # Matching explicit model family -> runs and passes claude override to order_candidates
             rc_ok = oa_commands.main([
-                "run", "--purpose", "review", "--from", "openai",
+                "run", "--purpose", "review", "--from", "openai", "--cwd", str(_TEST_REPO),
                 "--agent", "agy:gemini", "--model", "claude-opus-5-5", "--family", "claude", "review",
             ])
             self.assertEqual(rc_ok, 0)
@@ -819,12 +863,12 @@ class TestSharedLimits(unittest.TestCase):
 
             # Bare --model (targets agy:gemini) checked against --family
             rc_bare_bad = oa_commands.main([
-                "run", "--purpose", "review", "--from", "openai",
+                "run", "--purpose", "review", "--from", "openai", "--cwd", str(_TEST_REPO),
                 "--model", "claude-opus-5-5", "--family", "gemini", "review",
             ])
             self.assertEqual(rc_bare_bad, 2)
             rc_bare_ok = oa_commands.main([
-                "run", "--purpose", "review", "--from", "openai",
+                "run", "--purpose", "review", "--from", "openai", "--cwd", str(_TEST_REPO),
                 "--model", "claude-opus-5-5", "--family", "claude", "review",
             ])
             self.assertEqual(rc_bare_ok, 0)
@@ -844,7 +888,7 @@ class TestSharedLimits(unittest.TestCase):
             unittest.mock.patch.object(oa_telemetry, "_log_outside_run"),
         ):
             rc1 = oa_commands.main([
-                "run", "--purpose", "review", "--from", "gemini",
+                "run", "--purpose", "review", "--from", "gemini", "--cwd", str(_TEST_REPO),
                 "--runner", "direct", "--model", "claude-opus-5-5", "--family", "claude", "review",
             ])
             self.assertEqual(rc1, 0)
@@ -852,7 +896,7 @@ class TestSharedLimits(unittest.TestCase):
 
             launched.clear()
             rc2 = oa_commands.main([
-                "run", "--purpose", "review", "--from", "gemini",
+                "run", "--purpose", "review", "--from", "gemini", "--cwd", str(_TEST_REPO),
                 "--runner", "direct", "--model", "gpt-6", "--family", "gpt", "review",
             ])
             self.assertEqual(rc2, 0)
@@ -860,7 +904,7 @@ class TestSharedLimits(unittest.TestCase):
 
             launched.clear()
             rc3 = oa_commands.main([
-                "run", "--purpose", "review", "--from", "gemini",
+                "run", "--purpose", "review", "--from", "gemini", "--cwd", str(_TEST_REPO),
                 "--agent", "direct:gpt", "--model", "claude-opus-5-5", "--family", "claude", "review",
             ])
             self.assertEqual(rc3, 2)
@@ -869,7 +913,7 @@ class TestSharedLimits(unittest.TestCase):
             # Without --family, explicit --model must NOT relabel single-family harnesses in order_candidates.
             launched.clear()
             rc4 = oa_commands.main([
-                "run", "--purpose", "review", "--from", "claude",
+                "run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO),
                 "--runner", "direct", "--model", "gemini-2.5-pro", "review",
             ])
             self.assertEqual(rc4, 0)
@@ -896,10 +940,15 @@ class TestSharedLimits(unittest.TestCase):
             return rc, err.getvalue()
 
         # direct:pi running Claude when caller is claude -> same_family=true, placed before source= and skipped=
-        rc1, err1 = run_case(
-            ["run", "--purpose", "review", "--from", "claude", "--agent", "direct:pi", "review"],
-            ["direct:pi"],
-        )
+        with unittest.mock.patch.object(
+            oa_commands.agent_scopes,
+            "enforce_run_scope",
+            side_effect=lambda cwd, cands, *a, **kw: (cands, None),
+        ):
+            rc1, err1 = run_case(
+                ["run", "--purpose", "review", "--from", "claude", "--agent", "direct:pi", "review"],
+                ["direct:pi"],
+            )
         self.assertEqual(rc1, 0)
         self.assertIn("family=claude same_family=true source=settings.json", err1)
         self.assertEqual(logged_runs[-1]["same_family"], "true")
@@ -907,7 +956,7 @@ class TestSharedLimits(unittest.TestCase):
 
         # Cross-family run -> same_family=false
         rc2, err2 = run_case(
-            ["run", "--purpose", "review", "--from", "claude", "--agent", "agy:gemini", "review"],
+            ["run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO), "--agent", "agy:gemini", "review"],
             ["agy:gemini"],
         )
         self.assertEqual(rc2, 0)
@@ -916,7 +965,7 @@ class TestSharedLimits(unittest.TestCase):
 
         # --from unknown -> accepted and same_family=unknown
         rc3, err3 = run_case(
-            ["run", "--purpose", "review", "--from", "unknown", "--agent", "direct:claude", "review"],
+            ["run", "--purpose", "review", "--from", "unknown", "--cwd", str(_TEST_REPO), "--agent", "direct:claude", "review"],
             ["direct:claude"],
         )
         self.assertEqual(rc3, 0)
@@ -926,6 +975,11 @@ class TestSharedLimits(unittest.TestCase):
         # Shared-quota skip logs resolved_model so agy:gemini keeps its classifiable family
         attempts: list[tuple[tuple, dict]] = []
         with (
+            unittest.mock.patch.object(
+                oa_commands.agent_scopes,
+                "enforce_run_scope",
+                side_effect=lambda cwd, cands, *a, **kw: (cands, None),
+            ),
             unittest.mock.patch.object(oa_state, "read_conf", return_value=["direct:pi", "agy:gemini"]),
             unittest.mock.patch.object(oa_commands, "pi_model", return_value=("antigravity/gemini-4-neon", "settings.json")),
             unittest.mock.patch.object(oa_runner, "precheck", return_value=None),

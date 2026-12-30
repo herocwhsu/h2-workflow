@@ -64,6 +64,7 @@ def uninstall_host(
 
     lib_targets = {v for r in repos for v in _path_variants(r / "lib" / "lib.sh")}
     cred_targets = {v for r in repos for v in _path_variants(r / "scripts" / "credentials" / "agent-cred")}
+    oa_targets = {v for r in repos for v in _path_variants(r / "scripts" / "outside-agent.sh")}
     rules_targets = {v for r in repos for v in _path_variants(r / "templates" / "AGENTS.md")}
     if os.environ.get("H2_WORKFLOW_RULES"):
         rules_targets |= _path_variants(pathlib.Path(os.environ["H2_WORKFLOW_RULES"]))
@@ -110,6 +111,12 @@ def uninstall_host(
             if apply:
                 cred_link.unlink()
             changed.append("agent-cred")
+
+        oa_link = agent_dir / "bin" / "outside-agent"
+        if _points_to(oa_link, oa_targets):
+            if apply:
+                oa_link.unlink()
+            changed.append("outside-agent")
 
         for rules_dst in (
             agent_dir / "AGENTS.md",

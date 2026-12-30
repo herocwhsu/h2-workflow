@@ -73,3 +73,21 @@ test("shouldAutoSync retries non-converged state after cooldown and skips conver
 		true,
 	);
 });
+
+test("computeFingerprint matches Python reconciler.compute_fingerprint", async () => {
+	const { execFileSync } = await import("node:child_process");
+	const { computeFingerprint } = await import("./host-sync.ts");
+	const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+	const tsFp = computeFingerprint(repoRoot);
+	const pyFp = execFileSync(
+		"python3",
+		[
+			"-c",
+			"import pathlib, sys; sys.path.insert(0, sys.argv[1]); from host_sync.reconciler import compute_fingerprint; print(compute_fingerprint(pathlib.Path(sys.argv[2])))",
+			path.join(repoRoot, "scripts"),
+			repoRoot,
+		],
+		{ encoding: "utf8" },
+	).trim();
+	assert.equal(tsFp, pyFp);
+});

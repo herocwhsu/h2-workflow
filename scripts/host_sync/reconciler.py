@@ -38,6 +38,7 @@ from .profiles import (
 from .runtime import (
     reconcile_agent_cred_link,
     reconcile_legacy_runtime,
+    reconcile_outside_agent_link,
     reconcile_runtime_venv,
     runtime_venv_is_ready,
 )
@@ -64,7 +65,7 @@ def compute_fingerprint(repo_dir: pathlib.Path, host_config: Optional[dict[str, 
         except json.JSONDecodeError:
             pass
     catalog_raw = read_text_or_empty(resolved / catalog_rel)
-    payload = f"v2\n{resolved}\n---host-config---\n{cfg_raw}\n---catalog---\n{catalog_raw}"
+    payload = f"v3\n{resolved}\n---host-config---\n{cfg_raw}\n---catalog---\n{catalog_raw}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -555,6 +556,14 @@ def _sync_host_locked(
         unchanged.append("agent-cred")
     else:
         skipped.append("agent-cred")
+
+    oa_st = reconcile_outside_agent_link(resolved_repo, agent_dir, apply, warnings)
+    if oa_st == "changed":
+        changed.append("outside-agent")
+    elif oa_st == "unchanged":
+        unchanged.append("outside-agent")
+    else:
+        skipped.append("outside-agent")
 
     legacy_st = reconcile_legacy_runtime(home, agent_dir, apply, warnings)
     (changed if legacy_st == "changed" else unchanged).append("legacy-runtime")

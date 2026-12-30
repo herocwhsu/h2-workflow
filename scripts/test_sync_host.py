@@ -2090,6 +2090,29 @@ class TestLegacyRuntime(unittest.TestCase):
         self.assertEqual((self.pi / "bin" / "agent-cred").read_text(), "mine")
         self.assertTrue(any("agent-cred" in w for w in res["warnings"]))
 
+    def test_outside_agent_is_linked_repointed_preserved_and_uninstalled(self):
+        res = self._sync()
+        link = self.pi / "bin" / "outside-agent"
+        expected = (REPO_DIR / "scripts" / "outside-agent.sh").resolve()
+        self.assertIn("outside-agent", res["changed"])
+        self.assertEqual(link.resolve(), expected)
+        self.assertIn("outside-agent", self._sync()["unchanged"])
+
+        link.unlink()
+        link.symlink_to(self.home / "elsewhere")
+        self.assertIn("outside-agent", self._sync()["changed"])
+        self.assertEqual(link.resolve(), expected)
+
+        un = self.mod.uninstall_host(REPO_DIR, home_dir=self.home, pi_agent_dir=self.pi, apply=True)
+        self.assertIn("outside-agent", un["changed"])
+        self.assertFalse(link.exists() or link.is_symlink())
+
+        (self.pi / "bin").mkdir(exist_ok=True)
+        link.write_text("mine")
+        res2 = self._sync()
+        self.assertEqual(link.read_text(), "mine")
+        self.assertTrue(any("outside-agent" in w for w in res2["warnings"]))
+
     def test_kiro_gateway_state_is_migrated_with_the_other_runtime_files(self):
         self.legacy.mkdir()
         (self.legacy / "kiro-gateway.state").write_text("current=abc\n")

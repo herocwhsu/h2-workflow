@@ -16,20 +16,9 @@ def sandbox_available() -> bool:
     return sys.platform == "darwin" and shutil.which("sandbox-exec") is not None
 
 
-_GIT_LOCATION_VARS = (
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_NAMESPACE",
-    "GIT_CEILING_DIRECTORIES",
-)
-
-
 def _clean_git_env() -> dict[str, str]:
-    """Environment for the harness's own git calls: ambient GIT_DIR and friends must not redirect them."""
-    return {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+    """Environment for the harness's own git calls: ambient GIT_* vars must not redirect or break them."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
 def _git(root: str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str] | None:

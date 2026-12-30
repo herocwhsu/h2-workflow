@@ -20,6 +20,7 @@ import quota
 from outside_agent_sandbox import _repo_chain, sandbox_available, sandbox_wrap
 
 from . import runner as agent_runner
+from . import scopes as agent_scopes
 from . import state, telemetry
 from .argv import AGY_REVIEW_ALLOW, AGY_REVIEW_RETIRED, _AGY_REVIEW_OLD_REGEX, exec_flag_error
 from .catalog import (
@@ -56,6 +57,10 @@ def cmd_run(a: argparse.Namespace) -> int:
         return 2
     if a.effort and not a.model:
         _say("--effort needs --model")
+        return 2
+    bad = exec_flag_error(a)
+    if bad:
+        _say(bad)
         return 2
     tier = getattr(a, "tier", None)
     if tier and a.model:
@@ -120,6 +125,16 @@ def cmd_run(a: argparse.Namespace) -> int:
             _say(f"--family {family_raw} has no matching candidates")
             return 2
         conf = pool
+    conf, scope_err = agent_scopes.enforce_run_scope(
+        a.cwd,
+        conf,
+        a.purpose,
+        a.allow_edits,
+        getattr(a, "allow_exec", False),
+    )
+    if scope_err:
+        _say(scope_err)
+        return 2
     if not model:
         try:
             load_models()
@@ -152,10 +167,6 @@ def cmd_run(a: argparse.Namespace) -> int:
     if not order:
         reset = state._earliest_reset(conf, pi_resolved) or "n/a"
         _say(f"no candidate available; skipped={','.join(notes)}; earliest reset {reset}")
-        return 2
-    bad = exec_flag_error(a)
-    if bad:
-        _say(bad)
         return 2
     prompt = apply_rubric(a.prompt) if getattr(a, "rubric", False) else a.prompt
     env = dict(os.environ)
@@ -429,7 +440,10 @@ def _kiro_models_status(table: dict[str, dict[str, str]]) -> list[str]:
     return [f"models: {p}" for p in kiro_table_problems(table, listed)] or ["models: ok"]
 
 
-def _status_json() -> int:
+def _status_json(cwd: str | None = None) -> int:
+    if cwd is not None and not os.path.isdir(cwd):
+        _say(f"--cwd {cwd} is not a directory")
+        return 2
     try:
         listed, skipped = state.filter_allowed(state.read_conf())
         out: dict = {"agents": listed, "skipped": dict(skipped)}
@@ -442,13 +456,26 @@ def _status_json() -> int:
     out["families"] = sorted({fam.get(f, f) for f in families})
     out["runners"] = sorted({KINDS[n].runner for n in listed})
     out["limited"] = state._blocked(listed)
+    if cwd is not None:
+        ev = agent_scopes.evaluate_scope(cwd)
+        out["scope"] = {
+            "configured": ev.configured,
+            "matched": ev.matched,
+            "agents": list(ev.agents),
+            "allow": list(ev.allow),
+            "error": ev.error,
+        }
     print(json.dumps(out))
     return 0
 
 
 def cmd_status(a: argparse.Namespace) -> int:
-    if getattr(a, "json", False):
-        return _status_json()
+    cwd = getattr(a, "cwd", None) if a is not None else None
+    if getattr(a, "json", False) if a is not None else False:
+        return _status_json(cwd=cwd)
+    if cwd is not None and not os.path.isdir(cwd):
+        _say(f"--cwd {cwd} is not a directory")
+        return 2
     now = _now()
     listed: list[str] | None = None
     try:
@@ -459,6 +486,15 @@ def cmd_status(a: argparse.Namespace) -> int:
     except ConfError as e:
         print(f"conf: {e}")
     print(f"source: {state.source()}")
+    if cwd is not None:
+        ev = agent_scopes.evaluate_scope(cwd)
+        if ev.error is not None:
+            kind = "unconfigured" if not ev.configured else "error"
+            print(f"scope: {kind} ({ev.error})")
+        elif ev.matched:
+            print(f"scope: matched (agents={' '.join(ev.agents)}; allow={' '.join(ev.allow)})")
+        else:
+            print("scope: unmatched")
     if state.source() == "outside-agents.conf (legacy)":
         print("run: outside-agent.sh init --migrate")
     st = state.load_state()
@@ -628,6 +664,7 @@ def main(argv: list[str]) -> int:
     i.add_argument("--migrate", action="store_true")
     st = sub.add_parser("status")
     st.add_argument("--json", action="store_true", help="print enabled agents, families and runners as JSON (no probes)")
+    st.add_argument("--cwd", help="evaluate outsideAgentScopes for this directory")
     s = sub.add_parser("reset")
     s.add_argument("target", nargs="?")
     sub.add_parser("allow-agy")

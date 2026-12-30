@@ -29,7 +29,7 @@ Edit `catalog.json` `subagentTiers` to change model preference. Outside-agent na
 Enforcement differs by runner (probed on macOS, 2026-12-16):
 - `review` and `delegate` without edits: `kiro-cli:*` refuses tools outside `--trust-tools`. `kiro-gw:claude` and `direct:claude` run with `--permission-mode default`, so a user `defaultMode: bypassPermissions` in `~/.claude/settings.json` cannot widen the allowlist. `kiro-gw:gpt`, `direct:gpt` and `kiro-acp:gpt` run in codex's `read-only` sandbox. `agy` runs `--mode plan --settings <AGY_REVIEW_ALLOW only>`, which replaces your global `~/.gemini/antigravity-cli/settings.json` allowlist. `agy` enforces that only inside its `trustedWorkspaces`; in any other directory it wrote a file during testing, so the call is refused there.
 - `review --allow-exec` and `investigate`: the call runs under `sandbox-exec`. The repo's real path is write-protected, except git-ignored directories. `.env*`, `.git` and git's own directories are denied even inside those (in a linked worktree they live outside the root). This stops shell redirects, `python open(..., 'w')` and file-write tools on every runner. The repo's `git status` is read before and after, including after a timeout, and the result is discarded with an error if it changed or cannot be read. With the sandbox active, a directory that is not a git repository, a repo path containing a double quote, or a root that contains your home directory is refused. `--allow-exec` is also refused without `sandbox-exec` (Linux is not implemented yet) and for `kiro-acp`; `investigate` without it prints a warning and runs unrestricted. codex runs with `danger-full-access` under this sandbox, because its own `workspace-write` sandbox cannot nest inside `sandbox-exec`.
-- Not restricted: reads (a reviewer can read `~/.ssh`), the network, and writes outside the repo (`~/.zshrc`, LaunchAgents; `~/.gitconfig`, `~/.config/git`, `.husky/` and `.pi/` are protected because they run code or change agents later). Hard links to tracked files and a project `.pi/agents` planted in a directory above the repo are not covered. Work handed to a daemon (`launchctl submit`, `docker run -v`) is done by an unsandboxed process and can still change the repo.
+- Not restricted: reads (a reviewer can read `~/.ssh`), the network, and writes outside the repo (`~/.zshrc`, LaunchAgents; `~/.gitconfig`, `~/.config/git`, `.husky/`, `.pi/`, `~/.pi/agent/{agents,extensions,bin,host-local.json,host-local.json.lock,outside-agents.conf}`, `OUTSIDE_AGENT_DIR/outside-agents.conf`, `~/.agent-skills-setup/outside-agents.conf`, their symlink hops, and ancestor directories are write-protected so a sandboxed agent cannot alter future runs). Hard links to tracked files and a project `.pi/agents` planted in a directory above the repo are not covered. Work handed to a daemon (`launchctl submit`, `docker run -v`) is done by an unsandboxed process and can still change the repo.
 - `direct:claude` and `direct:gpt` could not be probed (not logged in on the test host); they use the same argv shape as the gateway runners.
 
 Ordering for one call: agents whose quota is limited in `limits.json` are dropped (see [Subagent models and usage limits](subagents.md#subagent-models-and-usage-limits); `outside-agent.sh reset <agent|quota-group>` clears one). The rest are sorted by, in priority order: caller's own model family last (including `delegate`), recent auth failure last, quota band and bucket, transport tier (`kiro-cli`/`kiro-acp` before `kiro-gw`), then least recently used. Candidates are tried in that order until one succeeds.
@@ -38,18 +38,40 @@ Quota usage at 60% demotes a group; at 85% it becomes a last resort within the h
 The snapshot is refreshed at Pi startup/reload; outside-agent ordering only reads the cache and never refreshes it.
 
 ```bash
-outside-agent.sh run --purpose review --from gemini "..."                         # automatic
+~/.pi/agent/bin/outside-agent status --cwd /path/to/repo [--json]                # check local per-repo scope
+outside-agent.sh run --purpose review --from gemini --cwd /path/to/repo "..."    # automatic (within scope)
 outside-agent.sh run --purpose review --from gemini --runner kiro-cli --family gpt "..."
-outside-agent.sh run --purpose review --allow-exec --from gemini "..."              # reviewer may run tests, repo write-protected
-outside-agent.sh run --purpose review --from gemini --runner kiro-acp "..."        # opt-in, read-only
+outside-agent.sh run --purpose review --allow-exec --from gemini "..."           # reviewer may run tests, repo write-protected
+outside-agent.sh run --purpose review --from gemini --runner kiro-acp "..."      # opt-in, read-only
 outside-agent.sh run --purpose delegate --from gemini --agent kiro-cli:claude --allow-edits "..."
 outside-agent.sh run --purpose delegate --from gemini --tier better --allow-edits "..." # override normal -> better tier
-outside-agent.sh status | init [--force] | reset [agent|group]
+outside-agent.sh status [--cwd <dir>] [--json] | init [--force] | reset [agent|group]
 ```
+
+Each successful `run` prints `[outside-agent] used=<agent> [tier=…] [model=…] family=<fam> same_family=true|false|unknown [source=…] skipped=<…>` on stderr (`--from` also accepts `unknown`). Pi's `outside_agent` tool fails loud on empty stdout or missing `used=` metadata and surfaces `skipped` and same-family / unverified-family warnings in its result header.
 
 ## Host-local configuration
 
-`~/.pi/agent/host-local.json` v2 holds `harnesses` (per-harness allow flags), `outsideAgents` (canonical enabled IDs), `kiroGateway.mode` (`none` or `local`), `quota`, and `detected` (init's informational path/version cache). Missing harness flags allow that harness. Gateway candidates require local mode; if mode is absent, an existing `kiro-gateway.state` implies local. Detection never enables a harness.
+`~/.pi/agent/host-local.json` v2 holds `harnesses` (per-harness allow flags), `outsideAgents` (canonical enabled IDs), `outsideAgentScopes` (per-repo authorization scopes), `kiroGateway.mode` (`none` or `local`), `quota`, and `detected` (init's informational path/version cache). Missing harness flags allow that harness. Gateway candidates require local mode; if mode is absent, an existing `kiro-gateway.state` implies local. Detection never enables a harness.
+
+### Per-repo scopes (`outsideAgentScopes`)
+
+An enabled agent in `outsideAgents` means the CLI is installed, not permission to share a repository. `outside-agent.sh run` (and its stable `~/.pi/agent/bin/outside-agent` symlink managed by `sync-host.py`) enforces `outsideAgentScopes` **fail-closed**: if `host-local.json` is absent, corrupt, missing `outsideAgentScopes`, or has no matching entry for `--cwd` (or the current directory when omitted), `run` exits 2 before launching any CLI.
+
+```json
+"outsideAgentScopes": [
+  {
+    "repo": "/abs/path/to/repo",
+    "agents": ["direct:claude", "agy:gemini"],
+    "allow": ["review"]
+  }
+]
+```
+
+- **Repo matching:** compares canonical `git-common-dir` (ignoring ambient `GIT_*`), so subdirectories, symlinks, and linked worktrees match automatically while sibling repos, nested repos, separate clones, and non-git directories do not.
+- **Agents:** canonical IDs only (no aliases); `direct:pi` is disallowed because its provider follows mutable `settings.json`. Both pinned calls (`--agent`, `--runner kiro-acp`) and fallback ordering are intersected with the matched `agents` list.
+- **Capabilities (`allow`, default `["review"]`):** explicit flat tokens — `review` (read-only), `review-exec` (`review --allow-exec`), `investigate`, `delegate` (read-only), `delegate-edits` (`delegate --allow-edits`).
+- **Boundaries:** scopes authorize the execution context only (not prompt-content DLP) and never replace sandbox, network, or platform approvals. `status --cwd <dir> [--json]` inspects the scope for `<dir>` without exposing other repos' paths; `sync-host.py --doctor` fails on invalid schemas and warns on absent scopes or missing repo paths.
 
 When `outsideAgents` is absent, the legacy `outside-agents.conf` remains in use. Run `outside-agent.sh init --migrate` to copy its enabled entries without probing or deleting the file. `init` probes and writes the new list only when absent; `init --force` replaces it. Check `status` for the source and skipped agents.
 

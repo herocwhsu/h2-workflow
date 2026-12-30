@@ -152,7 +152,7 @@ export function computeFingerprint(pkgRoot: string): string {
 		}
 	}
 	const catalogRaw = readTextOrEmpty(path.join(resolved, catalogRel));
-	const payload = `v2\n${resolved}\n---host-config---\n${cfgRaw}\n---catalog---\n${catalogRaw}`;
+	const payload = `v3\n${resolved}\n---host-config---\n${cfgRaw}\n---catalog---\n${catalogRaw}`;
 	return crypto.createHash("sha256").update(payload, "utf-8").digest("hex");
 }
 

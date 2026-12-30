@@ -40,3 +40,11 @@ Follow these rules across all repositories. Repo-specific `AGENTS.md` / `CLAUDE.
 - **Keep reviews sharp and independent:** Give reviewers the diff, acceptance criteria, and already-run test output (so they don't waste turns re-running suites). Omit your own reasoning or claims of verification.
 - **Reviewers can confirm, not just read:** `reviewer-*` subagents and `outside_agent` with `allowExec: true` run commands in a sandbox where the repo is write-protected (macOS; elsewhere `reviewer-*` lose `bash` and `allowExec` is refused). Ask them to reproduce a suspected defect before reporting it. They cannot edit files.
 - **Verify subagent output directly:** Inspect `git diff` / `git show --stat` and test results yourself. Require `file:line` references and concrete failure scenarios for defects. Keep concurrent subagents `<= 3`.
+
+## 4. Cross-CLI External Review
+
+- Applies to Pi, Codex CLI, Claude Code, and agy. An enabled agent in `host-local.json` means the CLI is installed, not permission to share a repo.
+- **Check local scope first:** run `~/.pi/agent/bin/outside-agent status --cwd <repo>` (or `<installed-h2-workflow>/scripts/outside-agent.sh status --cwd <repo>`). If unconfigured or unmatched, ask the user; never add or widen `outsideAgentScopes` yourself.
+- **Run:** `~/.pi/agent/bin/outside-agent run --purpose review --from <claude|openai|gemini|unknown> --agent <approved-id> --family <family> --cwd <repo> "<prompt>"` (Pi: `outside_agent`). Codex CLI native subagents do not run Pi's cross-family allocator, so use `outside-agent` for cross-family reviews.
+- **Content & approvals:** `outsideAgentScopes` authorizes the execution context only, not prompt contents—send only relevant tracked source and exclude credentials, private settings, media, logs, and other repos. Scopes never replace sandbox, network, or platform approvals; if blocked, report it without switching providers.
+- **Verify output:** check exit status, substantive reply, `used=`, `family=`, `same_family=`, and `skipped=`; disclose any missing or same-family review in the result header.
