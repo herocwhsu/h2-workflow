@@ -9,6 +9,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHECKER = REPO_ROOT / "scripts" / "check-repo-harness.py"
@@ -135,6 +136,21 @@ class TestCheckRepoHarness(unittest.TestCase):
         listed = [pathlib.Path(p) for p in res.stdout.split()]
         self.assertNotIn(REPO_ROOT, listed)
         self.assertTrue(all(p.parent == REPO_ROOT.parent for p in listed))
+
+
+    def test_default_scan_skips_excluded_repos_but_an_explicit_path_still_checks_them(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("check_repo_harness", CHECKER)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td).resolve()
+            keep = _repo(base, "keep-me", {})
+            skip = _repo(base, "we-skills", {})
+            fake_root = _repo(base, "h2-workflow", {})
+            with unittest.mock.patch.object(mod, "H2_ROOT", fake_root):
+                self.assertEqual(mod.sibling_repos(), [keep])
+            self.assertEqual(_check(skip).returncode, 0)
 
 
 class TestCheckRepoHarnessEdges(unittest.TestCase):

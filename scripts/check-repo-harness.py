@@ -22,6 +22,8 @@ SEMGREP_RUNNER = H2_ROOT / "hooks" / "semgrep-runner.sh"
 HOOKCFG = H2_ROOT / "hooks" / "hookcfg.py"
 
 LEGACY_KEYS = ("harness", "hooks", "skill_packs")
+# Repos the default scan skips; naming one on the command line still checks it.
+EXCLUDED_REPOS = frozenset({"we-skills"})
 RETIRED_PATH_RE = re.compile(r"\.agent-skills-setup|/pi-workflow/")
 HISTORY_GLOBS = (
     "PROGRESS.md",
@@ -35,7 +37,7 @@ HISTORY_GLOBS = (
 def sibling_repos() -> list[pathlib.Path]:
     return sorted(
         p for p in H2_ROOT.parent.iterdir()
-        if p.is_dir() and p.resolve() != H2_ROOT and (p / ".git").exists()
+        if p.is_dir() and p.resolve() != H2_ROOT.resolve() and p.name not in EXCLUDED_REPOS and (p / ".git").exists()
     )
 
 
