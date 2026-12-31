@@ -20,7 +20,7 @@ Edit `catalog.json` `subagentTiers` to change model preference. Outside-agent na
 
 | Purpose | Tools | Writes |
 |---|---|---|
-| `review` | read files, search, `git` read commands | none |
+| `review` | read files, search; `git` read commands except on `kiro-cli:*`, `kiro-acp:*`, `direct:claude`, `direct:pi` (see [Capabilities](#capabilities-and-needs)) | none |
 | `review --allow-exec` | adds running commands (tests, scripts, `python`) | none to the repo; scratch directories and git-ignored build dirs are writable; macOS only |
 | `investigate` | read, search, run any command | none to the repo (same sandbox); scratch and ignored build dirs are writable |
 | `delegate` | same as `review` | none |
@@ -32,6 +32,19 @@ Enforcement differs by runner (probed on macOS, 2026-12-16):
 - Not restricted: reads (a reviewer can read `~/.ssh`), the network, and writes outside the repo (`~/.zshrc`, LaunchAgents; `~/.gitconfig`, `~/.config/git`, `.husky/`, `.pi/`, `~/.pi/agent/{agents,extensions,bin,host-local.json,host-local.json.lock,outside-agents.conf,trust.json,settings.json}`, the linked/running `h2-workflow` checkout, `OUTSIDE_AGENT_DIR/outside-agents.conf`, `~/.agent-skills-setup/outside-agents.conf`, their symlink hops, and ancestor directories are write-protected so a sandboxed agent cannot alter future runs). Hard links to tracked files and a project `.pi/agents` planted in a directory above the repo are not covered. Work handed to a daemon (`launchctl submit`, `docker run -v`) is done by an unsandboxed process and can still change the repo.
 - `direct:claude` and `direct:gpt` could not be probed (not logged in on the test host); they use the same argv shape as the gateway runners.
 
+### Capabilities and `--needs`
+
+A plain `review` gives each agent a different toolset, so a caller that needs `git show` or `git diff` must pick the agent. `status --json` lists `capabilities` per enabled agent (`read`, `grep`, `git_read`); with `--cwd` it lists only agents the repo's scope allows. The table lives in `catalog.py` and `test_outside_capabilities.py` fails if it drifts from `build_argv`.
+
+| Plain `review` | `git_read` |
+|---|---|
+| `kiro-gw:claude`, `kiro-gw:gpt`, `agy:gemini`, `direct:gpt` | yes |
+| `kiro-cli:*`, `kiro-acp:*`, `direct:claude`, `direct:pi` | no (files and search only) |
+
+`--needs git_read` (review only) keeps only authorized agents that have the capability. It runs after the scope and harness checks, so it can only narrow the set. It never turns on `--allow-exec`. If no authorized agent qualifies, or a pinned `--agent` lacks it, the call exits 2 without launching anything. Without `--needs`, `kiro-cli:*` still sorts first, and its prompt starts with a note that shell and git are unavailable and that it must say so if the change set is not in the prompt. With `--allow-exec` every agent except `kiro-acp:*` can run git. Embedding the diff in the prompt works for any agent.
+
+A denied tool call is detected only when the run fails (exit not 0) or prints nothing. A successful review that quotes a denial is never discarded.
+
 Ordering for one call: agents whose quota is limited in `limits.json` are dropped (see [Subagent models and usage limits](subagents.md#subagent-models-and-usage-limits); `outside-agent.sh reset <agent|quota-group>` clears one). The rest are sorted by, in priority order: caller's own model family last (including `delegate`), recent auth failure last, quota band and bucket, transport tier (`kiro-cli`/`kiro-acp` before `kiro-gw`), then least recently used. Candidates are tried in that order until one succeeds.
 
 Quota usage at 60% demotes a group; at 85% it becomes a last resort within the higher-priority ordering. Below 60%, lower usage buckets come first.
@@ -41,6 +54,7 @@ The snapshot is refreshed at Pi startup/reload; outside-agent ordering only read
 ~/.pi/agent/bin/outside-agent status --cwd /path/to/repo [--json]                # check local per-repo scope
 outside-agent.sh run --purpose review --from gemini --cwd /path/to/repo "..."    # automatic (within scope)
 outside-agent.sh run --purpose review --from gemini --runner kiro-cli --family gpt "..."
+outside-agent.sh run --purpose review --needs git_read --from gemini "..."       # only agents that can run git show/diff
 outside-agent.sh run --purpose review --allow-exec --from gemini "..."           # reviewer may run tests, repo write-protected
 outside-agent.sh run --purpose review --from gemini --runner kiro-acp "..."      # opt-in, read-only
 outside-agent.sh run --purpose delegate --from gemini --agent kiro-cli:claude --allow-edits "..."
