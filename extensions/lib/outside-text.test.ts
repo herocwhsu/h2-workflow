@@ -78,6 +78,24 @@ test("describeOutsideAgents lists only what this host can run", () => {
 	assert.doesNotMatch(text, /codex|kiro|gpt/);
 });
 
+test("describeOutsideAgents says which enabled agents lack git in plain review", () => {
+	const text = describeOutsideAgents({
+		agents: ["kiro-cli:claude", "kiro-gw:claude"],
+		capabilities: { "kiro-cli:claude": ["read", "grep"], "kiro-gw:claude": ["read", "grep", "git_read"] },
+	});
+	assert.match(text, /without git in plain review: kiro-cli:claude/);
+	assert.match(text, /needs/);
+	assert.match(text, /scope/i);
+});
+
+test("describeOutsideAgents stays silent about git when every agent has it or capabilities are unknown", () => {
+	assert.doesNotMatch(
+		describeOutsideAgents({ agents: ["kiro-gw:claude"], capabilities: { "kiro-gw:claude": ["read", "grep", "git_read"] } }),
+		/without git/,
+	);
+	assert.doesNotMatch(describeOutsideAgents({ agents: ["kiro-cli:claude"] }), /without git/);
+});
+
 test("describeOutsideAgents uses resolved status families for direct pi", () => {
 	assert.match(describeOutsideAgents({ agents: ["direct:pi"], families: ["claude"] }), /families: claude/);
 });

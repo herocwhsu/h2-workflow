@@ -34,9 +34,11 @@ from .catalog import (
     MIN_TIMEOUT,
     MODEL_RE,
     MULTI_FAMILY_AGENTS,
+    NEEDS,
     RUNNERS,
     TIERS,
     ModelsError,
+    capabilities,
     load_models,
     model_family,
     model_for,
@@ -82,6 +84,10 @@ def cmd_run(a: argparse.Namespace) -> int:
     bad = exec_flag_error(a)
     if bad:
         _say(bad)
+        return 2
+    needs = list(dict.fromkeys(getattr(a, "needs", None) or []))
+    if needs and a.purpose != "review":
+        _say("--needs applies to --purpose review only")
         return 2
     tier = getattr(a, "tier", None)
     if tier and a.model:
@@ -176,6 +182,17 @@ def cmd_run(a: argparse.Namespace) -> int:
             _say(str(e))
             return 2
     conf, capability_skipped = state.filter_allowed(conf)
+    if needs:
+        have = [c for c in conf if set(needs) <= set(capabilities(c, getattr(a, "allow_exec", False)))]
+        if not have:
+            _say(
+                f"no authorized candidate provides {','.join(needs)} "
+                f"(candidates: {' '.join(conf) or 'none'}); put the diff or file contents in the prompt "
+                "or choose an agent that has it (see `status --json` capabilities)"
+            )
+            return 2
+        capability_skipped += [(c, f"lacks {','.join(needs)}") for c in conf if c not in have]
+        conf = have
     loaded = state.load_state()
     now = _now()
     catalog = qlimits.load_catalog()
@@ -486,8 +503,10 @@ def _status_json(cwd: str | None = None) -> int:
     out["families"] = sorted({fam.get(f, f) for f in families})
     out["runners"] = sorted({KINDS[n].runner for n in listed})
     out["limited"] = state._blocked(listed)
+    out["capabilities"] = {n: list(capabilities(n)) for n in listed}
     if cwd is not None:
         ev = agent_scopes.evaluate_scope(cwd)
+        out["capabilities"] = {n: list(capabilities(n)) for n in listed if n in ev.agents}
         out["scope"] = {
             "configured": ev.configured,
             "matched": ev.matched,
@@ -656,6 +675,12 @@ def main(argv: list[str]) -> int:
     )
     r.add_argument("--cwd")
     r.add_argument("--allow-edits", action="store_true")
+    r.add_argument(
+        "--needs",
+        action="append",
+        choices=NEEDS,
+        help="review only: keep only authorized agents that provide this capability; never widens permissions",
+    )
     r.add_argument(
         "--allow-exec",
         action="store_true",

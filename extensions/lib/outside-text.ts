@@ -5,6 +5,7 @@
 export interface OutsideCapabilities {
 	agents: string[];
 	families?: string[];
+	capabilities?: Record<string, string[]>;
 }
 
 export interface UsedAgent {
@@ -71,5 +72,8 @@ export function describeOutsideAgents(caps: OutsideCapabilities | undefined): st
 		return "No outside agents are enabled on this host (see `outside-agent.sh status`).";
 	}
 	const families = [...new Set(caps.families ?? caps.agents.map((a) => FAMILY_LABEL[a.split(":")[1]] ?? a.split(":")[1]))].sort();
-	return `Enabled on this host: ${caps.agents.join(", ")} (families: ${families.join(", ")}).`;
+	const base = `Enabled on this host: ${caps.agents.join(", ")} (families: ${families.join(", ")}).`;
+	const noGit = caps.capabilities ? caps.agents.filter((a) => caps.capabilities?.[a] && !caps.capabilities[a].includes("git_read")) : [];
+	if (noGit.length === 0) return base;
+	return `${base} Agents without git in plain review: ${noGit.join(", ")} (files and grep only; put the diff in the prompt, or pass needs: ["git_read"] to route around them). Runtime scope can narrow this further.`;
 }

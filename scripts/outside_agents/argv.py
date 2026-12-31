@@ -25,6 +25,12 @@ AGY_REVIEW_NOTE = (
     "or path outside the repository is refused and "
     "ends this review with no answer."
 )
+KIRO_CLI_REVIEW_NOTE = (
+    "Shell and git are unavailable in this run: do not try to run commands. Use your file read, "
+    "grep and glob tools on files in this repository, plus any diff or command output in this prompt. "
+    "If the change set you were asked to review is not in this prompt, say that you cannot establish "
+    "the diff instead of guessing it."
+)
 AGY_EXEC_REVIEW_NOTE = (
     "You are running in read-only plan mode under a repo write-protection sandbox. "
     "Use shell commands to inspect files and reproduce issues (scratch files go in /tmp); "
@@ -144,6 +150,8 @@ def build_argv(
             trust = "fs_read,fs_write,grep,glob,execute_bash"
         else:
             trust = "fs_read,grep,glob"
+        if purpose == "review" and not exec_ok:
+            prompt = f"{KIRO_CLI_REVIEW_NOTE}\n\n{prompt}"
         argv = [
             "kiro-cli",
             "chat",

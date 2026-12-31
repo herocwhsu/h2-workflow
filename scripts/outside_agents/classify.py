@@ -9,7 +9,7 @@ from .common import _now
 AUTH_RE = re.compile(r"not logged in|\b401\b|unauthorized|/login", re.I)
 RATE_RE = re.compile(r"usage limit|quota|limit reached", re.I)
 TOOL_DENIAL_RE = re.compile(
-    r"tool required.*permission|auto-denied|cannot prompt for|requires approval|approval required|tool refused",
+    r"tool required.*permission|auto-denied|cannot prompt for|requires approval|approval required|tool refused|this non-interactive run does not allow this call",
     re.I,
 )
 # On rc 0 a real answer can mention "quota" or "401", so only a short output that
@@ -36,7 +36,13 @@ _REASON_STATUS = re.compile(
 # Only failures that reach error_reason: classify() already turns quota, usage-limit and login messages
 # into rate_limit or auth, and those results carry no reason.
 _REASON_PHRASES = (
-    ("tool refused", re.compile(r"auto-denied|cannot prompt for|tool required.*permission", re.I)),
+    (
+        "tool refused",
+        re.compile(
+            r"auto-denied|cannot prompt for|tool required.*permission|this non-interactive run does not allow this call",
+            re.I,
+        ),
+    ),
     ("too many requests", re.compile(r"too ?many ?requests", re.I)),
     ("rate limit", re.compile(r"rate[-_ ]?limit", re.I)),
     ("request too large", re.compile(r"request (?:is )?too large|payload too large", re.I)),

@@ -66,6 +66,7 @@ interface HostOutsideAgents {
 	agents: string[];
 	families: string[];
 	runners: string[];
+	capabilities?: Record<string, string[]>;
 }
 
 /** Agents enabled by host-local.json (or legacy outside-agents.conf); read once at load (`/reload` after editing). */
@@ -78,7 +79,12 @@ function readHostOutsideAgents(): HostOutsideAgents | undefined {
 		});
 		const parsed = JSON.parse(out) as Partial<HostOutsideAgents>;
 		if (!Array.isArray(parsed.agents)) return undefined;
-		return { agents: parsed.agents, families: parsed.families ?? [], runners: parsed.runners ?? [] };
+		return {
+			agents: parsed.agents,
+			families: parsed.families ?? [],
+			runners: parsed.runners ?? [],
+			...(parsed.capabilities ? { capabilities: parsed.capabilities } : {}),
+		};
 	} catch {
 		return undefined;
 	}
@@ -96,6 +102,7 @@ interface RunArgs {
 	effort?: string;
 	allowEdits?: boolean;
 	allowExec?: boolean;
+	needs?: string[];
 	timeout?: number;
 	cwd: string;
 	rubric?: boolean;
@@ -106,6 +113,7 @@ export function buildArgv(a: RunArgs): string[] {
 	if (a.timeout !== undefined) argv.push("--timeout", String(effectiveTimeout(a.purpose, a.timeout)));
 	if (a.allowEdits) argv.push("--allow-edits");
 	if (a.allowExec) argv.push("--allow-exec");
+	for (const n of a.needs ?? []) argv.push("--needs", n);
 	if (a.runner) argv.push("--runner", a.runner);
 	if (a.family) argv.push("--family", a.family);
 	if (a.agent) argv.push("--agent", a.agent);
@@ -216,6 +224,11 @@ export default function (pi: ExtensionAPI) {
 			effort: Type.Optional(StringEnum(["low", "medium", "high", "xhigh", "max"] as const, { description: "agy effort; needs model" })),
 			allowEdits: Type.Optional(Type.Boolean({ description: "Let a delegate edit files. Default false" })),
 			allowExec: Type.Optional(Type.Boolean({ description: "review only: let the reviewer run commands (tests, scripts) with the repo write-protected by an OS sandbox (macOS). Default false" })),
+			needs: Type.Optional(
+				Type.Array(StringEnum(["git_read"] as const), {
+					description: "review only: keep only agents that can run read-only git commands (git show/diff/log). Fails instead of falling back when none qualify; never widens permissions",
+				}),
+			),
 			timeout: Type.Optional(Type.Number({ description: "Seconds per agent (default and minimum 1200)" })),
 			cwd: Type.Optional(Type.String({ description: "Working directory (default: session cwd)" })),
 			rubric: Type.Optional(Type.Boolean({ description: "Append evaluator rubric (review only)" })),
@@ -236,6 +249,7 @@ export default function (pi: ExtensionAPI) {
 					effort: params.effort as string | undefined,
 					allowEdits: params.allowEdits,
 					allowExec: params.allowExec,
+					needs: params.needs as string[] | undefined,
 					timeout: params.timeout,
 					cwd: params.cwd ? path.resolve(ctx.cwd, params.cwd) : ctx.cwd,
 					rubric: params.rubric,

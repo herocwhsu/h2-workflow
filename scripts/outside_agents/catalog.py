@@ -60,6 +60,31 @@ _KIRO_GW_ALIAS = {"kiro-gw:claude": "claude-kiro", "kiro-gw:gpt": "codex-kiro"}
 _DIRECT_BIN = {"agy:gemini": "agy", "direct:claude": "claude", "direct:gpt": "codex", "direct:pi": "pi"}
 
 
+NEEDS = ("git_read",)
+# What a plain (no --allow-exec) review can do. argv.py stays the source of the real permission flags;
+# test_outside_capabilities.py fails if this table and build_argv drift apart.
+_REVIEW_CAPS = {
+    "kiro-cli:claude": ("read", "grep"),
+    "kiro-cli:gpt": ("read", "grep"),
+    "kiro-gw:claude": ("read", "grep", "git_read"),
+    "kiro-gw:gpt": ("read", "grep", "git_read"),
+    "kiro-acp:claude": ("read", "grep"),
+    "kiro-acp:gpt": ("read", "grep"),
+    "agy:gemini": ("read", "grep", "git_read"),
+    "direct:claude": ("read", "grep"),
+    "direct:gpt": ("read", "grep", "git_read"),
+    "direct:pi": ("read", "grep"),
+}
+_NO_EXEC = frozenset({"kiro-acp:claude", "kiro-acp:gpt"})
+
+
+def capabilities(name: str, allow_exec: bool = False) -> tuple[str, ...]:
+    caps = _REVIEW_CAPS[resolve_agent(name)]
+    if allow_exec and resolve_agent(name) not in _NO_EXEC and "git_read" not in caps:
+        return (*caps, "git_read")
+    return caps
+
+
 def pi_model() -> tuple[str | None, str | None]:
     import agentfs
     from datetime import datetime

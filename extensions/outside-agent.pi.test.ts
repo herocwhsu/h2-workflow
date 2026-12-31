@@ -109,6 +109,54 @@ esac
 	}
 });
 
+test("outside_agent forwards needs as --needs and describes agents without git", async () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "outside-needs-"));
+	const script = path.join(tmp, "fake-outside.sh");
+	const argvLog = path.join(tmp, "argv.log");
+	fs.writeFileSync(
+		script,
+		`#!/bin/sh
+if [ "$1" = "status" ]; then
+  echo '{"agents":["kiro-cli:claude","kiro-gw:claude"],"families":["claude"],"runners":["kiro-cli","kiro-gw"],"capabilities":{"kiro-cli:claude":["read","grep"],"kiro-gw:claude":["read","grep","git_read"]}}'
+  exit 0
+fi
+printf '%s\\n' "$@" > "$FAKE_ARGV_LOG"
+echo ok
+echo "[outside-agent] used=kiro-gw:claude model=m family=claude same_family=false skipped=-" >&2
+`,
+		{ mode: 0o755 },
+	);
+	const saved = { ...process.env };
+	process.env.OUTSIDE_AGENT_SH = script;
+	process.env.FAKE_ARGV_LOG = argvLog;
+	delete process.env.H2_WORKFLOW_DISABLE_OUTSIDE;
+	try {
+		let spec: { description: string; execute: (...a: unknown[]) => Promise<{ details: { isError?: boolean } }> } | undefined;
+		const api = {
+			on() {},
+			registerCommand() {},
+			registerTool(t: typeof spec & { name: string }) {
+				if (t.name === "outside_agent") spec = t;
+			},
+		} as unknown as ExtensionAPI;
+		outsideAgentExtension(api);
+		assert.match(spec?.description ?? "", /without git in plain review: kiro-cli:claude/);
+		const res = await spec!.execute(
+			"n1",
+			{ purpose: "review", prompt: "check", needs: ["git_read"] },
+			undefined,
+			undefined,
+			{ cwd: tmp, model: { provider: "openai-codex", id: "gpt-6.1-sol" } },
+		);
+		assert.equal(res.details.isError, false);
+		const args = fs.readFileSync(argvLog, "utf8").trim().split("\n");
+		assert.equal(args[args.indexOf("--needs") + 1], "git_read");
+	} finally {
+		process.env = saved;
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
 function setupExtension(envOverrides: Record<string, string | undefined> = {}) {
 	const saved = { ...process.env };
 	for (const [k, v] of Object.entries(envOverrides)) {
