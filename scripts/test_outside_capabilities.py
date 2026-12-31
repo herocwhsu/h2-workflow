@@ -228,11 +228,17 @@ class TestNeedsAndStatus(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             oa_commands.main(["status", "--json", "--cwd", str(self.repo)])
-        self.assertEqual(sorted(json.loads(out.getvalue())["capabilities"]), ["kiro-gw:claude"])
+        data = json.loads(out.getvalue())
+        self.assertEqual(sorted(data["capabilities"]), ["kiro-gw:claude"])
+        self.assertEqual(data["agents"], ["kiro-gw:claude"])
+        self.assertEqual(data["runners"], ["kiro-gw"])
+        self.assertEqual(data["families"], ["claude"])
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             oa_commands.main(["status", "--json", "--cwd", str(self.other)])
-        self.assertEqual(json.loads(out.getvalue())["capabilities"], {})
+        data = json.loads(out.getvalue())
+        self.assertEqual(data["capabilities"], {})
+        self.assertEqual((data["agents"], data["runners"], data["families"]), ([], [], []))
 
 
 if __name__ == "__main__":

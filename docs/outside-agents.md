@@ -20,30 +20,30 @@ Edit `catalog.json` `subagentTiers` to change model preference. Outside-agent na
 
 | Purpose | Tools | Writes |
 |---|---|---|
-| `review` | read files, search; `git` read commands except on `kiro-cli:*`, `kiro-acp:*`, `direct:claude`, `direct:pi` (see [Capabilities](#capabilities-and-needs)) | none |
+| `review` | read files, search; `git` read commands except on `kiro-cli:*`, `kiro-acp:*`, `direct:claude`, `direct:pi` (see [Capabilities](#capabilities-and---needs)) | none |
 | `review --allow-exec` | adds running commands (tests, scripts, `python`) | none to the repo; scratch directories and git-ignored build dirs are writable; macOS only |
 | `investigate` | read, search, run any command | none to the repo (same sandbox); scratch and ignored build dirs are writable |
 | `delegate` | same as `review` | none |
 | `delegate --allow-edits` | all tools, edits allowed | repo files |
 
 Enforcement differs by runner (probed on macOS, 2026-12-16):
-- `review` and `delegate` without edits: `kiro-cli:*` refuses tools outside `--trust-tools`. `kiro-gw:claude` and `direct:claude` run with `--permission-mode default`, so a user `defaultMode: bypassPermissions` in `~/.claude/settings.json` cannot widen the allowlist. `kiro-gw:gpt`, `direct:gpt` and `kiro-acp:gpt` run in codex's `read-only` sandbox. `agy` runs `--mode plan --settings <AGY_REVIEW_ALLOW only>`, which replaces your global `~/.gemini/antigravity-cli/settings.json` allowlist. `agy` enforces that only inside its `trustedWorkspaces`; in any other directory it wrote a file during testing, so the call is refused there.
+- `review` and `delegate` without edits: `kiro-cli:*` refuses tools outside `--trust-tools`. `kiro-gw:claude` runs with `--permission-mode default` and `direct:claude` with `--permission-mode plan` (no shell allowlist), so a user `defaultMode: bypassPermissions` in `~/.claude/settings.json` cannot widen the allowlist. `kiro-gw:gpt`, `direct:gpt` and `kiro-acp:gpt` run in codex's `read-only` sandbox. `agy` runs `--mode plan --settings <AGY_REVIEW_ALLOW only>`, which replaces your global `~/.gemini/antigravity-cli/settings.json` allowlist. `agy` enforces that only inside its `trustedWorkspaces`; in any other directory it wrote a file during testing, so the call is refused there.
 - `review --allow-exec` and `investigate`: the call runs under `sandbox-exec`. The repo's real path is write-protected, except git-ignored directories (the running/linked `h2-workflow` checkout itself is fully write-protected, including git-ignored directories such as `__pycache__`, to prevent code poisoning). `.env*`, `.git` and git's own directories are denied even inside those (in a linked worktree they live outside the root). This stops shell redirects, `python open(..., 'w')` and file-write tools on every runner. The repo's `git status` is read before and after, including after a timeout, and the result is discarded with an error if it changed or cannot be read. With the sandbox active, a directory that is not a git repository, a repo path containing a double quote, or a root that contains your home directory is refused. `--allow-exec` is also refused without `sandbox-exec` (Linux is not implemented yet) and for `kiro-acp`; `investigate` without it prints a warning and runs unrestricted. codex runs with `danger-full-access` under this sandbox, because its own `workspace-write` sandbox cannot nest inside `sandbox-exec`.
 - Not restricted: reads (a reviewer can read `~/.ssh`), the network, and writes outside the repo (`~/.zshrc`, LaunchAgents; `~/.gitconfig`, `~/.config/git`, `.husky/`, `.pi/`, `~/.pi/agent/{agents,extensions,bin,host-local.json,host-local.json.lock,outside-agents.conf,trust.json,settings.json}`, the linked/running `h2-workflow` checkout, `OUTSIDE_AGENT_DIR/outside-agents.conf`, `~/.agent-skills-setup/outside-agents.conf`, their symlink hops, and ancestor directories are write-protected so a sandboxed agent cannot alter future runs). Hard links to tracked files and a project `.pi/agents` planted in a directory above the repo are not covered. Work handed to a daemon (`launchctl submit`, `docker run -v`) is done by an unsandboxed process and can still change the repo.
-- `direct:claude` and `direct:gpt` could not be probed (not logged in on the test host); they use the same argv shape as the gateway runners.
+- `direct:claude` and `direct:gpt` could not be probed (not logged in on the test host); `direct:gpt` uses the same argv shape as `kiro-gw:gpt`; `direct:claude` runs `--permission-mode plan` in review and has no git allowlist.
 
 ### Capabilities and `--needs`
 
-A plain `review` gives each agent a different toolset, so a caller that needs `git show` or `git diff` must pick the agent. `status --json` lists `capabilities` per enabled agent (`read`, `grep`, `git_read`); with `--cwd` it lists only agents the repo's scope allows. The table lives in `catalog.py` and `test_outside_capabilities.py` fails if it drifts from `build_argv`.
+A plain `review` gives each agent a different toolset, so a caller that needs `git show` or `git diff` must pick the agent. `status --json` lists `capabilities` per enabled agent (`read`, `grep`, `git_read`); with `--cwd`, `agents`, `runners`, `families`, `skipped` and `capabilities` list only agents the repo's scope allows (all empty when no scope matches). The table lives in `catalog.py` and `test_outside_capabilities.py` fails if it drifts from `build_argv`.
 
 | Plain `review` | `git_read` |
 |---|---|
 | `kiro-gw:claude`, `kiro-gw:gpt`, `agy:gemini`, `direct:gpt` | yes |
-| `kiro-cli:*`, `kiro-acp:*`, `direct:claude`, `direct:pi` | no (files and search only) |
+| `kiro-cli:*`, `kiro-acp:*`, `direct:claude`, `direct:pi` | no (files and search only; `kiro-acp:gpt` is marked no because git under its read-only sandbox was not probed) |
 
 `--needs git_read` (review only) keeps only authorized agents that have the capability. It runs after the scope and harness checks, so it can only narrow the set. It never turns on `--allow-exec`. If no authorized agent qualifies, or a pinned `--agent` lacks it, the call exits 2 without launching anything. Without `--needs`, `kiro-cli:*` still sorts first, and its prompt starts with a note that shell and git are unavailable and that it must say so if the change set is not in the prompt. With `--allow-exec` every agent except `kiro-acp:*` can run git. Embedding the diff in the prompt works for any agent.
 
-A denied tool call is detected only when the run fails (exit not 0) or prints nothing. A successful review that quotes a denial is never discarded.
+A denied tool call is detected only when the run fails (exit not 0) or prints nothing; the exception is `agy`, whose exit-0 run is also discarded when its stderr names a refused tool. A successful review that quotes a denial is never discarded.
 
 Ordering for one call: agents whose quota is limited in `limits.json` are dropped (see [Subagent models and usage limits](subagents.md#subagent-models-and-usage-limits); `outside-agent.sh reset <agent|quota-group>` clears one). The rest are sorted by, in priority order: caller's own model family last (including `delegate`), recent auth failure last, quota band and bucket, transport tier (`kiro-cli`/`kiro-acp` before `kiro-gw`), then least recently used. Candidates are tried in that order until one succeeds.
 

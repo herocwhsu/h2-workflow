@@ -497,6 +497,11 @@ def _status_json(cwd: str | None = None) -> int:
     except ConfError as e:
         listed, out = [], {"agents": [], "error": str(e)}
     out["source"] = state.source()
+    ev = agent_scopes.evaluate_scope(cwd) if cwd is not None else None
+    if ev is not None:
+        listed = [n for n in listed if n in ev.agents]
+        out["agents"] = listed
+        out["skipped"] = {n: why for n, why in out.get("skipped", {}).items() if n in ev.agents}
     fam = {"openai": "gpt"}
     pi_family = model_family(pi_model()[0] or '')
     families = [pi_family if n == 'direct:pi' else KINDS[n].family for n in listed]
@@ -504,9 +509,7 @@ def _status_json(cwd: str | None = None) -> int:
     out["runners"] = sorted({KINDS[n].runner for n in listed})
     out["limited"] = state._blocked(listed)
     out["capabilities"] = {n: list(capabilities(n)) for n in listed}
-    if cwd is not None:
-        ev = agent_scopes.evaluate_scope(cwd)
-        out["capabilities"] = {n: list(capabilities(n)) for n in listed if n in ev.agents}
+    if ev is not None:
         out["scope"] = {
             "configured": ev.configured,
             "matched": ev.matched,
