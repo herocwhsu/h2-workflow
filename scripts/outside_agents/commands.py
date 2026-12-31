@@ -72,7 +72,10 @@ def cmd_run(a: argparse.Namespace) -> int:
     else:
         _say("a prompt or --prompt-file is required")
         return 2
-    size = len(raw_prompt.encode("utf-8"))
+    if "\0" in raw_prompt:
+        _say("prompt contains a NUL byte, which cannot be passed as a command-line argument")
+        return 2
+    size = len(raw_prompt.encode("utf-8", "surrogateescape"))
     if size > MAX_PROMPT_BYTES:
         _say(
             f"prompt is too large ({size} bytes; limit {MAX_PROMPT_BYTES}): every agent receives it as one "
@@ -355,6 +358,9 @@ def cmd_run(a: argparse.Namespace) -> int:
             notes[-1] = f"{name}(rate_limit until {datetime.fromisoformat(limit['until']).astimezone():%Y-%m-%d %H:%M})"
         elif cls == "auth":
             state.record_auth(name, _now() + AUTH_DEMOTE)
+        elif cls == "too_large":
+            _say(f"{name}: {out.strip()}; trying next candidate")
+            continue
         elif cls == "error":
             if TOOL_DENIAL_RE.search(out):
                 _say(f"{name} tool permission denied, trying next candidate:\n{out.strip()}")

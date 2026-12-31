@@ -180,6 +180,83 @@ class TestOversizedPrompt(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(calls), 1)
 
+    def test_a_prompt_that_is_not_valid_utf8_is_measured_not_crashed_on(self):
+        rc, calls, err = self._run("\udcff" * (oa_commands.MAX_PROMPT_BYTES + 1))
+        self.assertEqual((rc, calls), (2, []))
+        self.assertIn("too large", err)
+
+    def test_a_prompt_with_a_nul_byte_is_refused_with_exit_2(self):
+        rc, calls, err = self._run("p\0q")
+        self.assertEqual((rc, calls), (2, []))
+        self.assertIn("NUL", err)
+
+    def test_a_too_large_command_line_falls_through_to_an_agent_that_can_take_it(self):
+        (self.agent / "host-local.json").write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "outsideAgents": ["kiro-gw:claude", "kiro-cli:claude"],
+                    "kiroGateway": {"mode": "local"},
+                    "outsideAgentScopes": [
+                        {"repo": str(self.repo), "agents": ["kiro-gw:claude", "kiro-cli:claude"], "allow": ["review"]}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        seen = []
+
+        def fake(name, *a, **kw):
+            seen.append(name)
+            if name == "kiro-gw:claude":
+                return ("too_large", "prompt is too large for kiro-gw:claude: its command line has a 600315-byte argument")
+            return ("ok", "LGTM")
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+            unittest.mock.patch.object(oa_runner, "run_one", side_effect=fake),
+            unittest.mock.patch.object(oa_telemetry, "_log_attempt"),
+            unittest.mock.patch.object(oa_telemetry, "_log_outside_run"),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = oa_commands.main(
+                ["run", "--purpose", "review", "--from", "gemini", "--cwd", str(self.repo), "--needs", "git_read", "x"]
+            )
+        self.assertEqual((rc, seen), (2, ["kiro-gw:claude"]), "only agent left after --needs: nothing to fall back to")
+        self.assertIn("too large", err.getvalue())
+        seen.clear()
+        with (
+            unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+            unittest.mock.patch.object(oa_runner, "run_one", side_effect=fake),
+            unittest.mock.patch.object(oa_commands, "order_candidates", side_effect=lambda c, *a, **k: (["kiro-gw:claude", "kiro-cli:claude"], [])),
+            unittest.mock.patch.object(oa_telemetry, "_log_attempt"),
+            unittest.mock.patch.object(oa_telemetry, "_log_outside_run"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = oa_commands.main(
+                ["run", "--purpose", "review", "--from", "gemini", "--cwd", str(self.repo), "x"]
+            )
+        self.assertEqual((rc, seen), (0, ["kiro-gw:claude", "kiro-cli:claude"]), err.getvalue())
+        self.assertIn("trying next candidate", err.getvalue())
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+            unittest.mock.patch.object(oa_runner, "run_one", side_effect=fake),
+            unittest.mock.patch.object(oa_telemetry, "_log_attempt"),
+            unittest.mock.patch.object(oa_telemetry, "_log_outside_run"),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            seen.clear()
+            rc = oa_commands.main(
+                ["run", "--purpose", "review", "--from", "gemini", "--cwd", str(self.repo), "--agent", "kiro-gw:claude", "x"]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("too large", err.getvalue())
+
     def test_prompt_file_over_the_limit_is_refused_too(self):
         f = self.base / "big.txt"
         f.write_text("x" * (oa_commands.MAX_PROMPT_BYTES + 1), encoding="utf-8")
@@ -212,7 +289,7 @@ class TestFinalArgvSize(unittest.TestCase):
             argv = oa_argv.build_argv(name, prompt, "review", False)
             self.assertGreater(max(len(a.encode()) for a in argv), oa_runner.MAX_ARG_BYTES, name)
             (cls, msg), popen = self._run_one(name, prompt)
-            self.assertEqual(cls, "error", name)
+            self.assertEqual(cls, "too_large", name)
             self.assertIn("too large", msg, name)
             popen.assert_not_called()
 

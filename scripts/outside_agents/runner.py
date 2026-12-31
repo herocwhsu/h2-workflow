@@ -180,7 +180,7 @@ def run_one(
                 return "error", f"cannot read git status for {repo}; refusing to run commands without a baseline"
     biggest = max(len(a.encode("utf-8", "surrogateescape")) for a in argv)
     if biggest >= MAX_ARG_BYTES:
-        return "error", (
+        return "too_large", (
             f"prompt is too large for {name}: its command line has a {biggest}-byte argument "
             f"(limit {MAX_ARG_BYTES}; quotes in the prompt grow when the shell wrapper escapes them). "
             "Name file paths in the prompt and let the agent read them, or send a summary"
