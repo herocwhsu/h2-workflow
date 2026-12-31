@@ -93,10 +93,23 @@ function writeAgent(dir: string, name: string, frontmatter: string, body = "Be c
 	fs.writeFileSync(path.join(agentsDir, `${name}.md`), `---\nname: ${name}\ndescription: test\n${frontmatter}\n---\n\n${body}\n`, "utf8");
 }
 
-function setupSubagentTool() {
-	let execute: ((id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, ctx: unknown) => Promise<{ content: Array<{ text?: string }>; details: SubagentDetails }>) | undefined;
+function setupSubagentExtension() {
+	let execute:
+		| ((
+				id: string,
+				params: Record<string, unknown>,
+				signal: AbortSignal | undefined,
+				onUpdate: unknown,
+				ctx: unknown,
+		  ) => Promise<{ content: Array<{ text?: string }>; details: SubagentDetails }>)
+		| undefined;
+	const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
 	const api = {
-		on() {},
+		on(event: string, fn: (...args: unknown[]) => unknown) {
+			const list = handlers.get(event) ?? [];
+			list.push(fn);
+			handlers.set(event, list);
+		},
 		registerCommand() {},
 		registerTool(spec: { name: string; execute: typeof execute }) {
 			if (spec.name === "subagent") execute = spec.execute;
@@ -104,7 +117,11 @@ function setupSubagentTool() {
 	} as unknown as ExtensionAPI;
 	subagentExtension(api);
 	assert.ok(execute, "subagent tool must register");
-	return execute!;
+	return { execute: execute!, handlers };
+}
+
+function setupSubagentTool() {
+	return setupSubagentExtension().execute;
 }
 
 function makeCtx(
@@ -498,6 +515,107 @@ test("subagent discloses cross-family collisions (initial and post-retry), sessi
 		assert.match(failedChainText, /rev-claude → anthropic\/claude-opus-5-5.*same family as session/);
 		assert.match(failedChainText, /rev-fail → prov\/partial-fail/);
 		assert.match(failedChainText, /Chain stopped at step 2 \(rev-fail\)/);
+	} finally {
+		process.env = savedEnv;
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("subagent before_agent_start injects h2-subagent section only for antigravity provider", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-agy-prompt-"));
+	const agentDir = path.join(tmp, "agent");
+	fs.mkdirSync(agentDir, { recursive: true });
+	writeAgent(agentDir, "custom-reviewer", "tier: strong\ntools: read");
+	const savedEnv = { ...process.env };
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	try {
+		const { handlers } = setupSubagentExtension();
+		const beforeStart = handlers.get("before_agent_start") ?? [];
+		assert.ok(beforeStart.length > 0, "subagent must register before_agent_start");
+
+		const claudeEvent = { systemPromptOptions: { sections: {} as Record<string, string> } };
+		for (const fn of beforeStart) fn(claudeEvent, { cwd: tmp, model: { provider: "kiro-claude", id: "claude-opus-5.5" } });
+		assert.equal(claudeEvent.systemPromptOptions.sections["h2-subagent"], undefined);
+
+		const agyEvent = { systemPromptOptions: { sections: {} as Record<string, string> } };
+		for (const fn of beforeStart) {
+			fn(agyEvent, { cwd: tmp, model: { provider: "antigravity", id: "gemini-pro-orchestrator-neon" } });
+		}
+		const section = agyEvent.systemPromptOptions.sections["h2-subagent"];
+		assert.ok(section, "antigravity model must receive h2-subagent section");
+		assert.match(section, /pi__subagent/);
+		assert.match(section, /call_mcp_tool/);
+		assert.match(section, /custom-reviewer/);
+		assert.match(section, /reviewer-spec/);
+	} finally {
+		process.env = savedEnv;
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("single-mode crossFamily reviewer avoids the master session model family", async () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-single-cross-"));
+	const agentDir = path.join(tmp, "agent");
+	const workDir = path.join(tmp, "work");
+	fs.mkdirSync(agentDir, { recursive: true });
+	fs.mkdirSync(workDir, { recursive: true });
+	const { binPath, logPath } = makeFakePi(tmp);
+
+	const models = [
+		{ provider: "kiro-claude", id: "claude-opus-5.5" },
+		{ provider: "antigravity", id: "gemini-4-neon" },
+	];
+	const stateDir = path.join(agentDir, "state");
+	fs.mkdirSync(stateDir, { recursive: true });
+	const specs = models.map((m) => `${m.provider}/${m.id}`);
+	fs.writeFileSync(
+		path.join(stateDir, "host-models.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			probedAt: new Date().toISOString(),
+			inventory: [...specs].sort().join(","),
+			usable: specs,
+			unusable: {},
+		}),
+		"utf8",
+	);
+
+	writeAgent(
+		agentDir,
+		"solo-reviewer",
+		"model: kiro-claude/claude-opus-5.5, antigravity/gemini-4-neon\ntools: read\ncrossFamily: true",
+	);
+
+	const savedEnv = { ...process.env };
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	process.env.H2_LIMITS_FILE = path.join(stateDir, "limits.json");
+	process.env.H2_WORKFLOW_DISABLE_QUOTA = "1";
+	process.env.H2_SUBAGENT_PI_BIN = binPath;
+	process.env.FAKE_PI_LOG = logPath;
+
+	try {
+		const execTool = setupSubagentTool();
+		// Master is Claude -> solo crossFamily reviewer should pick Gemini
+		const resClaude = await execTool(
+			"c1",
+			{ agent: "solo-reviewer", task: "review diff" },
+			undefined,
+			undefined,
+			makeCtx(workDir, models),
+		);
+		assert.equal(resClaude.details.isError, false);
+		assert.equal(resClaude.details.results[0].model, "antigravity/gemini-4-neon");
+
+		// Master is Gemini -> solo crossFamily reviewer should pick Claude
+		const resGemini = await execTool(
+			"c2",
+			{ agent: "solo-reviewer", task: "review diff" },
+			undefined,
+			undefined,
+			makeCtx(workDir, [models[1], models[0]]),
+		);
+		assert.equal(resGemini.details.isError, false);
+		assert.equal(resGemini.details.results[0].model, "kiro-claude/claude-opus-5.5");
 	} finally {
 		process.env = savedEnv;
 		fs.rmSync(tmp, { recursive: true, force: true });

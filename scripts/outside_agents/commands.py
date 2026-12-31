@@ -49,6 +49,27 @@ from .common import UTC, _now, _say
 from .state import AUTH_DEMOTE, ConfError, order_candidates
 
 def cmd_run(a: argparse.Namespace) -> int:
+    prompt_file = getattr(a, "prompt_file", None)
+    if prompt_file is not None and a.prompt is not None:
+        _say("pass either a positional prompt or --prompt-file, not both")
+        return 2
+    if prompt_file is not None:
+        if not prompt_file.strip():
+            _say("--prompt-file path cannot be empty")
+            return 2
+        try:
+            raw_prompt = Path(prompt_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as e:
+            _say(f"--prompt-file {prompt_file}: {e}")
+            return 2
+        if not raw_prompt.strip():
+            _say(f"--prompt-file {prompt_file}: file is empty")
+            return 2
+    elif a.prompt is not None:
+        raw_prompt = a.prompt
+    else:
+        _say("a prompt or --prompt-file is required")
+        return 2
     if getattr(a, "rubric", False) and a.purpose != "review":
         _say("--rubric is only supported when --purpose is review")
         return 2
@@ -177,7 +198,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         reset = state._earliest_reset(conf, pi_resolved) or "n/a"
         _say(f"no candidate available; skipped={','.join(notes)}; earliest reset {reset}")
         return 2
-    prompt = apply_rubric(a.prompt) if getattr(a, "rubric", False) else a.prompt
+    prompt = apply_rubric(raw_prompt) if getattr(a, "rubric", False) else raw_prompt
     env = dict(os.environ)
     limited: set[str] = set()
     for name in order:
@@ -667,7 +688,11 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="Append multidimensional evaluator rubric to review prompt",
     )
-    r.add_argument("prompt")
+    r.add_argument(
+        "--prompt-file",
+        help="read prompt text from a UTF-8 file (resolved from process cwd) instead of a positional prompt",
+    )
+    r.add_argument("prompt", nargs="?")
     i = sub.add_parser("init")
     i.add_argument("--force", action="store_true")
     i.add_argument("--migrate", action="store_true")

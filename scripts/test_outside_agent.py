@@ -1036,6 +1036,65 @@ class TestSharedLimits(unittest.TestCase):
             self.assertEqual(rc_order, 0)
             self.assertEqual(launched, ["direct:gpt"])
 
+    def test_prompt_file_reads_prompt_literally_and_rejects_invalid_combinations(self):
+        import contextlib
+        import io
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = pathlib.Path(tmp) / "prompt.txt"
+            literal_prompt = 'Review `$(echo pwned)` and "quotes" literally.'
+            pfile.write_text(literal_prompt, encoding="utf-8")
+
+            seen: list[str] = []
+            def fake_run_one(name, prompt, *args, **kwargs):
+                seen.append(prompt)
+                return ("ok", "LGTM")
+
+            out = io.StringIO()
+            with (
+                unittest.mock.patch.object(oa_state, "read_conf", return_value=["agy:gemini"]),
+                unittest.mock.patch.object(oa_runner, "precheck", return_value=None),
+                unittest.mock.patch.object(oa_runner, "run_one", side_effect=fake_run_one),
+                contextlib.redirect_stdout(out),
+            ):
+                rc = oa_commands.main(["run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO), "--prompt-file", str(pfile)])
+                rc_dash = oa_commands.main(["run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO), "--", "--leading-dash prompt"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(rc_dash, 0)
+            self.assertEqual(seen, [literal_prompt, "--leading-dash prompt"])
+
+            # Reject passing both --prompt-file and positional prompt (including empty --prompt-file)
+            self.assertEqual(
+                oa_commands.main(["run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO), "--prompt-file", str(pfile), "inline"]),
+                2,
+            )
+            self.assertEqual(
+                oa_commands.main(["run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO), "--prompt-file", "", "inline"]),
+                2,
+            )
+            self.assertEqual(
+                oa_commands.main(["run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO), "--prompt-file", ""]),
+                2,
+            )
+            # Reject passing neither
+            self.assertEqual(
+                oa_commands.main(["run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO)]),
+                2,
+            )
+            # Reject missing file
+            self.assertEqual(
+                oa_commands.main(["run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO), "--prompt-file", str(pathlib.Path(tmp) / "missing.txt")]),
+                2,
+            )
+            # Reject empty/whitespace file
+            empty_file = pathlib.Path(tmp) / "empty.txt"
+            empty_file.write_text("   \n", encoding="utf-8")
+            self.assertEqual(
+                oa_commands.main(["run", "--purpose", "review", "--from", "claude", "--cwd", str(_TEST_REPO), "--prompt-file", str(empty_file)]),
+                2,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

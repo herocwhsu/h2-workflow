@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { antigravityOutsideAgentSection, isAntigravityProvider } from "./lib/antigravity-bridge.ts";
 import { modelFamily } from "./lib/model-family.ts";
 import { describeOutsideAgents, parseUsedLine, usedHeader } from "./lib/outside-text.ts";
 import { runCommandArgv } from "./lib/run-command.ts";
@@ -47,7 +48,12 @@ const MAX_OUTPUT_BYTES = 50 * 1024;
 function scriptPath(): string {
 	const override = process.env.OUTSIDE_AGENT_SH?.trim();
 	if (override) return override;
-	return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "scripts", "outside-agent.sh");
+	const here = fileURLToPath(import.meta.url);
+	try {
+		return path.resolve(path.dirname(fs.realpathSync(here)), "..", "scripts", "outside-agent.sh");
+	} catch {
+		return path.resolve(path.dirname(here), "..", "scripts", "outside-agent.sh");
+	}
 }
 
 /** Map the current pi model to outside-agent.sh's `--from` family (so it picks a different agent). */
@@ -178,6 +184,16 @@ export default function (pi: ExtensionAPI) {
 
 	const host = readHostOutsideAgents();
 	const hostList = (items: string[] | undefined) => (items && items.length > 0 ? items.join(", ") : "none on this host");
+
+	pi.on("before_agent_start", (event, ctx) => {
+		if (!isAntigravityProvider(ctx.model?.provider)) return;
+		if (!event.systemPromptOptions?.sections) return;
+		event.systemPromptOptions.sections["h2-outside-agent"] = antigravityOutsideAgentSection({
+			host,
+			scriptPath: scriptPath(),
+			from: familyOf(ctx.model?.provider, ctx.model?.id),
+		});
+	});
 
 	pi.registerTool({
 		name: "outside_agent",

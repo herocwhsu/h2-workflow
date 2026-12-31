@@ -348,7 +348,8 @@ export async function runSingleAgent(
 		}
 		failed.push(current.model);
 		const avoid = agent.crossFamily && peers ? peers.others() : [];
-		const next = pickRetry(candidatesOf(dispatchDefaults, agent), failed, resolve, current.family, avoid, notes);
+		const avoidSession = agent.crossFamily && dispatchDefaults.model ? modelFamily(dispatchDefaults.model) : undefined;
+		const next = pickRetry(candidatesOf(dispatchDefaults, agent), failed, resolve, current.family, avoid, notes, avoidSession);
 		if (!next) return result;
 		current = peers ? next : markSameAsSession(next, agent.crossFamily, dispatchDefaults.model);
 		peers?.update(next);
@@ -387,7 +388,7 @@ async function runSingleAgentOnce(
 	const modelPick =
 		pick ??
 		pickModels(
-			[{ candidates: candidatesOf(dispatchDefaults, agent) }],
+			[{ candidates: candidatesOf(dispatchDefaults, agent), crossFamily: agent.crossFamily }],
 			resolveOneModel(dispatchDefaults),
 			dispatchDefaults.model,
 		)[0];

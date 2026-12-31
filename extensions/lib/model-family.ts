@@ -60,6 +60,8 @@ export function pickModels(
 	});
 	const picks: ModelPick[] = new Array(requests.length);
 	const taken = new Set<ModelFamily>();
+	const rawSessionFamily = sessionModel ? modelFamily(sessionModel) : undefined;
+	const avoidSession = rawSessionFamily && rawSessionFamily !== "other" ? rawSessionFamily : undefined;
 	// Most constrained first: with two crossFamily tasks, order cannot cause an avoidable shared family.
 	const crossOrder = prepared
 		.map((p, i) => ({ p, i }))
@@ -72,7 +74,9 @@ export function pickModels(
 			taken.add(family);
 			continue;
 		}
-		const distinct = p.usable.find((m) => !taken.has(modelFamily(m)));
+		const distinct =
+			(avoidSession ? p.usable.find((m) => !taken.has(modelFamily(m)) && modelFamily(m) !== avoidSession) : undefined) ??
+			p.usable.find((m) => !taken.has(modelFamily(m)));
 		const model = distinct ?? p.usable[0];
 		taken.add(modelFamily(model));
 		picks[i] = { model, family: modelFamily(model), fallback: model !== p.firstChoice, collision: !distinct };
@@ -89,7 +93,8 @@ export function pickModels(
 
 /**
  * Next candidate after `failed` models were unusable. Prefers the same family, then any
- * family not in `avoid` (held by other cross-family tasks); flags a collision otherwise.
+ * family not in `avoid` (held by other cross-family tasks) and distinct from `avoidSession`
+ * when given, then any free family; flags a collision otherwise.
  */
 export function pickRetry(
 	candidates: string[] | undefined,
@@ -98,6 +103,7 @@ export function pickRetry(
 	preferFamily: ModelFamily,
 	avoid: ModelFamily[] = [],
 	notes: Record<string, string> = {},
+	avoidSession?: ModelFamily,
 ): ModelPick | undefined {
 	const usable: string[] = [];
 	for (const c of candidates ?? []) {
@@ -105,8 +111,12 @@ export function pickRetry(
 		if (r && !failed.includes(r) && !usable.includes(r)) usable.push(r);
 	}
 	const free = (m: string) => !avoid.includes(modelFamily(m));
+	const nonSession = avoidSession && avoidSession !== "other" ? (m: string) => modelFamily(m) !== avoidSession : undefined;
 	const model =
-		usable.find((m) => modelFamily(m) === preferFamily && free(m)) ?? usable.find(free) ?? usable[0];
+		usable.find((m) => modelFamily(m) === preferFamily && free(m)) ??
+		(nonSession ? usable.find((m) => free(m) && nonSession(m)) : undefined) ??
+		usable.find(free) ??
+		usable[0];
 	if (!model) return undefined;
 	const family = modelFamily(model);
 	return {

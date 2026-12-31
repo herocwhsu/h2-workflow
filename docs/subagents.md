@@ -2,7 +2,9 @@
 
 ## Subagent models and usage limits
 
-Bundled roles declare a `tier` (`strong` or `fast`) and, for the two reviewers, `crossFamily: true`, not fixed models. `catalog.json` `subagentTiers` lists the model ids of each tier in preference order and `subagentProviderOrder` the providers; a `model:` list in a user or project override still wins. Models matching `subagentLowPriority` (Antigravity's Claude, a small quota) are tried only after every other candidate.
+Bundled roles declare a `tier` (`strong` or `fast`) and, for the two reviewers, `crossFamily: true`, not fixed models. `crossFamily: true` steers reviewers away from both other parallel `crossFamily` tasks and the master session model's family whenever another family is usable (in single, parallel, chain, and retry modes, as well as `/agents`). `catalog.json` `subagentTiers` lists the model ids of each tier in preference order and `subagentProviderOrder` the providers; a `model:` list in a user or project override still wins. Models matching `subagentLowPriority` (Antigravity's Claude, a small quota) are tried only after every other candidate.
+
+When Pi runs on the `antigravity` provider (`pi-agy-provider`), `subagent` is currently exposed as a lazy MCP tool (`pi__subagent`) subject to Antigravity's ~3-minute MCP tool timeout; the extension injects an `h2-subagent` system-prompt section on `before_agent_start` only for `antigravity` sessions so the model can discover the tool and scope tasks accordingly.
 
 Edit `subagentTiers` for model preference; outside-agent names are derived through `outsideAgentModelNames`, with `outsideAgents` pins taking precedence (currently Kiro GPT).
 

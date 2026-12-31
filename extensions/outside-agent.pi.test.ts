@@ -108,3 +108,84 @@ esac
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}
 });
+
+function setupExtension(envOverrides: Record<string, string | undefined> = {}) {
+	const saved = { ...process.env };
+	for (const [k, v] of Object.entries(envOverrides)) {
+		if (v === undefined) delete process.env[k];
+		else process.env[k] = v;
+	}
+	const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+	const api = {
+		on(event: string, fn: (...args: unknown[]) => unknown) {
+			const list = handlers.get(event) ?? [];
+			list.push(fn);
+			handlers.set(event, list);
+		},
+		registerCommand() {},
+		registerTool() {},
+	} as unknown as ExtensionAPI;
+	try {
+		outsideAgentExtension(api);
+	} finally {
+		process.env = saved;
+	}
+	return handlers;
+}
+
+test("before_agent_start injects h2-outside-agent section only for antigravity provider", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "outside-agent-pi-test-"));
+	const fakeScript = path.join(tmp, "outside-agent.sh");
+	fs.writeFileSync(
+		fakeScript,
+		`#!/bin/sh\necho '{"agents":["kiro-cli:claude","kiro-cli:gpt"],"families":["claude","gpt"],"runners":["kiro-cli"]}'\n`,
+		{ mode: 0o755 },
+	);
+	try {
+		const handlers = setupExtension({ OUTSIDE_AGENT_SH: fakeScript, H2_WORKFLOW_DISABLE_OUTSIDE: undefined });
+		const beforeStart = handlers.get("before_agent_start") ?? [];
+		assert.ok(beforeStart.length > 0, "outside-agent must register before_agent_start");
+
+		// Non-antigravity master: must NOT inject any section
+		const claudeEvent = { systemPromptOptions: { sections: {} as Record<string, string> } };
+		for (const fn of beforeStart) fn(claudeEvent, { model: { provider: "kiro-claude", id: "claude-opus-5.5" } });
+		assert.equal(claudeEvent.systemPromptOptions.sections["h2-outside-agent"], undefined);
+
+		// Antigravity gemini master: injects lazy MCP + outside-agent.sh guidance with --from gemini
+		const agyGeminiEvent = { systemPromptOptions: { sections: {} as Record<string, string> } };
+		const savedScript = process.env.OUTSIDE_AGENT_SH;
+		process.env.OUTSIDE_AGENT_SH = fakeScript;
+		try {
+			for (const fn of beforeStart) {
+				fn(agyGeminiEvent, { model: { provider: "antigravity", id: "gemini-pro-orchestrator-neon" } });
+			}
+			const section = agyGeminiEvent.systemPromptOptions.sections["h2-outside-agent"];
+			assert.ok(section, "antigravity model must receive h2-outside-agent section");
+			assert.match(section, /pi__outside_agent/);
+			assert.match(section, /kiro-cli:claude/);
+			assert.match(section, /mktemp -d/);
+			assert.match(section, /--prompt-file/);
+			assert.match(section, new RegExp(`${fakeScript.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} gemini`));
+
+			// Switching to antigravity Claude model updates the from-family argument to claude
+			const agyClaudeEvent = { systemPromptOptions: { sections: {} as Record<string, string> } };
+			for (const fn of beforeStart) {
+				fn(agyClaudeEvent, { model: { provider: "antigravity", id: "claude-opus-5-5" } });
+			}
+			assert.match(
+				agyClaudeEvent.systemPromptOptions.sections["h2-outside-agent"] ?? "",
+				new RegExp(`${fakeScript.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} claude`),
+			);
+		} finally {
+			if (savedScript === undefined) delete process.env.OUTSIDE_AGENT_SH;
+			else process.env.OUTSIDE_AGENT_SH = savedScript;
+		}
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("H2_WORKFLOW_DISABLE_OUTSIDE=1 skips registering before_agent_start", () => {
+	const handlers = setupExtension({ H2_WORKFLOW_DISABLE_OUTSIDE: "1" });
+	assert.equal((handlers.get("before_agent_start") ?? []).length, 0);
+});

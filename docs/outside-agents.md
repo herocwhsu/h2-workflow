@@ -50,6 +50,10 @@ outside-agent.sh status [--cwd <dir>] [--json] | init [--force] | reset [agent|g
 
 Each successful `run` prints `[outside-agent] used=<agent> [tier=…] [model=…] family=<fam> same_family=true|false|unknown [source=…] skipped=<…>` on stderr (`--from` also accepts `unknown`). Pi's `outside_agent` tool fails loud on empty stdout or missing `used=` metadata and surfaces `skipped` and same-family / unverified-family warnings in its result header.
 
+## Pi on Antigravity (`pi-agy-provider`)
+
+When Pi's active model uses the `antigravity` provider, `pi-agy-provider` strips Pi's `<tools>` block and currently exposes non-core extension tools (`outside_agent`, `subagent`) as lazy MCP tools (`pi__outside_agent`, `pi__subagent`) with a ~3-minute MCP tool-call timeout (which also applies to `pi__bash`). The extension injects an `h2-outside-agent` system-prompt section on `before_agent_start` (only for `provider === "antigravity"`) that points to the lazy schema under `~/.gemini/antigravity-cli/mcp/<server>/` and provides a detached `outside-agent.sh run --prompt-file ...` command for reviews or investigations that may exceed 3 minutes.
+
 ## Host-local configuration
 
 `~/.pi/agent/host-local.json` v2 holds `harnesses` (per-harness allow flags), `outsideAgents` (canonical enabled IDs), `outsideAgentScopes` (per-repo authorization scopes), `kiroGateway.mode` (`none` or `local`), `quota`, and `detected` (init's informational path/version cache). Missing harness flags allow that harness. Gateway candidates require local mode; if mode is absent, an existing `kiro-gateway.state` implies local. Detection never enables a harness.

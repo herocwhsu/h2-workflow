@@ -25,6 +25,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { antigravitySubagentSection, isAntigravityProvider } from "../lib/antigravity-bridge.ts";
 import { formatModelLabel, modelFamily, pickModels } from "../lib/model-family.ts";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 import {
@@ -133,6 +134,18 @@ export default function (pi: ExtensionAPI) {
 		if (event.toolName !== "subagent") return;
 		const details = event.details as SubagentDetails | undefined;
 		if (details?.isError) return { isError: true };
+	});
+
+	pi.on("before_agent_start", (event, ctx) => {
+		if (!isAntigravityProvider(ctx.model?.provider)) return;
+		if (!event.systemPromptOptions?.sections) return;
+		let roles: string[] = [];
+		try {
+			roles = discoverAgents(ctx.cwd, "user").agents.map((a) => a.name);
+		} catch {
+			roles = [];
+		}
+		event.systemPromptOptions.sections["h2-subagent"] = antigravitySubagentSection(roles);
 	});
 
 	pi.registerCommand("agents", {

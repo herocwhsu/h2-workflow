@@ -189,3 +189,66 @@ test("the label says why a model was skipped when a note is given", () => {
 		"reviewer-spec → antigravity/gemini-4-neon [gemini, fallback, anthropic/claude-opus-5-5 rate-limited until 15:03]",
 	);
 });
+
+test("single cross-family task avoids the master session model family when another family is usable", () => {
+	const avail = usable(["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon"]);
+	const candidates = ["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon"];
+
+	const fromClaude = pickModels([{ candidates, crossFamily: true }], avail, "kiro-claude/claude-opus-5.5");
+	assert.equal(fromClaude[0].model, "antigravity/gemini-4-neon");
+	assert.equal(fromClaude[0].family, "gemini");
+	assert.equal(fromClaude[0].collision, false);
+
+	const fromGemini = pickModels([{ candidates, crossFamily: true }], avail, "antigravity/gemini-pro-orchestrator-neon");
+	assert.equal(fromGemini[0].model, "kiro-claude/claude-opus-5.5");
+	assert.equal(fromGemini[0].family, "claude");
+	assert.equal(fromGemini[0].collision, false);
+});
+
+test("parallel cross-family tasks avoid the master session family on a 3-family host and still stay distinct on a 2-family host", () => {
+	const three = usable(["kiro-claude/claude-opus-5.5", "openai-codex/gpt-5.3-codex", "antigravity/gemini-4-neon"]);
+	const candidates = ["kiro-claude/claude-opus-5.5", "openai-codex/gpt-5.3-codex", "antigravity/gemini-4-neon"];
+	const picksThree = pickModels(
+		[
+			{ candidates, crossFamily: true },
+			{ candidates, crossFamily: true },
+		],
+		three,
+		"kiro-claude/claude-opus-5.5",
+	);
+	assert.deepEqual(
+		picksThree.map((p) => p.family).sort(),
+		["gemini", "gpt"],
+	);
+	assert.ok(!picksThree.some((p) => p.collision));
+
+	const two = usable(["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon"]);
+	const picksTwo = pickModels(
+		[
+			{ candidates: ["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon"], crossFamily: true },
+			{ candidates: ["kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon"], crossFamily: true },
+		],
+		two,
+		"kiro-claude/claude-opus-5.5",
+	);
+	assert.deepEqual(
+		picksTwo.map((p) => p.family).sort(),
+		["claude", "gemini"],
+	);
+	assert.ok(!picksTwo.some((p) => p.collision));
+});
+
+test("single cross-family task falls back to the master family without peer collision when no other family is usable", () => {
+	const avail = usable(["kiro-claude/claude-opus-5.5"]);
+	const [p] = pickModels([{ candidates: ["kiro-claude/claude-opus-5.5"], crossFamily: true }], avail, "kiro-claude/claude-opus-5.5");
+	assert.equal(p.model, "kiro-claude/claude-opus-5.5");
+	assert.equal(p.collision, false);
+});
+
+test("pickRetry prefers a non-session family when retrying away from a failed preferred family", () => {
+	const avail = usable(["openai-codex/gpt-5.3-codex", "kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon"]);
+	const candidates = ["openai-codex/gpt-5.3-codex", "kiro-claude/claude-opus-5.5", "antigravity/gemini-4-neon"];
+	const p = pickRetry(candidates, ["openai-codex/gpt-5.3-codex"], avail, "gpt", [], {}, "claude");
+	assert.equal(p?.model, "antigravity/gemini-4-neon");
+	assert.equal(p?.collision, false);
+});

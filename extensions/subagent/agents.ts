@@ -154,7 +154,12 @@ function findNearestProjectAgentsDir(cwd: string): string | null {
 }
 
 export function getPackageAgentsDir(): string {
-	return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "agents");
+	const here = fileURLToPath(import.meta.url);
+	try {
+		return path.resolve(path.dirname(fs.realpathSync(here)), "..", "..", "agents");
+	} catch {
+		return path.resolve(path.dirname(here), "..", "..", "agents");
+	}
 }
 
 export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryResult {
