@@ -72,6 +72,13 @@ def cmd_run(a: argparse.Namespace) -> int:
     else:
         _say("a prompt or --prompt-file is required")
         return 2
+    size = len(raw_prompt.encode("utf-8"))
+    if size > MAX_PROMPT_BYTES:
+        _say(
+            f"prompt is too large ({size} bytes; limit {MAX_PROMPT_BYTES}): every agent receives it as one "
+            "command-line argument. Put the file paths in the prompt and let the agent read them, or send a summary"
+        )
+        return 2
     if getattr(a, "rubric", False) and a.purpose != "review":
         _say("--rubric is only supported when --purpose is review")
         return 2
@@ -645,6 +652,11 @@ def cmd_sandbox_profile(a: argparse.Namespace) -> int:
     else:
         sys.stdout.write(argv[2])
     return 0
+
+
+# Linux caps one argument at 131072 bytes (MAX_ARG_STRLEN) and every runner passes the prompt
+# as one; the margin covers the review note and an agent's own flags (agy's settings JSON is ~4 KB).
+MAX_PROMPT_BYTES = 120_000
 
 
 def _positive_int(s: str) -> int:
