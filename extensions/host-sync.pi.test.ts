@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import hostSyncExtension from "./host-sync.ts";
 
@@ -77,7 +78,10 @@ test("shouldAutoSync retries non-converged state after cooldown and skips conver
 test("computeFingerprint matches Python reconciler.compute_fingerprint", async () => {
 	const { execFileSync } = await import("node:child_process");
 	const { computeFingerprint } = await import("./host-sync.ts");
-	const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+	// test_ts_units runs under --preserve-symlinks inside a temp mirror without scripts/ or config files.
+	const repoRoot = path.resolve(path.dirname(fs.realpathSync(fileURLToPath(import.meta.url))), "..");
+	assert.ok(fs.existsSync(path.join(repoRoot, "host-config.json")), "expected real repoRoot with host-config.json");
+	assert.ok(fs.existsSync(path.join(repoRoot, "catalog.json")), "expected real repoRoot with catalog.json");
 	const tsFp = computeFingerprint(repoRoot);
 	const pyFp = execFileSync(
 		"python3",
