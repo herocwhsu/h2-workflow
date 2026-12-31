@@ -127,6 +127,10 @@ def precheck(
     return None
 
 
+# Linux rejects any single argument above 131072 bytes (MAX_ARG_STRLEN) with E2BIG.
+MAX_ARG_BYTES = 131_072
+
+
 def run_one(
     name: str,
     prompt: str,
@@ -174,6 +178,13 @@ def run_one(
             before = _status_snapshot(repo)
             if before is None:
                 return "error", f"cannot read git status for {repo}; refusing to run commands without a baseline"
+    biggest = max(len(a.encode("utf-8", "surrogateescape")) for a in argv)
+    if biggest >= MAX_ARG_BYTES:
+        return "error", (
+            f"prompt is too large for {name}: its command line has a {biggest}-byte argument "
+            f"(limit {MAX_ARG_BYTES}; quotes in the prompt grow when the shell wrapper escapes them). "
+            "Name file paths in the prompt and let the agent read them, or send a summary"
+        )
     # Own session so a timeout can kill grandchildren that would otherwise hold the pipes open.
     try:
         proc = subprocess.Popen(

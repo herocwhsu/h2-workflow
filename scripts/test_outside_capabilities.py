@@ -192,6 +192,43 @@ class TestOversizedPrompt(unittest.TestCase):
         self.assertIn("too large", err.getvalue())
 
 
+class TestFinalArgvSize(unittest.TestCase):
+    """A shell wrapper can expand a prompt: every ' in it becomes five bytes after shlex.join."""
+
+    def setUp(self):
+        oa_catalog.load_models()
+
+    def _run_one(self, name, prompt):
+        with (
+            unittest.mock.patch.object(oa_runner, "_repo_root", return_value=None),
+            unittest.mock.patch.object(oa_runner.subprocess, "Popen", side_effect=AssertionError("launched")) as popen,
+        ):
+            result = oa_runner.run_one(name, prompt, "review", False, 5, None)
+        return result, popen
+
+    def test_quote_heavy_prompt_under_the_raw_limit_is_refused_for_the_shell_wrapped_runners(self):
+        prompt = "'" * oa_commands.MAX_PROMPT_BYTES
+        for name in ("kiro-gw:claude", "kiro-gw:gpt"):
+            argv = oa_argv.build_argv(name, prompt, "review", False)
+            self.assertGreater(max(len(a.encode()) for a in argv), oa_runner.MAX_ARG_BYTES, name)
+            (cls, msg), popen = self._run_one(name, prompt)
+            self.assertEqual(cls, "error", name)
+            self.assertIn("too large", msg, name)
+            popen.assert_not_called()
+
+    def test_the_same_prompt_is_fine_for_a_runner_that_does_not_wrap(self):
+        class Stop(Exception):
+            pass
+
+        with (
+            unittest.mock.patch.object(oa_runner, "_repo_root", return_value=None),
+            unittest.mock.patch.object(oa_runner.subprocess, "Popen", side_effect=Stop) as popen,
+        ):
+            with self.assertRaises(Stop):
+                oa_runner.run_one("kiro-cli:claude", "'" * oa_commands.MAX_PROMPT_BYTES, "review", False, 5, None)
+        popen.assert_called_once()
+
+
 class TestNeedsAndStatus(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
